@@ -1,0 +1,97 @@
+# Misha Genome Browser — Usage & Architecture Guide
+
+## 1. Per-Track Bin Size & Aggregation
+
+Every signal track exposes its own **bin size** and **aggregation function** directly in its left control gutter:
+
+- **`Auto`**: Picks a pixel-matched bin size (`ceil(span / (width_px * 1.25))`). Dense tracks stay at `>= native_bin_size`; sparse tracks automatically snap to `1 bp` when zoomed to `≤ 2 kb`.
+- **`Native`**:
+  - On **sparse tracks** (e.g., 1 bp ChEC-seq cuts): uses `iterator=<track_name>` to stream only the stored non-empty coordinates without scanning empty bins (up to 500 kb / 50,000 points).
+  - On **dense tracks**: uses the track's stored `bin_size` (e.g., `20 bp`).
+- **Explicit bin sizes** (`1 bp` through `10 kb`, or `Custom...`): Locks the track to that resolution. If `span / binsize > 25,000`, the backend automatically clamps to a safe bin size and shows an amber badge (e.g., `1bp→40bp`) until you zoom back in.
+- **Aggregators**: `sum` (default for sparse count tracks), `avg` (default for dense continuous tracks), `max`, `min`, `stdev`, `lse`.
+
+All active tracks that resolve to the same effective bin size are combined into a **single C++ `pm.gextract(...)` pass**.
+
+---
+
+## 2. Virtual Tracks & Live Expressions
+
+### Virtual Track Builder (`+ Expr / VTrack → Virtual Track` or track `⚙ → + Derive Virtual Track`)
+Virtual tracks run in C++ via `pm.gvtrack_create(...)` and remain available across the session for both direct plotting and composition inside Live Expressions:
+
+1. **Signal Window**: Aggregate a DB track (`sum`, `avg`, `max`, `min`, `stdev`, `lse`) over symmetric flanking chips (`±100 bp` to `±5 kb`) or custom asymmetric `sshift` / `eshift` offsets.
+2. **Feature Distance**: `distance`, `distance.edge`, or `distance.center` relative to any DB interval set (e.g. `tss`, `cres`, `cgi`).
+3. **Interval Cover**: `coverage` (0..1 fraction) or `exists` (0/1 indicator) over an interval set.
+4. **DNA k-mer**: `kmer.frac` or `kmer.count` over reference sequence (`src=None`), with strand selection (`strand=1` recommended for palindromes like `CG` or `GATC` to avoid double-counting).
+
+### Live Expressions
+Expressions follow `pymisha` Python/NumPy element-wise semantics:
+- Supported: track names, session virtual track names, arithmetic, comparisons, `&`, `|`, `~`, `abs`, and NumPy element-wise functions (`np.log2`, `np.where`, `np.isnan`, `np.minimum`, `np.maximum`, `np.fmin`, `np.fmax`).
+- Avoid R functions (`ifelse`, `is.na`, `pmin`) and whole-array reducers (`min(track)`, `np.mean(track)`).
+
+Examples:
+```python
+np.log2(track_a + 1) - np.log2(track_b + 1)
+np.where(np.isnan(track_a), 0, track_a)
+np.where(np.isnan(a), b, np.where(np.isnan(b), a, (a + b) / 2))
+```
+
+---
+
+## 3. PSSM / PWM Motif Scanning
+
+Open the **Motifs** tab or click **`+ PSSM`** to scan motifs against the DB's reference genome:
+
+- **Input sources**: Built-in starter motifs, IUPAC strings (`CAGCTG`, `GGGYGKGG`), pasted 4-column A/C/G/T matrices, or uploaded/pasted **JASPAR**, **MEME**, and **HOMER** files (parsed via `pm.gseq_read_jaspar`, `pm.gseq_read_meme`, `pm.gseq_read_homer`). Any `.jaspar` / `.pfm` / `.meme` / `.motif` files inside `<GROOT>/pssms/` are auto-loaded on startup.
+- **Oriented Motif Hits (`+ Hits`)**: Scans forward (`strand=+1, bidirect=False`) and reverse (`strand=-1, bidirect=False`) strands independently with `pm.gseq_pwm`, rendering oriented `+` (cyan `▶`) and `−` (rose `◀`) arrows with a live `% of consensus` threshold slider. Above `250 kb`, automatically switches to binned C++ `pwm.count` density.
+- **Continuous PWM Score (`+ Score`)**: Plots `pwm.max`, `pwm` (LSE), or `pwm.count` at any bin size (using the fast `gseq_pwm` path at `1 bp` and C++ PWM virtual tracks at coarser bins).
+
+---
+
+## 4. Peak / `gscreen` Navigator
+
+Open the **Peaks** sidebar tab to browse candidate regions rapidly:
+
+1. **`gscreen` mode**: Select a track + quantile (`99%`–`99.99%`) and click **Fill** to compute a threshold via `pm.gquantiles(..., percentiles=...)`, then click **Run gscreen**. Matching intervals are canonicalized (`gintervals_canonic`) and ranked descending by max signal.
+2. **Paste / BED mode**: Paste `chr:start-end` loci or tab-delimited BED rows (or upload a `.bed` / `.tsv` file).
+3. Step through the queue with the top-bar `◀ 1 / N ▶` controls or **`[`** / **`]`** keys, with adjustable flanking padding (`±500 bp` to `±25 kb`).
+
+---
+
+## 5. Sessions & Export
+
+- **Auto-save**: Active tracks, colors, heights, bin sizes, Group Autoscale groups, fixed Y bounds, session virtual tracks, and custom PSSMs are automatically saved in `localStorage` per DB path.
+- **Presets & JSON**: Use **Sessions ▾** to save named presets or export/import a portable `.json` session file (importing automatically re-registers saved custom PSSMs and virtual tracks).
+- **Export ▾**:
+  - **Copy locus coordinates**
+  - **Copy DNA sequence (FASTA)** (up to `50 kb`)
+  - **Copy `pymisha` Python snippet** reproducing the current locus, virtual tracks, and unified `gextract` call(s)
+  - **Download viewport PNG** (high-DPI composite image)
+
+---
+
+## 6. REST API Overview
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, PSSMs |
+| `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
+| `POST /api/signals` | Batched signal extraction for `track`, `expr`, and `pwm` tracks |
+| `GET /api/sequence` | Reference DNA sequence (`≤ 50 kb`) |
+| `GET /api/cytobands` | Chromosome ideogram cytobands |
+| `GET /api/genes` | Composite gene models grouped from `exons` |
+| `GET /api/intervals` | Interval items (or binned density when `> 3,000` items in view) |
+| `GET /api/search` | Gene symbol autocomplete & coordinate parsing |
+| `GET/POST/DELETE /api/vtracks` | List, create/overwrite, or delete session virtual tracks |
+| `GET/POST/DELETE /api/pssms` | List, import, or delete PSSMs |
+| `GET /api/pssm/hits` | Strand-resolved motif hits (or `pwm.count` density `> 250 kb`) |
+| `POST /api/quantile` | Compute `pm.gquantiles(..., percentiles=...)` |
+| `POST /api/screen` | Run `pm.gscreen` and rank matching regions |
+
+---
+
+## 7. Design Notes (pymisha Safety)
+
+- `pm.CONFIG["multitasking"] = False` is set inside the web server and all `pymisha` calls are serialized via an `RLock` to prevent fork deadlocks and global state races.
+- The browser is strictly **read-only** with respect to the connected Misha DB on disk—all live expressions, virtual tracks, and custom PSSMs live in memory for the session.

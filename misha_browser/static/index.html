@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Misha Genome Browser</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top IGV-style Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle Track Explorer (B)">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 3.5h12M2 8h12M2 12.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">Misha Browser</span>
+          <span id="genome-badge" class="badge badge-genome">...</span>
+        </div>
+        <button id="btn-reload-db" class="icon-btn" title="Reload Misha DB catalog (gdb_reload)">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.7h-2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+
+      <div class="topbar-center">
+        <div class="nav-group">
+          <button id="btn-back" class="icon-btn" title="Back" disabled>&#9664;</button>
+          <button id="btn-forward" class="icon-btn" title="Forward" disabled>&#9654;</button>
+        </div>
+
+        <select id="chrom-select" class="chrom-select" title="Chromosome"></select>
+
+        <div class="search-wrap">
+          <input
+            id="locus-input"
+            class="locus-input"
+            type="text"
+            placeholder="Gene symbol or chr:start-end (press /)"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="btn-go" class="btn btn-primary btn-sm">Go</button>
+          <div id="search-dropdown" class="search-dropdown hidden"></div>
+        </div>
+
+        <div class="zoom-group">
+          <button id="btn-zoom-out" class="icon-btn" title="Zoom out 2x (-)">&#8722;</button>
+          <span id="span-readout" class="span-readout">--</span>
+          <button id="btn-zoom-in" class="icon-btn" title="Zoom in 2x (+)">+</button>
+          <button id="btn-whole-chrom" class="icon-btn" title="Whole chromosome">&#10530;</button>
+        </div>
+
+        <div id="peak-nav-pill" class="peak-nav-pill hidden" title="Peak queue navigation ([ prev, ] next)">
+          <button id="btn-peak-prev" class="tiny-btn" title="Previous region ([)">&#9664;</button>
+          <span id="peak-nav-label" class="peak-nav-label">1 / 1</span>
+          <button id="btn-peak-next" class="tiny-btn" title="Next region (])">&#9654;</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="bookmark-wrap">
+          <button id="btn-bookmark-star" class="icon-btn" title="Bookmark current locus">&#9734;</button>
+          <button id="btn-bookmarks-menu" class="btn btn-ghost btn-sm" title="Saved bookmarks">Bookmarks &#9662;</button>
+          <div id="bookmarks-popover" class="popover hidden"></div>
+        </div>
+
+        <div class="menu-wrap">
+          <button id="btn-sessions-menu" class="btn btn-ghost btn-sm" title="Sessions &amp; Presets (auto-saved)">Sessions &#9662;</button>
+          <div id="sessions-popover" class="popover menu-popover hidden"></div>
+          <input id="session-import-input" type="file" accept=".json" style="display:none" />
+        </div>
+
+        <button id="btn-open-pssm" class="btn btn-accent btn-sm" title="Scan a PSSM / PWM motif (IUPAC, JASPAR, MEME, HOMER)">
+          + PSSM
+        </button>
+        <button id="btn-open-expr" class="btn btn-ghost btn-sm" title="Create Live Expression or Virtual Track">
+          + Expr / VTrack
+        </button>
+
+        <div class="menu-wrap">
+          <button id="btn-copy-menu" class="btn btn-ghost btn-sm" title="Copy DNA FASTA, pymisha code, or export PNG">Export &#9662;</button>
+          <div id="copy-popover" class="popover menu-popover hidden">
+            <button type="button" class="menu-item" id="act-copy-locus">Copy locus coordinates</button>
+            <button type="button" class="menu-item" id="act-copy-fasta">Copy DNA sequence (FASTA &le; 50 kb)</button>
+            <button type="button" class="menu-item" id="act-copy-code">Copy pymisha Python snippet</button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-item" id="act-export-png">Download viewport PNG</button>
+          </div>
+        </div>
+
+        <button id="btn-theme" class="icon-btn" title="Toggle Dark / Light theme">&#9788;</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar: Misha DB Explorer -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-header">
+          <input
+            id="sidebar-search"
+            class="sidebar-search"
+            type="search"
+            placeholder="Filter tracks & intervals..."
+          />
+        </div>
+
+        <div class="sidebar-tabs">
+          <button class="stab active" data-tab="tracks">Tracks <span id="count-tracks" class="tab-count">0</span></button>
+          <button class="stab" data-tab="intervals">Intervals <span id="count-intervals" class="tab-count">0</span></button>
+          <button class="stab" data-tab="pssms">Motifs <span id="count-pssms" class="tab-count">0</span></button>
+          <button class="stab" data-tab="vtracks">VTracks <span id="count-vtracks" class="tab-count">0</span></button>
+          <button class="stab" data-tab="peaks">Peaks <span id="count-peaks" class="tab-count">0</span></button>
+        </div>
+
+        <div id="panel-tracks" class="sidebar-panel active">
+          <div id="track-tree" class="tree-container"></div>
+        </div>
+
+        <div id="panel-intervals" class="sidebar-panel">
+          <div id="interval-list" class="list-container"></div>
+        </div>
+
+        <div id="panel-pssms" class="sidebar-panel">
+          <div class="vtrack-toolbar">
+            <button id="btn-new-pssm-sidebar" class="btn btn-accent btn-sm" style="width:100%">+ Add / Import PSSM</button>
+          </div>
+          <div id="pssm-list" class="list-container"></div>
+        </div>
+
+        <div id="panel-vtracks" class="sidebar-panel">
+          <div class="vtrack-toolbar">
+            <button id="btn-new-vtrack-sidebar" class="btn btn-accent btn-sm" style="width:100%">+ Create Virtual Track</button>
+          </div>
+          <div id="vtrack-list" class="list-container"></div>
+        </div>
+
+        <div id="panel-peaks" class="sidebar-panel">
+          <div class="peak-subtabs">
+            <button type="button" class="psub active" data-psub="screen">gscreen</button>
+            <button type="button" class="psub" data-psub="bed">Paste / BED</button>
+          </div>
+
+          <div id="ppanel-screen" class="peak-subpanel active">
+            <div class="peak-form-row">
+              <label>Quick threshold from track</label>
+              <div style="display:flex;gap:4px;">
+                <select id="scr-track-select" style="flex:1;height:25px;font-size:11px;"></select>
+                <select id="scr-pct" style="width:70px;height:25px;font-size:11px;">
+                  <option value="0.99">99%</option>
+                  <option value="0.995">99.5%</option>
+                  <option value="0.999" selected>99.9%</option>
+                  <option value="0.9999">99.99%</option>
+                </select>
+                <button type="button" id="btn-scr-fill" class="btn btn-ghost btn-sm" style="height:25px;padding:0 6px;font-size:11px;" title="Compute quantile threshold via gquantiles">Fill</button>
+              </div>
+            </div>
+            <div class="peak-form-row">
+              <label>gscreen Expression</label>
+              <textarea id="scr-expr" rows="2" spellcheck="false" placeholder="e.g. mesc.checn.bw20bin.hand1_1 > 0.5" style="width:100%;padding:5px 6px;font-family:var(--font-mono);font-size:11px;"></textarea>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 78px;gap:5px;margin-bottom:6px;">
+              <select id="scr-scope" style="height:25px;font-size:11px;">
+                <option value="chrom" selected>Current chrom</option>
+                <option value="all">Whole genome</option>
+              </select>
+              <select id="scr-iter" style="height:25px;font-size:11px;" title="gscreen iterator bin size">
+                <option value="20" selected>20 bp</option>
+                <option value="50">50 bp</option>
+                <option value="100">100 bp</option>
+                <option value="500">500 bp</option>
+                <option value="1000">1 kb</option>
+              </select>
+            </div>
+            <button type="button" id="btn-run-screen" class="btn btn-primary btn-sm" style="width:100%;height:26px;">Run gscreen</button>
+          </div>
+
+          <div id="ppanel-bed" class="peak-subpanel">
+            <div class="peak-form-row">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+                <label style="margin:0;">BED lines or chr:start-end</label>
+                <label class="btn btn-ghost btn-sm" style="height:20px;padding:0 6px;font-size:10.5px;margin:0;cursor:pointer;">
+                  Upload
+                  <input id="bed-file-input" type="file" accept=".bed,.tsv,.txt,.csv" style="display:none" />
+                </label>
+              </div>
+              <textarea id="bed-paste-input" rows="4" spellcheck="false" placeholder="chr11:57826712-57831706&#10;chr1&#9;3670000&#9;3672000&#9;Peak1" style="width:100%;padding:5px 6px;font-family:var(--font-mono);font-size:11px;"></textarea>
+            </div>
+            <button type="button" id="btn-load-bed" class="btn btn-primary btn-sm" style="width:100%;height:26px;">Load Regions</button>
+          </div>
+
+          <div class="peak-queue-bar">
+            <span id="peak-queue-meta" class="gutter-sub">No regions loaded</span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <select id="peak-pad" class="mini-select" title="Flanking padding when jumping to a region">
+                <option value="500">&plusmn;500bp</option>
+                <option value="2000" selected>&plusmn;2kb</option>
+                <option value="5000">&plusmn;5kb</option>
+                <option value="10000">&plusmn;10kb</option>
+                <option value="25000">&plusmn;25kb</option>
+              </select>
+              <button type="button" id="btn-clear-peaks" class="tiny-btn close" title="Clear peak list">&times;</button>
+            </div>
+          </div>
+          <div id="peak-error" class="form-error hidden" style="margin:4px 0;"></div>
+          <div id="peak-list" class="list-container"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div id="db-path-label" class="db-path" title=""></div>
+        </div>
+      </aside>
+
+      <!-- Right Browser Viewport -->
+      <main class="browser-main">
+        <!-- Fixed Header Tracks: Ideogram + Ruler + DNA Sequence -->
+        <div class="fixed-header-stack">
+          <div class="track-row track-row-ideogram">
+            <div class="track-gutter gutter-compact">
+              <span class="gutter-label-muted" id="ideogram-chrom-label">chr1</span>
+              <span class="gutter-sub">Ideogram</span>
+            </div>
+            <div class="track-canvas-wrap">
+              <canvas id="canvas-ideogram" class="browser-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="track-row track-row-ruler">
+            <div class="track-gutter gutter-compact">
+              <span class="gutter-label-muted">Position</span>
+              <span id="cursor-pos-readout" class="gutter-mono">--</span>
+            </div>
+            <div class="track-canvas-wrap">
+              <canvas id="canvas-ruler" class="browser-canvas"></canvas>
+            </div>
+          </div>
+
+          <div id="row-sequence" class="track-row track-row-seq collapsed">
+            <div class="track-gutter gutter-compact">
+              <span class="gutter-label-muted">Reference DNA</span>
+              <span id="seq-status-label" class="gutter-sub">Zoom &le; 400 bp</span>
+            </div>
+            <div class="track-canvas-wrap">
+              <canvas id="canvas-sequence" class="browser-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scrollable Active Tracks Stack -->
+        <div id="tracks-container" class="tracks-container"></div>
+
+        <!-- Status Bar -->
+        <footer class="statusbar">
+          <div id="status-left" class="status-left">Ready</div>
+          <div class="status-right">
+            <span>Drag: pan</span>
+            <span>Wheel: zoom</span>
+            <span>Shift+Drag: box zoom</span>
+            <span>[ / ] : prev/next peak</span>
+            <span>/ : search</span>
+          </div>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <!-- Track Settings Popover (shared, positioned dynamically) -->
+  <div id="track-popover" class="popover track-popover hidden"></div>
+
+  <!-- Hover Tooltip -->
+  <div id="tooltip" class="tooltip hidden"></div>
+
+  <!-- Modal: Live Expression & Virtual Track Editor -->
+  <div id="expr-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-tabs">
+          <button class="mtab active" data-mtab="expr">Live Expression</button>
+          <button class="mtab" data-mtab="vtrack">Virtual Track</button>
+          <button class="mtab" data-mtab="pssm">PSSM / Motif Scan</button>
+        </div>
+        <button id="btn-close-modal" class="icon-btn">&times;</button>
+      </div>
+
+      <!-- Tab 1: Live Expression -->
+      <div id="mpanel-expr" class="modal-body active">
+        <div class="form-row">
+          <label>Track Label</label>
+          <input id="expr-label" type="text" placeholder="e.g. log2(Hand1 + 1) - log2(Hand1+Hoxa11 + 1)" />
+        </div>
+        <div class="form-row">
+          <label>Misha Python/NumPy Expression</label>
+          <textarea id="expr-formula" rows="3" spellcheck="false" placeholder="np.log2(track_a + 1) - np.log2(track_b + 1)"></textarea>
+          <div class="form-hint">
+            Element-wise NumPy expressions: <code>np.log2(x + 1)</code>, <code>np.where(np.isnan(x), 0, x)</code>, <code>np.maximum(a, b)</code>, <code>&amp;</code>, <code>|</code>. Avoid R functions (<code>ifelse</code>, <code>is.na</code>) or array reducers (<code>np.mean(x)</code>).
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>Insert Track / VTrack into Formula</label>
+          <div class="insert-bar">
+            <select id="expr-insert-select"></select>
+            <button id="btn-expr-insert" class="btn btn-ghost btn-sm" type="button">Insert</button>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label>Quick Templates</label>
+          <div class="template-chips">
+            <button type="button" class="chip" data-tpl="log2">np.log2(T1 + 1)</button>
+            <button type="button" class="chip" data-tpl="lfc">log2 Fold-Change (T1 vs T2)</button>
+            <button type="button" class="chip" data-tpl="diff">Difference (T1 - T2)</button>
+            <button type="button" class="chip" data-tpl="mean">NaN-safe Mean (T1, T2)</button>
+            <button type="button" class="chip" data-tpl="fill0">Zero-fill NaN</button>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>Bin Size</label>
+            <select id="expr-binsize">
+              <option value="auto" selected>Auto (pixel)</option>
+              <option value="1">1 bp</option>
+              <option value="10">10 bp</option>
+              <option value="20">20 bp</option>
+              <option value="50">50 bp</option>
+              <option value="100">100 bp</option>
+              <option value="500">500 bp</option>
+              <option value="1000">1 kb</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Style</label>
+            <select id="expr-style">
+              <option value="area" selected>Area</option>
+              <option value="bar">Bar</option>
+              <option value="line">Line</option>
+              <option value="points">Points</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Color</label>
+            <input id="expr-color" type="color" value="#38bdf8" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="expr-nan-zero" type="checkbox" />
+          <span>Treat NaN as 0 inside expression (<code>np.where(np.isnan(...), 0, ...)</code>)</span>
+        </label>
+
+        <div id="expr-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="btn-cancel-expr" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-expr" class="btn btn-primary" type="button">Add Expression Track</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Virtual Track -->
+      <div id="mpanel-vtrack" class="modal-body">
+        <div class="vt-mode-bar" id="vt-mode-bar">
+          <button type="button" class="vt-mode-btn active" data-vmode="signal">
+            <span class="vt-mode-title">Signal Window</span>
+            <span class="vt-mode-sub">sum / avg / max &plusmn;W</span>
+          </button>
+          <button type="button" class="vt-mode-btn" data-vmode="distance">
+            <span class="vt-mode-title">Feature Distance</span>
+            <span class="vt-mode-sub">to TSS / CREs / CGI</span>
+          </button>
+          <button type="button" class="vt-mode-btn" data-vmode="interval">
+            <span class="vt-mode-title">Interval Cover</span>
+            <span class="vt-mode-sub">coverage / exists</span>
+          </button>
+          <button type="button" class="vt-mode-btn" data-vmode="kmer">
+            <span class="vt-mode-title">DNA k-mer</span>
+            <span class="vt-mode-sub">CG / GC / motif frac</span>
+          </button>
+        </div>
+
+        <!-- Source Picker (Tracks or Intervals) -->
+        <div id="vt-src-section" class="form-row">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <label id="vt-src-label" style="margin:0;">Source Track</label>
+            <span id="vt-src-selected-pill" class="vt-selected-pill">None selected</span>
+          </div>
+          <input id="vt-src-search" type="search" placeholder="Filter source tracks..." autocomplete="off" />
+          <div id="vt-src-list" class="vt-src-list"></div>
+          <input id="vt-src" type="hidden" value="" />
+        </div>
+
+        <!-- k-mer Section (shown only in DNA k-mer mode) -->
+        <div id="vt-kmer-section" class="hidden">
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>k-mer Sequence (A/C/G/T)</label>
+              <input id="vt-kmer" type="text" value="CG" placeholder="e.g. CG, G, GATC" spellcheck="false" />
+            </div>
+            <div class="form-row">
+              <label>Strand</label>
+              <select id="vt-strand">
+                <option value="0" selected>Both strands (0)</option>
+                <option value="1">Forward (+1, avoids palindrome 2x)</option>
+                <option value="-1">Reverse (-1)</option>
+              </select>
+            </div>
+          </div>
+          <div class="template-chips" style="margin-bottom:10px;">
+            <button type="button" class="chip vt-kmer-chip" data-kmer="CG" data-strand="1">CpG (CG, +1)</button>
+            <button type="button" class="chip vt-kmer-chip" data-kmer="G" data-strand="0">G/C (G, both)</button>
+            <button type="button" class="chip vt-kmer-chip" data-kmer="A" data-strand="0">A/T (A, both)</button>
+            <button type="button" class="chip vt-kmer-chip" data-kmer="GATC" data-strand="1">GATC (+1)</button>
+          </div>
+        </div>
+
+        <!-- Function + Name -->
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>Function (func)</label>
+            <select id="vt-func"></select>
+          </div>
+          <div class="form-row">
+            <label>Virtual Track Name <span class="label-hint">(auto-filled, editable)</span></label>
+            <input id="vt-name" type="text" placeholder="e.g. hand1_sum_500bp" spellcheck="false" />
+          </div>
+        </div>
+
+        <!-- Flanking Window Presets + Custom Offsets -->
+        <div id="vt-window-section" class="form-row">
+          <label>Flanking Window (iterator shift in bp)</label>
+          <div class="template-chips" style="margin-bottom:6px;">
+            <button type="button" class="chip vt-win-chip active" data-w="0">Exact bin (0)</button>
+            <button type="button" class="chip vt-win-chip" data-w="100">&plusmn;100 bp</button>
+            <button type="button" class="chip vt-win-chip" data-w="250">&plusmn;250 bp</button>
+            <button type="button" class="chip vt-win-chip" data-w="500">&plusmn;500 bp</button>
+            <button type="button" class="chip vt-win-chip" data-w="1000">&plusmn;1 kb</button>
+            <button type="button" class="chip vt-win-chip" data-w="2000">&plusmn;2 kb</button>
+            <button type="button" class="chip vt-win-chip" data-w="5000">&plusmn;5 kb</button>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row" style="margin-bottom:0;">
+              <label style="font-weight:500;">Upstream (sshift, bp)</label>
+              <input id="vt-sshift" type="number" value="0" step="100" />
+            </div>
+            <div class="form-row" style="margin-bottom:0;">
+              <label style="font-weight:500;">Downstream (eshift, bp)</label>
+              <input id="vt-eshift" type="number" value="0" step="100" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Live pymisha equivalent code preview -->
+        <div class="vt-code-preview" id="vt-code-preview"></div>
+
+        <label class="check-row" style="margin-top:8px">
+          <input id="vt-also-plot" type="checkbox" checked />
+          <span>Add immediately to browser viewport (also reusable in Live Expressions)</span>
+        </label>
+        <div id="vt-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="btn-cancel-vt" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-vt" class="btn btn-primary" type="button">Create Virtual Track</button>
+        </div>
+      </div>
+
+      <!-- Tab 3: PSSM / Motif Scan -->
+      <div id="mpanel-pssm" class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>Motif Name</label>
+            <input id="pssm-name" type="text" placeholder="e.g. HAND1_Ebox or MY_MOTIF" spellcheck="false" />
+          </div>
+          <div class="form-row">
+            <label>Input Format</label>
+            <select id="pssm-fmt">
+              <option value="iupac" selected>IUPAC Consensus (e.g. CAGCTG)</option>
+              <option value="auto">Paste JASPAR / MEME / HOMER / Matrix</option>
+              <option value="jaspar">JASPAR (.jaspar / .pfm)</option>
+              <option value="meme">MEME (.meme)</option>
+              <option value="homer">HOMER (.motif)</option>
+              <option value="matrix">4-col A/C/G/T Matrix (TSV/CSV)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <label style="margin:0;">Motif Sequence or Matrix</label>
+            <label class="btn btn-ghost btn-sm" style="height:22px;padding:0 7px;font-size:11px;margin:0;cursor:pointer;">
+              Upload file...
+              <input id="pssm-file-input" type="file" accept=".jaspar,.pfm,.meme,.motif,.txt,.tsv,.csv" style="display:none" />
+            </label>
+          </div>
+          <textarea id="pssm-content" rows="4" spellcheck="false" placeholder="CAGCTG  (or paste JASPAR / MEME / HOMER / A C G T probabilities)">CAGCTG</textarea>
+        </div>
+
+        <div class="form-row">
+          <label>Live Sequence Logo Preview (bits)</label>
+          <div class="logo-preview-wrap">
+            <canvas id="canvas-pssm-logo" class="logo-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>Track View</label>
+            <select id="pssm-view-mode">
+              <option value="hits" selected>Oriented Motif Hits</option>
+              <option value="score">Continuous PWM Score</option>
+              <option value="both">Both (Hits + Score)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Prior</label>
+            <input id="pssm-prior" type="number" value="0.01" step="0.005" min="0.0001" max="0.4" />
+          </div>
+          <div class="form-row">
+            <label>Hit Threshold (<span id="pssm-thresh-label">85%</span>)</label>
+            <input id="pssm-thresh" type="range" min="55" max="100" value="85" step="1" style="width:100%;margin-top:6px;" />
+          </div>
+        </div>
+
+        <div id="pssm-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="btn-cancel-pssm" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-pssm" class="btn btn-primary" type="button">Add &amp; Scan Motif</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/renderer.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
