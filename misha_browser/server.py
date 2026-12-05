@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .engine import MishaEngine
+from .engine import MishaEngine, StaleRequestError
 
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Host names accepted by default. Rejecting any other Host header blocks DNS-rebinding
+# attacks, where a malicious web page points its own domain at 127.0.0.1 to reach this
+# server. "testserver" is the Host used by FastAPI's TestClient.
+DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]", "testserver"]
 
 
 class SignalTrackRequest(BaseModel):
@@ -75,12 +82,26 @@ class ScreenRequest(BaseModel):
     rank_track: str | None = None
 
 
-def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path,
+    datasets: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+) -> FastAPI:
+    """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check."""
     engine = MishaEngine(db_path=db_path, datasets=datasets)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        engine.warm_worker()
+        try:
+            yield
+        finally:
+            engine.shutdown()
 
     app_kwargs: dict[str, Any] = {
         "title": "Misha Genome Browser",
         "version": "0.1.0",
+        "lifespan": lifespan,
     }
     if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
         app_kwargs["telemetry"] = {
@@ -93,6 +114,16 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
 
     app = FastAPI(**app_kwargs)
     app.state.engine = engine
+    hosts = allowed_hosts if allowed_hosts is not None else DEFAULT_ALLOWED_HOSTS
+    if "*" not in hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    def view_token(client: str | None, seq: int | None):
+        return engine.note_view_request(client, seq)
+
+    def stale(exc: StaleRequestError) -> HTTPException:
+        # 409: the browser already moved on; it aborts/ignores these responses.
+        return HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/meta")
     def api_meta() -> dict[str, Any]:
@@ -110,7 +141,12 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/signals")
-    def api_signals(req: SignalsQueryRequest) -> dict[str, Any]:
+    def api_signals(
+        req: SignalsQueryRequest,
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None),
+    ) -> dict[str, Any]:
+        token = view_token(x_view_client, x_view_seq)
         try:
             return engine.query_signals(
                 chrom=req.chrom,
@@ -118,7 +154,10 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
                 end=req.end,
                 width_px=req.width_px,
                 tracks=[t.model_dump() for t in req.tracks],
+                view_token=token,
             )
+        except StaleRequestError as exc:
+            raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
@@ -129,9 +168,14 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
         chrom: str = Query(...),
         start: int = Query(...),
         end: int = Query(...),
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None),
     ) -> dict[str, Any]:
+        token = view_token(x_view_client, x_view_seq)
         try:
-            return engine.query_sequence(chrom, start, end)
+            return engine.query_sequence(chrom, start, end, view_token=token)
+        except StaleRequestError as exc:
+            raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -260,7 +304,10 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
         rel_thresh: float = Query(default=0.82, ge=0.0, le=1.0),
         prior: float | None = Query(default=None),
         strand_mode: str = Query(default="both"),
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None),
     ) -> dict[str, Any]:
+        token = view_token(x_view_client, x_view_seq)
         try:
             return engine.query_pssm_hits(
                 pssm_id=pssm_id,
@@ -270,7 +317,10 @@ def create_app(db_path: str | Path, datasets: list[str] | None = None) -> FastAP
                 rel_thresh=rel_thresh,
                 prior=prior,
                 strand_mode=strand_mode,
+                view_token=token,
             )
+        except StaleRequestError as exc:
+            raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:

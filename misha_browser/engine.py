@@ -7,15 +7,19 @@ Follows pymisha-core and pymisha-anti-patterns conventions strictly:
 - Unifies binned queries sharing the same effective bin size into a single gextract (A10).
 - Applies NaN-to-zero replacement inside misha expressions, not post-extract (A11).
 - Uses integer division for midpoints (A7) and percentiles= for gquantiles (A16).
+- Runs slow genome-wide jobs (gscreen, gquantiles) in a worker process (see worker.py)
+  so they never hold the interactive lock.
 """
 
 from __future__ import annotations
 
 import math
-import os
+import multiprocessing as mp
 import re
 import threading
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +28,7 @@ import pandas as pd
 import pymisha as pm
 import yaml
 
+from . import worker
 from .pssm import (
     calibrate_pssm,
     iupac_to_pssm,
@@ -43,6 +48,10 @@ MAX_SEQUENCE_SPAN = 50_000
 MAX_PSSM_HITS_SPAN = 250_000
 MAX_PSSM_HITS_RETURNED = 1_500
 INTERVAL_CACHE_LIMIT = 24
+GENE_CACHE_LIMIT = 12
+VIEW_CLIENT_LIMIT = 256
+# Exons of one transcript name further apart than this are treated as separate loci.
+MAX_TRANSCRIPT_EXON_GAP = 5_000_000
 
 VALID_FUNCS = {
     "avg",
@@ -95,6 +104,14 @@ def _natural_chrom_key(chrom: str) -> tuple[int, int, str]:
     return (group + 2, 0, chrom)
 
 
+# Placeholder / predicted gene symbols across common genomes (mouse Gm123, human LOC123, RIKEN clones...).
+_PREDICTED_GENE_RE = re.compile(r"^(Gm\d+|LOC\d+|LINC\d+|ENS[A-Z]*G\d+)$|Rik$|^\d")
+
+
+class StaleRequestError(Exception):
+    """A viewport request was superseded by a newer one from the same client."""
+
+
 def _clean_float_list(arr: np.ndarray) -> list[float | None]:
     """Convert a float numpy array into JSON-safe Python floats/None."""
     out: list[float | None] = []
@@ -114,67 +131,161 @@ class MishaEngine:
         self.datasets = [str(Path(d).expanduser().resolve()) for d in (datasets or [])]
         self._lock = threading.RLock()
 
-        with self._lock:
-            pm.CONFIG["multitasking"] = False
-            pm.CONFIG["max_data_size"] = 50_000_000
-            pm.gsetroot(self.db_path)
-            for ds in self.datasets:
-                pm.gdataset_load(ds)
-
-            self.gdb_info = pm.gdb_info()
-            self.genome_name = self._read_genome_name()
-
-            # Build chromosome table
-            chrom_df = self.gdb_info.get("chromosomes")
-            if chrom_df is None or len(chrom_df) == 0:
-                all_iv = pm.gintervals_all()
-                chrom_records = [
-                    {"chrom": str(r["chrom"]), "size": int(r["end"])}
-                    for _, r in all_iv.iterrows()
-                ]
-            else:
-                chrom_records = [
-                    {"chrom": str(r["chrom"]), "size": int(r["size"])}
-                    for _, r in chrom_df.iterrows()
-                ]
-            chrom_records.sort(key=lambda r: _natural_chrom_key(r["chrom"]))
-            self.chromosomes: list[dict[str, Any]] = chrom_records
-            self.chrom_sizes: dict[str, int] = {r["chrom"]: r["size"] for r in chrom_records}
-
-            # Catalog tracks & interval sets
-            self._track_names: list[str] = sorted(pm.gtrack_ls() or [])
-            self._interval_names: list[str] = sorted(pm.gintervals_ls() or [])
-            self._track_info_cache: dict[str, dict[str, Any]] = {}
-            if len(self._track_names) <= 500:
-                for t in self._track_names:
-                    self._get_track_info_locked(t)
-
-            # Detect special annotation sets
-            self.cytoband_set = self._find_interval_set(
-                ["cytoband", "intervs.global.cytoband"]
-            )
-            self.exons_set = self._find_interval_set(
-                ["exons", "intervs.global.exon", "intervs.global.exons"]
-            )
-            self.tss_set = self._find_interval_set(["tss", "intervs.global.tss"])
-            self.utr5_set = self._find_interval_set(["utr5", "intervs.global.utr5"])
-            self.utr3_set = self._find_interval_set(["utr3", "intervs.global.utr3"])
-
-        # Caches
+        # Guards the OrderedDict caches, which are touched outside self._lock.
+        self._cache_lock = threading.Lock()
         self._iv_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._gene_chrom_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cytoband_cache: dict[str, list[dict[str, Any]]] = {}
         self._gene_index: list[dict[str, Any]] | None = None
         self._gene_index_lock = threading.Lock()
         self._user_vtracks: dict[str, dict[str, Any]] = {}
+
+        # Latest viewport sequence number per browser client (stale-request skipping).
+        self._view_lock = threading.Lock()
+        self._view_latest: OrderedDict[str, int] = OrderedDict()
+
+        # Separate process for slow genome-wide jobs (gscreen / gquantiles).
+        self._catalog_version = 0
+        self._pool: ProcessPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
+
+        with self._lock:
+            pm.CONFIG["multitasking"] = False
+            pm.CONFIG["max_data_size"] = 50_000_000
+            pm.gsetroot(self.db_path)
+            for ds in self.datasets:
+                pm.gdataset_load(ds)
+            self.genome_name = self._read_genome_name()
+            self._load_catalog_locked()
+
         self._pssms: dict[str, dict[str, Any]] = {}
         self._pssms.update(load_builtin_pssms())
         self._pssms.update(load_db_pssms(Path(self.db_path)))
 
-        # Kick off lightweight background build of the gene search index
+        self._start_gene_index_build()
+
+    def _load_catalog_locked(self) -> None:
+        """(Re)read chromosomes, tracks, interval sets and annotation sets. Caller holds self._lock."""
+        self.gdb_info = pm.gdb_info()
+
+        chrom_df = self.gdb_info.get("chromosomes")
+        if chrom_df is None or len(chrom_df) == 0:
+            all_iv = pm.gintervals_all()
+            chrom_records = [
+                {"chrom": str(r["chrom"]), "size": int(r["end"])}
+                for _, r in all_iv.iterrows()
+            ]
+        else:
+            chrom_records = [
+                {"chrom": str(r["chrom"]), "size": int(r["size"])}
+                for _, r in chrom_df.iterrows()
+            ]
+        chrom_records.sort(key=lambda r: _natural_chrom_key(r["chrom"]))
+        self.chromosomes: list[dict[str, Any]] = chrom_records
+        self.chrom_sizes: dict[str, int] = {r["chrom"]: r["size"] for r in chrom_records}
+
+        self._track_names: list[str] = sorted(pm.gtrack_ls() or [])
+        self._interval_names: list[str] = sorted(pm.gintervals_ls() or [])
+        self._track_info_cache: dict[str, dict[str, Any]] = {}
+        if len(self._track_names) <= 500:
+            for t in self._track_names:
+                self._get_track_info_locked(t)
+
+        self.cytoband_set = self._find_interval_set(["cytoband", "intervs.global.cytoband"])
+        self.exons_set = self._find_interval_set(
+            ["exons", "intervs.global.exon", "intervs.global.exons"]
+        )
+        self.tss_set = self._find_interval_set(["tss", "intervs.global.tss"])
+        self.utr5_set = self._find_interval_set(["utr5", "intervs.global.utr5"])
+        self.utr3_set = self._find_interval_set(["utr3", "intervs.global.utr3"])
+
+    def _start_gene_index_build(self) -> None:
         if self.exons_set or self.tss_set:
-            t = threading.Thread(target=self._ensure_gene_index, daemon=True)
-            t.start()
+            threading.Thread(target=self._ensure_gene_index, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Stale viewport request skipping
+    # ------------------------------------------------------------------
+
+    def note_view_request(self, client: str | None, seq: int | None) -> tuple[str, int] | None:
+        """Record a viewport request on arrival. Returns a token for check_view()."""
+        if not client or seq is None:
+            return None
+        client = client[:64]
+        with self._view_lock:
+            if seq > self._view_latest.get(client, -1):
+                self._view_latest[client] = seq
+            self._view_latest.move_to_end(client)
+            while len(self._view_latest) > VIEW_CLIENT_LIMIT:
+                self._view_latest.popitem(last=False)
+        return (client, seq)
+
+    def check_view(self, token: tuple[str, int] | None) -> None:
+        """Raise StaleRequestError if a newer viewport request from this client arrived."""
+        if token is None:
+            return
+        client, seq = token
+        with self._view_lock:
+            latest = self._view_latest.get(client)
+        if latest is not None and seq < latest:
+            raise StaleRequestError(f"Superseded viewport request (seq {seq} < {latest})")
+
+    # ------------------------------------------------------------------
+    # Worker process for heavy jobs
+    # ------------------------------------------------------------------
+
+    def _worker_ctx(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "db_path": self.db_path,
+                "datasets": list(self.datasets),
+                "catalog_version": self._catalog_version,
+                "vtracks": [dict(v) for v in self._user_vtracks.values()],
+            }
+
+    def _get_pool(self) -> ProcessPoolExecutor:
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+            return self._pool
+
+    def warm_worker(self) -> None:
+        """Start the worker process and connect it to the DB in the background."""
+        try:
+            self._get_pool().submit(worker.warm, self.db_path, list(self.datasets), self._catalog_version)
+        except Exception:
+            pass
+
+    def _run_heavy(self, fn, *args: Any) -> Any:
+        """Run a worker function in the worker process; fall back to in-process on failure."""
+        ctx = self._worker_ctx()
+        for _attempt in range(2):  # a crashed worker gets replaced once
+            try:
+                future = self._get_pool().submit(fn, ctx, *args)
+                return future.result()
+            except BrokenProcessPool:
+                self._discard_pool()
+            except RuntimeError as exc:
+                # e.g. "cannot schedule new futures after shutdown"; job errors from
+                # pymisha itself are re-raised unchanged.
+                if "futures" not in str(exc) and "shutdown" not in str(exc):
+                    raise
+                self._discard_pool()
+        # Fallback: same code, in this process, under the engine lock.
+        with self._lock:
+            return fn(ctx, *args)
+
+    def _discard_pool(self) -> None:
+        with self._pool_lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def shutdown(self) -> None:
+        with self._pool_lock:
+            if self._pool is not None:
+                self._pool.shutdown(wait=False, cancel_futures=True)
+                self._pool = None
 
     def _read_genome_name(self) -> str:
         info_file = Path(self.db_path) / "genome_info.yaml"
@@ -221,19 +332,22 @@ class MishaEngine:
             return self._get_track_info_locked(track)
 
     def reload_db(self) -> dict[str, Any]:
-        """Refresh catalog if tracks/intervals were added on disk."""
+        """Refresh the whole catalog after tracks / interval sets changed on disk."""
         with self._lock:
             pm.gdb_reload()
-            self._track_names = sorted(pm.gtrack_ls() or [])
-            self._interval_names = sorted(pm.gintervals_ls() or [])
-            self._track_info_cache.clear()
-            if len(self._track_names) <= 500:
-                for t in self._track_names:
-                    self._get_track_info_locked(t)
-            self._iv_cache.clear()
-            self._gene_chrom_cache.clear()
-            self._cytoband_cache.clear()
+            self._load_catalog_locked()
+            self._catalog_version += 1
+            with self._cache_lock:
+                self._iv_cache.clear()
+                self._gene_chrom_cache.clear()
+                self._cytoband_cache.clear()
+            self._pssms = {k: v for k, v in self._pssms.items() if v["source"] != "db"}
             self._pssms.update(load_db_pssms(Path(self.db_path)))
+        # Reset the gene search index outside self._lock: an in-flight build holds
+        # _gene_index_lock while waiting for self._lock, so taking both here would deadlock.
+        with self._gene_index_lock:
+            self._gene_index = None
+        self._start_gene_index_build()
         return self.get_metadata()
 
     def get_metadata(self) -> dict[str, Any]:
@@ -288,7 +402,7 @@ class MishaEngine:
                 if genes["records"]:
                     # Pick the first multi-exon gene with a real symbol if available
                     pick = next(
-                        (g for g in genes["records"] if len(g["exons"]) >= 2 and not g["geneName"].startswith("Gm")),
+                        (g for g in genes["records"] if len(g["exons"]) >= 2 and not _PREDICTED_GENE_RE.search(g["geneName"])),
                         genes["records"][0],
                     )
                     pad = max(5_000, (pick["end"] - pick["start"]) // 4)
@@ -407,7 +521,9 @@ class MishaEngine:
         end: int,
         width_px: int,
         tracks: list[dict[str, Any]],
+        view_token: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
+        self.check_view(view_token)
         chrom, start, end = self.clamp_region(chrom, start, end)
         span = end - start
         target_bins = max(200, min(2400, int(max(300, width_px) * 1.25)))
@@ -420,6 +536,8 @@ class MishaEngine:
         sparse_native_jobs: list[dict[str, Any]] = []
 
         with self._lock:
+            # Requests queue on this lock; skip ones superseded while waiting.
+            self.check_view(view_token)
             vp = pm.gintervals(chrom, start, end)
 
             for idx, req in enumerate(tracks):
@@ -457,6 +575,7 @@ class MishaEngine:
                         sparse_native_jobs.append(
                             {
                                 "id": tid,
+                                "idx": idx,
                                 "track": tname,
                                 "func": func,
                                 "nan_as_zero": nan_as_zero,
@@ -500,7 +619,7 @@ class MishaEngine:
                     pm.gvtrack_create(vt_name, src=tname, **vt_kwargs)
 
                     expr = (
-                        f"np.where(np.isnan({vt_name}), 0, {vt_name})"
+                        worker.nan_to_zero_expr(vt_name)
                         if nan_as_zero
                         else vt_name
                     )
@@ -537,7 +656,7 @@ class MishaEngine:
                     clamped = req_bin < min_safe_bin
                     eff_bin = min_safe_bin if clamped else req_bin
                     expr = (
-                        f"np.where(np.isnan(({raw_expr})), 0, ({raw_expr}))"
+                        worker.nan_to_zero_expr(raw_expr)
                         if nan_as_zero
                         else raw_expr
                     )
@@ -654,7 +773,7 @@ class MishaEngine:
                     pm.gvtrack_create(vt_name, src=None, **vt_kwargs)
 
                     expr = (
-                        f"np.where(np.isnan({vt_name}), 0, {vt_name})"
+                        worker.nan_to_zero_expr(vt_name)
                         if nan_as_zero
                         else vt_name
                     )
@@ -703,17 +822,18 @@ class MishaEngine:
                     elif len(df) > MAX_NATIVE_SPARSE_POINTS:
                         # Too dense for native points; transparently fall back to binned vtrack
                         eff_bin = max(job["auto_binsize"], job["min_safe_bin"])
-                        vt_name = f"_mb_fb_{tid}"
+                        # Index-based name: reused across requests, so nothing accumulates.
+                        vt_name = f"_mb_fb_{job['idx']}"
                         pm.gvtrack_create(vt_name, src=tname, func=job["func"])
                         expr = (
-                            f"np.where(np.isnan({vt_name}), 0, {vt_name})"
+                            worker.nan_to_zero_expr(vt_name)
                             if job["nan_as_zero"]
                             else vt_name
                         )
                         binned_groups.setdefault(eff_bin, []).append(
                             {
                                 "id": tid,
-                                "col": f"fb_{tid}",
+                                "col": f"fb_{job['idx']}",
                                 "expr": expr,
                                 "requested_binsize": "native",
                                 "effective_binsize": eff_bin,
@@ -844,26 +964,19 @@ class MishaEngine:
         p = float(percentile)
         if not (0.0 <= p <= 1.0):
             raise ValueError("percentile must be between 0 and 1.")
-        with self._lock:
-            if chrom:
-                if chrom not in self.chrom_sizes:
-                    raise ValueError(f"Unknown chromosome: {chrom}")
-                scope = pm.gintervals(chrom, 0, self.chrom_sizes[chrom])
-            else:
-                scope = pm.gintervals_all()
-            full_expr = (
-                f"np.where(np.isnan(({expr})), 0, ({expr}))" if nan_as_zero else expr
-            )
-            kwargs: dict[str, Any] = {"percentiles": p, "intervals": scope}
-            if iterator is not None:
-                kwargs["iterator"] = int(iterator)
-            q = pm.gquantiles(full_expr, **kwargs)
-            val = float(np.asarray(q).ravel()[0])
-            if math.isnan(val) or math.isinf(val):
-                val_out: float | None = None
-            else:
-                val_out = val
-            return {"expr": expr, "percentile": p, "chrom": chrom, "value": val_out}
+        if chrom and chrom not in self.chrom_sizes:
+            raise ValueError(f"Unknown chromosome: {chrom}")
+        # Genome-wide quantiles can be slow: run in the worker process, not under self._lock.
+        val = self._run_heavy(
+            worker.run_quantile,
+            expr,
+            p,
+            chrom or None,
+            self.chrom_sizes.get(chrom) if chrom else None,
+            bool(nan_as_zero),
+            iterator,
+        )
+        return {"expr": expr, "percentile": p, "chrom": chrom, "value": val}
 
     # ------------------------------------------------------------------
     # Live gscreen peak / region finder
@@ -882,70 +995,29 @@ class MishaEngine:
             raise ValueError("Screen expression cannot be empty.")
         it = max(1, int(iterator))
         max_regions = max(1, min(2_000, int(max_regions)))
+        if chrom and chrom not in self.chrom_sizes:
+            raise ValueError(f"Unknown chromosome: {chrom}")
 
-        with self._lock:
-            if chrom:
-                if chrom not in self.chrom_sizes:
-                    raise ValueError(f"Unknown chromosome: {chrom}")
-                scope = pm.gintervals(chrom, 0, self.chrom_sizes[chrom])
-            else:
-                scope = pm.gintervals_all()
-
-            peaks = pm.gscreen(expr, intervals=scope, iterator=it)
-            if peaks is None or len(peaks) == 0:
-                return {"expr": expr, "chrom": chrom, "iterator": it, "total": 0, "regions": []}
-
-            peaks = pm.gintervals_canonic(peaks)
-            total = int(len(peaks))
-
-            scores: np.ndarray | None = None
-            if rank_track and rank_track.strip():
-                rt = rank_track.strip()
-                # Score each screened interval by max signal (Rule 1: vtrack in C++)
-                if pm.gtrack_exists(rt):
-                    pm.gvtrack_create("_mb_scr_rank", src=rt, func="max")
-                    score_expr = "_mb_scr_rank"
-                else:
-                    score_expr = rt
-                sub_peaks = peaks if total <= 25_000 else peaks.iloc[:25_000].reset_index(drop=True)
-                sc_df = pm.gextract(score_expr, intervals=sub_peaks, iterator=sub_peaks, colnames=["score"])
-                if sc_df is not None and len(sc_df) == len(sub_peaks):
-                    # A14: restore input order by intervalID before pairing
-                    sc_df = sc_df.sort_values("intervalID")
-                    scores = sc_df["score"].to_numpy(dtype=np.float64, copy=False)
-                    peaks = sub_peaks
-
-            if scores is not None:
-                order = np.argsort(np.where(np.isfinite(scores), -scores, np.inf))[:max_regions]
-                regions = []
-                for idx in order.tolist():
-                    row = peaks.iloc[idx]
-                    sc = float(scores[idx]) if np.isfinite(scores[idx]) else None
-                    regions.append(
-                        {
-                            "chrom": str(row["chrom"]),
-                            "start": int(row["start"]),
-                            "end": int(row["end"]),
-                            "score": round(sc, 4) if sc is not None else None,
-                        }
-                    )
-            else:
-                sub = peaks.iloc[:max_regions]
-                regions = [
-                    {
-                        "chrom": str(row.chrom),
-                        "start": int(row.start),
-                        "end": int(row.end),
-                    }
-                    for row in sub.itertuples(index=False)
-                ]
-
+        # gscreen over a whole genome can take minutes: run it in the worker process so
+        # viewport requests are not blocked behind self._lock meanwhile.
+        res = self._run_heavy(
+            worker.run_screen,
+            expr,
+            chrom or None,
+            self.chrom_sizes.get(chrom) if chrom else None,
+            it,
+            max_regions,
+            rank_track,
+        )
+        regions = res["regions"]
         return {
             "expr": expr,
             "chrom": chrom,
             "iterator": it,
-            "total": total,
-            "truncated": total > len(regions),
+            "total": res["total"],
+            "truncated": res["total"] > len(regions),
+            "ranked": res["ranked"],
+            "rank_note": res["rank_note"],
             "regions": regions,
         }
 
@@ -953,7 +1025,9 @@ class MishaEngine:
     # Reference DNA sequence
     # ------------------------------------------------------------------
 
-    def query_sequence(self, chrom: str, start: int, end: int) -> dict[str, Any]:
+    def query_sequence(
+        self, chrom: str, start: int, end: int, view_token: tuple[str, int] | None = None
+    ) -> dict[str, Any]:
         chrom, start, end = self.clamp_region(chrom, start, end)
         span = end - start
         if span > MAX_SEQUENCE_SPAN:
@@ -966,6 +1040,7 @@ class MishaEngine:
                 "max_span": MAX_SEQUENCE_SPAN,
             }
         with self._lock:
+            self.check_view(view_token)
             iv = pm.gintervals(chrom, start, end)
             seq_list = pm.gseq_extract(iv)
             seq = str(seq_list[0]) if seq_list else ""
@@ -984,12 +1059,10 @@ class MishaEngine:
     def query_cytobands(self, chrom: str) -> dict[str, Any]:
         if chrom not in self.chrom_sizes:
             raise ValueError(f"Unknown chromosome: {chrom}")
-        if chrom in self._cytoband_cache:
-            return {
-                "chrom": chrom,
-                "size": self.chrom_sizes[chrom],
-                "bands": self._cytoband_cache[chrom],
-            }
+        with self._cache_lock:
+            cached = self._cytoband_cache.get(chrom)
+        if cached is not None:
+            return {"chrom": chrom, "size": self.chrom_sizes[chrom], "bands": cached}
         bands: list[dict[str, Any]] = []
         if self.cytoband_set:
             with self._lock:
@@ -1007,7 +1080,8 @@ class MishaEngine:
                             "stain": str(r["stain"]) if has_stain and pd.notna(r["stain"]) else "gneg",
                         }
                     )
-        self._cytoband_cache[chrom] = bands
+        with self._cache_lock:
+            self._cytoband_cache[chrom] = bands
         return {"chrom": chrom, "size": self.chrom_sizes[chrom], "bands": bands}
 
     # ------------------------------------------------------------------
@@ -1016,10 +1090,11 @@ class MishaEngine:
 
     def _load_interval_chrom(self, name: str, chrom: str) -> dict[str, Any]:
         key = (name, chrom)
-        cached = self._iv_cache.get(key)
-        if cached is not None:
-            self._iv_cache.move_to_end(key)
-            return cached
+        with self._cache_lock:
+            cached = self._iv_cache.get(key)
+            if cached is not None:
+                self._iv_cache.move_to_end(key)
+                return cached
 
         with self._lock:
             if not pm.gintervals_exists(name):
@@ -1045,9 +1120,10 @@ class MishaEngine:
                 "prefix_max_end": prefix_max_end,
             }
 
-        self._iv_cache[key] = entry
-        while len(self._iv_cache) > INTERVAL_CACHE_LIMIT:
-            self._iv_cache.popitem(last=False)
+        with self._cache_lock:
+            self._iv_cache[key] = entry
+            while len(self._iv_cache) > INTERVAL_CACHE_LIMIT:
+                self._iv_cache.popitem(last=False)
         return entry
 
     def query_intervals(
@@ -1141,75 +1217,83 @@ class MishaEngine:
     # Composite IGV Gene Models (from exons / tss)
     # ------------------------------------------------------------------
 
-    def _load_genes_for_chrom(self, chrom: str) -> dict[str, Any]:
-        cached = self._gene_chrom_cache.get(chrom)
-        if cached is not None:
-            self._gene_chrom_cache.move_to_end(chrom)
-            return cached
+    def _cache_genes(self, chrom: str, entry: dict[str, Any]) -> dict[str, Any]:
+        with self._cache_lock:
+            self._gene_chrom_cache[chrom] = entry
+            while len(self._gene_chrom_cache) > GENE_CACHE_LIMIT:
+                self._gene_chrom_cache.popitem(last=False)
+        return entry
 
+    def _load_genes_for_chrom(self, chrom: str) -> dict[str, Any]:
+        with self._cache_lock:
+            cached = self._gene_chrom_cache.get(chrom)
+            if cached is not None:
+                self._gene_chrom_cache.move_to_end(chrom)
+                return cached
+
+        empty = {
+            "records": [],
+            "starts": np.empty(0, dtype=np.int64),
+            "ends": np.empty(0, dtype=np.int64),
+            "prefix_max_end": np.empty(0, dtype=np.int64),
+        }
         if not self.exons_set:
-            empty = {
-                "records": [],
-                "starts": np.empty(0, dtype=np.int64),
-                "ends": np.empty(0, dtype=np.int64),
-                "prefix_max_end": np.empty(0, dtype=np.int64),
-            }
-            self._gene_chrom_cache[chrom] = empty
-            return empty
+            return self._cache_genes(chrom, empty)
 
         with self._lock:
             df = pm.gintervals_load(self.exons_set, chrom=chrom)
-
         if df is None or len(df) == 0:
-            empty = {
-                "records": [],
-                "starts": np.empty(0, dtype=np.int64),
-                "ends": np.empty(0, dtype=np.int64),
-                "prefix_max_end": np.empty(0, dtype=np.int64),
-            }
-            self._gene_chrom_cache[chrom] = empty
-            return empty
+            return self._cache_genes(chrom, empty)
 
         has_gene = "geneName" in df.columns
         has_name = "name" in df.columns
         has_strand = "strand" in df.columns
 
-        grouped: dict[tuple[str, str, int], list[tuple[int, int]]] = {}
+        # An exon row's `name` may list every transcript sharing it ("NM_1;XM_2"),
+        # so assign the exon to each listed transcript rather than to the joined string.
+        grouped: dict[tuple[str, str, int], set[tuple[int, int]]] = {}
         for row in df.itertuples(index=False):
-            tx = str(getattr(row, "name")) if has_name and pd.notna(getattr(row, "name")) else ""
-            gene = str(getattr(row, "geneName")) if has_gene and pd.notna(getattr(row, "geneName")) else tx
+            raw_tx = str(getattr(row, "name")) if has_name and pd.notna(getattr(row, "name")) else ""
+            gene = str(getattr(row, "geneName")) if has_gene and pd.notna(getattr(row, "geneName")) else ""
             strand = int(getattr(row, "strand")) if has_strand and pd.notna(getattr(row, "strand")) else 0
-            key = (tx or gene, gene or tx, strand)
-            grouped.setdefault(key, []).append((int(row.start), int(row.end)))
+            txs = [t.strip() for t in raw_tx.split(";") if t.strip()] or [gene]
+            for tx in txs:
+                key = (tx or gene, gene or tx, strand)
+                grouped.setdefault(key, set()).add((int(row.start), int(row.end)))
 
         records: list[dict[str, Any]] = []
-        for (tx, gene, strand), exons in grouped.items():
-            exons.sort()
-            records.append(
-                {
-                    "name": tx,
-                    "geneName": gene,
-                    "strand": strand,
-                    "start": exons[0][0],
-                    "end": max(e[1] for e in exons),
-                    "exons": [[s, e] for s, e in exons],
-                }
-            )
+        for (tx, gene, strand), exon_set in grouped.items():
+            exons = sorted(exon_set)
+            # The same transcript name at distant loci (e.g. duplicated genes) must not
+            # become one giant model; split where consecutive exons are far apart.
+            clusters: list[list[tuple[int, int]]] = [[exons[0]]]
+            cluster_end = exons[0][1]
+            for ex in exons[1:]:
+                if ex[0] - cluster_end > MAX_TRANSCRIPT_EXON_GAP:
+                    clusters.append([ex])
+                else:
+                    clusters[-1].append(ex)
+                cluster_end = max(cluster_end, ex[1])
+            for cl in clusters:
+                records.append(
+                    {
+                        "name": tx,
+                        "geneName": gene,
+                        "strand": strand,
+                        "start": cl[0][0],
+                        "end": max(e[1] for e in cl),
+                        "exons": [[a, b] for a, b in cl],
+                    }
+                )
 
         records.sort(key=lambda r: (r["start"], r["end"]))
         starts = np.array([r["start"] for r in records], dtype=np.int64)
         ends = np.array([r["end"] for r in records], dtype=np.int64)
         prefix_max_end = np.maximum.accumulate(ends) if len(ends) else np.empty(0, dtype=np.int64)
-        entry = {
-            "records": records,
-            "starts": starts,
-            "ends": ends,
-            "prefix_max_end": prefix_max_end,
-        }
-        self._gene_chrom_cache[chrom] = entry
-        while len(self._gene_chrom_cache) > 12:
-            self._gene_chrom_cache.popitem(last=False)
-        return entry
+        return self._cache_genes(
+            chrom,
+            {"records": records, "starts": starts, "ends": ends, "prefix_max_end": prefix_max_end},
+        )
 
     def query_genes(
         self,
@@ -1443,7 +1527,8 @@ class MishaEngine:
                     base_id = f"m_{base_id}"
                 pssm_id = base_id
                 suffix = 2
-                while pssm_id in self._pssms and self._pssms[pssm_id]["source"] == "builtin":
+                # Re-importing a custom motif replaces it; builtin / DB motifs are never overwritten.
+                while pssm_id in self._pssms and self._pssms[pssm_id]["source"] != "custom":
                     pssm_id = f"{base_id}_{suffix}"
                     suffix += 1
                 rec = make_pssm_record(
@@ -1474,12 +1559,15 @@ class MishaEngine:
         rel_thresh: float = 0.82,
         prior: float | None = None,
         strand_mode: str = "both",
+        view_token: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
+        self.check_view(view_token)
         chrom, start, end = self.clamp_region(chrom, start, end)
         span = end - start
         rel_thresh = max(0.0, min(1.0, float(rel_thresh)))
 
         with self._lock:
+            self.check_view(view_token)
             rec = self._pssms.get(pssm_id)
             if rec is None:
                 raise ValueError(f"PSSM not found: {pssm_id}")

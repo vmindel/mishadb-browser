@@ -43,7 +43,10 @@ python3 -m venv .venv
 | `--dataset PATH` | *(none)* | Optional extra Misha dataset directory (`gdataset_load`, repeatable) |
 | `--host HOST` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8765` | Bind port |
+| `--allowed-host NAME` | *(none)* | Extra `Host` header value to accept (repeatable; `*` accepts any). Needed for remote access when binding to a non-loopback address |
 | `--no-open` | `false` | Do not auto-open a browser tab on launch |
+
+> **Security:** the server has no authentication. It binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` (this blocks DNS-rebinding attacks from web pages you visit). Binding to `0.0.0.0` exposes every track in the DB to your network; do it only on a trusted network, together with `--allowed-host <your-hostname-or-ip>`.
 
 ---
 
@@ -59,6 +62,19 @@ python3 -m venv .venv
 | Previous / Next peak | `[` / `]` (when a `gscreen` or BED peak queue is loaded) |
 | Toggle left explorer | `b` |
 
+**Coordinates** are misha-native: 0-based, half-open (`chr1:1000-2000` covers bases 1000…1999 in 0-based terms). This is what `pymisha` uses, and what the *Copy `pymisha` snippet* export emits; note that IGV and the UCSC browser *display* 1-based starts, so a locus copied from them is off by one at the start.
+
+---
+
+## Tests
+
+```bash
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest
+```
+
+`tests/test_pssm.py` needs no database. `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent.
+
 ---
 
 ## Documentation & Architecture
@@ -73,7 +89,8 @@ See [docs/guide.md](docs/guide.md) for:
 ```text
 misha_browser/
 ├── cli.py           # CLI launcher (`misha-browser`)
-├── engine.py        # Thread-safe pymisha query engine, caching, gextract batching, gscreen
+├── engine.py        # Thread-safe pymisha query engine, caching, gextract batching
+├── worker.py        # Separate process for slow genome-wide jobs (gscreen, gquantiles)
 ├── pssm.py          # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
 ├── server.py        # FastAPI application & REST API
 └── static/

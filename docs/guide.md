@@ -91,7 +91,12 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ---
 
-## 7. Design Notes (pymisha Safety)
+## 7. Design Notes (pymisha Safety & Responsiveness)
 
-- `pm.CONFIG["multitasking"] = False` is set inside the web server and all `pymisha` calls are serialized via an `RLock` to prevent fork deadlocks and global state races.
-- The browser is strictly **read-only** with respect to the connected Misha DB on disk—all live expressions, virtual tracks, and custom PSSMs live in memory for the session.
+- `pm.CONFIG["multitasking"] = False` is set inside the web server and all interactive `pymisha` calls are serialized via an `RLock` to prevent fork deadlocks and global state races.
+- **Slow jobs run in a worker process.** `gscreen` and `gquantiles` (which can scan a whole genome for minutes) run in a single spawned worker process with its own `gsetroot` and a synced copy of the session's virtual tracks, so panning and zooming stay responsive meanwhile. If the worker cannot be started, they run in-process as a fallback.
+- **Superseded viewport requests are skipped.** The browser tags each viewport refresh with `X-View-Client` / `X-View-Seq` headers. Requests queued behind the lock that have since been superseded by a newer refresh from the same page are answered with `409` instead of being computed.
+- **Peak ranking** scores every screened region (up to 1,000,000); beyond that, or when a rank expression yields no scores, the response carries a `rank_note` and the UI shows it instead of silently returning unranked regions.
+- **Host check:** only `localhost` Host headers are accepted by default (see README, *Security*).
+- The browser is strictly **read-only** with respect to the connected Misha DB on disk—all live expressions, virtual tracks, and custom PSSMs live in memory for the session. Custom motifs never overwrite builtin or DB motifs with the same id.
+- **Reload** (`POST /api/reload`) re-reads chromosomes, tracks, interval sets, annotation sets (cytoband / exons / TSS), DB motifs, and rebuilds the gene search index.

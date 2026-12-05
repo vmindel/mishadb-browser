@@ -1,231 +1,288 @@
-"""End-to-end API verification against the connected Misha DB."""
+"""End-to-end API tests against a connected Misha DB.
+
+These need the mm10 DB the project was developed against (``./db`` symlink, or the
+``MISHA_BROWSER_TEST_DB`` environment variable). They are skipped when it is absent.
+Run with ``pytest`` (or ``python tests/test_api.py``).
+"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from misha_browser.server import create_app
 
 
-DB_PATH = Path(__file__).resolve().parent.parent / "db"
+DB_PATH = Path(
+    os.environ.get("MISHA_BROWSER_TEST_DB", Path(__file__).resolve().parent.parent / "db")
+)
+
+pytestmark = pytest.mark.skipif(not DB_PATH.exists(), reason=f"Misha test DB not found at {DB_PATH}")
 
 
-def run_all() -> None:
+@pytest.fixture(scope="module")
+def client():
     app = create_app(DB_PATH)
-    client = TestClient(app)
+    with TestClient(app) as c:  # context manager runs lifespan (worker start/stop)
+        yield c
 
-    # 1. Static frontend assets
+
+@pytest.fixture(scope="module")
+def meta(client):
+    return client.get("/api/meta").json()
+
+
+@pytest.fixture(scope="module")
+def dense_t(meta):
+    return next(t["name"] for t in meta["tracks"] if t["type"] == "dense")
+
+
+@pytest.fixture(scope="module")
+def sparse_t(meta):
+    return next(t["name"] for t in meta["tracks"] if t["type"] == "sparse")
+
+
+def _signals(client, tracks, chrom="chr1", start=3_670_000, end=3_680_000, width_px=1200, headers=None):
+    r = client.post(
+        "/api/signals",
+        json={"chrom": chrom, "start": start, "end": end, "width_px": width_px, "tracks": tracks},
+        headers=headers or {},
+    )
+    return r
+
+
+def test_static_assets(client):
     for path in ["/", "/static/styles.css", "/static/renderer.js", "/static/app.js"]:
         r = client.get(path)
         assert r.status_code == 200, f"GET {path} failed: {r.status_code}"
         assert len(r.text) > 100
-    print("[PASS] Static frontend assets served")
 
-    # 2. Metadata
-    meta = client.get("/api/meta").json()
+
+def test_meta(meta):
     assert meta["genome"] == "mm10"
     assert len(meta["tracks"]) > 0
     assert meta["has_cytoband"] is True
     assert meta["has_genes"] is True
-    dense_t = next(t["name"] for t in meta["tracks"] if t["type"] == "dense")
-    sparse_t = next(t["name"] for t in meta["tracks"] if t["type"] == "sparse")
-    print(f"[PASS] /api/meta: {meta['genome']}, {len(meta['tracks'])} tracks, {len(meta['intervals'])} interval sets")
 
-    # 3. Cytobands
+
+def test_cytobands(client):
     cyto = client.get("/api/cytobands", params={"chrom": "chr1"}).json()
     assert cyto["size"] > 100_000_000
     assert len(cyto["bands"]) > 10
-    print(f"[PASS] /api/cytobands: chr1 has {len(cyto['bands'])} bands")
 
-    # 4. Reference DNA sequence (100bp + 10kb FASTA + >50kb guard)
+
+def test_sequence(client):
     seq = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_671_450, "end": 3_671_550}).json()
-    assert seq["too_wide"] is False
-    assert len(seq["sequence"]) == 100
+    assert seq["too_wide"] is False and len(seq["sequence"]) == 100
     seq_10k = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_670_000, "end": 3_680_000}).json()
     assert seq_10k["too_wide"] is False and len(seq_10k["sequence"]) == 10_000
     seq_wide = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_600_000, "end": 3_700_000}).json()
     assert seq_wide["too_wide"] is True
-    print(f"[PASS] /api/sequence: 100bp='{seq['sequence'][:20]}...', 10kb FASTA + 50kb wide guard OK")
 
-    # 5. Composite Gene Models
+
+def test_gene_models(client):
     genes = client.get("/api/genes", params={"chrom": "chr1", "start": 3_150_000, "end": 3_700_000}).json()
-    assert genes["total"] >= 1
-    assert any(g["geneName"] == "Xkr4" for g in genes["genes"])
-    print(f"[PASS] /api/genes: {genes['total']} genes in window (includes Xkr4)")
+    xkr4 = [g for g in genes["genes"] if g["geneName"] == "Xkr4"]
+    assert len(xkr4) == 1
+    # Exons are shared between transcripts via ';'-joined names; each model must be a
+    # real transcript, never a joined list, and Xkr4's canonical models have 3 exons.
+    assert ";" not in xkr4[0]["name"]
+    assert len(xkr4[0]["exons"]) >= 3
 
-    # 6. Interval set (items + density modes)
+    all_tx = client.get(
+        "/api/genes", params={"chrom": "chr1", "start": 3_150_000, "end": 3_700_000, "collapse": False}
+    ).json()
+    assert all(";" not in g["name"] for g in all_tx["genes"])
+
+
+def test_intervals(client):
     iv_small = client.get("/api/intervals", params={"name": "cres", "chrom": "chr1", "start": 3_600_000, "end": 3_700_000}).json()
     assert iv_small["mode"] == "items" and iv_small["total"] > 0
     iv_wide = client.get("/api/intervals", params={"name": "cres", "chrom": "chr1", "start": 0, "end": 195_000_000}).json()
     assert iv_wide["mode"] == "density" and iv_wide["total"] > 3_000
-    print(f"[PASS] /api/intervals: cres items={iv_small['total']}, whole-chr1 density={iv_wide['total']}")
 
-    # 7. Batched signal extraction (auto, 1bp, native sparse, live expr, zoom-clamp, error isolation)
-    sig_req = {
-        "chrom": "chr1",
-        "start": 3_670_000,
-        "end": 3_680_000,
-        "width_px": 1200,
-        "tracks": [
+
+def test_signals_batched(client, dense_t, sparse_t):
+    res = _signals(
+        client,
+        [
             {"id": "t_auto", "kind": "track", "track": dense_t, "binsize": "auto", "func": "avg"},
             {"id": "t_1bp", "kind": "track", "track": sparse_t, "binsize": 1, "func": "sum"},
             {"id": "t_native", "kind": "track", "track": sparse_t, "binsize": "native", "func": "sum"},
             {"id": "t_expr", "kind": "expr", "expr": f"np.log2(np.where(np.isnan({dense_t}), 0, {dense_t}) + 1)", "binsize": 20},
+            {"id": "t_nan0", "kind": "expr", "expr": dense_t, "binsize": 20, "nan_as_zero": True},
             {"id": "t_bad", "kind": "expr", "expr": "nonexistent_track_xyz + 1", "binsize": 20},
         ],
-    }
-    sig_res = client.post("/api/signals", json=sig_req).json()
-    by_id = {t["id"]: t for t in sig_res["tracks"]}
+    ).json()
+    by_id = {t["id"]: t for t in res["tracks"]}
     assert "error" not in by_id["t_auto"] and len(by_id["t_auto"]["values"]) > 0
-    assert "error" not in by_id["t_1bp"] and by_id["t_1bp"]["effective_binsize"] == 1 and len(by_id["t_1bp"]["values"]) == 10_000
+    assert "error" not in by_id["t_1bp"] and by_id["t_1bp"]["effective_binsize"] == 1
+    assert len(by_id["t_1bp"]["values"]) == 10_000
     assert "error" not in by_id["t_native"] and by_id["t_native"]["mode"] == "sparse_native"
     assert "error" not in by_id["t_expr"] and by_id["t_expr"]["effective_binsize"] == 20
+    assert "error" not in by_id["t_nan0"] and None not in by_id["t_nan0"]["values"]
     assert "error" in by_id["t_bad"]
-    print("[PASS] /api/signals: auto, 1bp (10k bins), sparse_native, live expr, and error isolation OK")
 
-    # 8. Zoom clamp safeguard when 1bp requested on 1Mb span
-    clamp_res = client.post(
-        "/api/signals",
-        json={
-            "chrom": "chr1",
-            "start": 3_000_000,
-            "end": 4_000_000,
-            "width_px": 1200,
-            "tracks": [{"id": "t_c", "kind": "track", "track": sparse_t, "binsize": 1, "func": "sum"}],
-        },
+
+def test_zoom_clamp(client, sparse_t):
+    res = _signals(
+        client,
+        [{"id": "t_c", "kind": "track", "track": sparse_t, "binsize": 1, "func": "sum"}],
+        start=3_000_000,
+        end=4_000_000,
     ).json()
-    tc = clamp_res["tracks"][0]
+    tc = res["tracks"][0]
     assert tc["clamped"] is True and tc["effective_binsize"] >= 40
-    print(f"[PASS] /api/signals zoom guard: 1bp on 1Mb clamped to {tc['effective_binsize']}bp")
 
-    # 9. Virtual track lifecycle + plotting
-    vt_create = client.post(
-        "/api/vtracks",
-        json={"name": "test_flank_sum", "src": dense_t, "func": "sum", "sshift": -500, "eshift": 500},
-    )
-    assert vt_create.status_code == 200, vt_create.text
-    vt_sig = client.post(
-        "/api/signals",
-        json={
-            "chrom": "chr1",
-            "start": 3_670_000,
-            "end": 3_680_000,
-            "width_px": 1200,
-            "tracks": [{"id": "t_vt", "kind": "expr", "expr": "test_flank_sum", "binsize": 100}],
-        },
-    ).json()
+
+def test_stale_viewport_request_skipped(client, dense_t):
+    tracks = [{"id": "t", "kind": "track", "track": dense_t, "binsize": "auto"}]
+    hdr = {"X-View-Client": "pytest-client"}
+    assert _signals(client, tracks, headers={**hdr, "X-View-Seq": "10"}).status_code == 200
+    # An older sequence number from the same client is superseded -> 409.
+    assert _signals(client, tracks, headers={**hdr, "X-View-Seq": "9"}).status_code == 409
+    # Other clients and header-less requests are unaffected.
+    assert _signals(client, tracks, headers={"X-View-Client": "other", "X-View-Seq": "1"}).status_code == 200
+    assert _signals(client, tracks).status_code == 200
+
+
+def test_untrusted_host_rejected(client):
+    assert client.get("/api/meta", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/api/meta", headers={"Host": "localhost:8765"}).status_code == 200
+
+
+def test_vtracks(client, dense_t):
+    r = client.post("/api/vtracks", json={"name": "test_flank_sum", "src": dense_t, "func": "sum", "sshift": -500, "eshift": 500})
+    assert r.status_code == 200, r.text
+    vt_sig = _signals(client, [{"id": "t_vt", "kind": "expr", "expr": "test_flank_sum", "binsize": 100}]).json()
     assert "error" not in vt_sig["tracks"][0] and len(vt_sig["tracks"][0]["values"]) == 100
-    vt_del = client.delete("/api/vtracks/test_flank_sum")
-    assert vt_del.status_code == 200
+    assert client.delete("/api/vtracks/test_flank_sum").status_code == 200
 
-    # Sequence k-mer vtrack (src=None, kmer="CG", strand=1, +-250bp)
-    vt_kmer = client.post(
+    r = client.post(
         "/api/vtracks",
         json={"name": "cg_frac_250bp", "src": None, "func": "kmer.frac", "kmer": "CG", "strand": 1, "sshift": -250, "eshift": 250},
     )
-    assert vt_kmer.status_code == 200, vt_kmer.text
-    km_sig = client.post(
-        "/api/signals",
-        json={
-            "chrom": "chr1",
-            "start": 3_670_000,
-            "end": 3_675_000,
-            "width_px": 1000,
-            "tracks": [{"id": "t_km", "kind": "expr", "expr": "cg_frac_250bp", "binsize": 100}],
-        },
-    ).json()
-    assert "error" not in km_sig["tracks"][0] and km_sig["tracks"][0]["max"] > 0
+    assert r.status_code == 200, r.text
+    km = _signals(client, [{"id": "t_km", "kind": "expr", "expr": "cg_frac_250bp", "binsize": 100}], end=3_675_000, width_px=1000).json()
+    assert "error" not in km["tracks"][0] and km["tracks"][0]["max"] > 0
     assert client.delete("/api/vtracks/cg_frac_250bp").status_code == 200
-    print("[PASS] /api/vtracks: signal + kmer.frac create -> query -> delete OK")
 
-    # 10. Gene & locus search
+
+def test_search(client):
     sr_gene = client.get("/api/search", params={"q": "Hand1"}).json()
     assert any(r["type"] == "gene" and r["label"].lower() == "hand1" for r in sr_gene["results"])
     sr_loc = client.get("/api/search", params={"q": "chr1:3,670,000-3,680,000"}).json()
     assert sr_loc["results"][0]["type"] == "locus" and sr_loc["results"][0]["start"] == 3_670_000
-    print(f"[PASS] /api/search: Hand1 -> {sr_gene['results'][0]['chrom']}:{sr_gene['results'][0]['start']}-{sr_gene['results'][0]['end']}")
 
-    # 11. Quantile helper (percentiles=0.99)
-    q_res = client.post(
-        "/api/quantile",
-        json={"expr": dense_t, "percentile": 0.99, "chrom": "chr19"},
-    ).json()
-    assert q_res["percentile"] == 0.99
-    print(f"[PASS] /api/quantile: chr19 99th %ile = {q_res['value']}")
 
-    # 12. PSSM library, IUPAC + JASPAR import, oriented hits + density, and PWM score tracks (1bp & 20bp)
+def test_quantile_and_screen(client, dense_t):
+    q_res = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.99, "chrom": "chr19"}).json()
+    assert q_res["percentile"] == 0.99 and q_res["value"] is not None
+
+    r = client.post(
+        "/api/screen",
+        json={"expr": f"{dense_t} > {q_res['value']}", "chrom": "chr19", "iterator": 20, "max_regions": 50, "rank_track": dense_t},
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["total"] > 0 and len(data["regions"]) > 0
+    assert data["ranked"] is True
+    scores = [x["score"] for x in data["regions"] if x.get("score") is not None]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_screen_uses_session_vtracks(client, dense_t):
+    """gscreen runs in the worker process, which must see session virtual tracks."""
+    assert client.post("/api/vtracks", json={"name": "scr_vt", "src": dense_t, "func": "max"}).status_code == 200
+    try:
+        r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
+        assert r.status_code == 200, r.text
+    finally:
+        client.delete("/api/vtracks/scr_vt")
+    r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
+    assert r.status_code == 400  # removed from the worker too
+
+
+def test_heavy_jobs_fall_back_in_process(client, dense_t, monkeypatch):
+    """If the worker process cannot be used, quantile/screen still run in-process."""
+    eng = client.app.state.engine
+
+    def broken_pool():
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(eng, "_get_pool", broken_pool)
+    r = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.5, "chrom": "chr19"})
+    assert r.status_code == 200 and r.json()["value"] is not None
+
+
+def test_pssms(client):
     pssms = client.get("/api/pssms").json()["pssms"]
     assert len(pssms) >= 8 and any(p["id"] == "CTCF" for p in pssms)
 
-    # Create IUPAC motif
-    p_add = client.post(
-        "/api/pssms",
-        json={"fmt": "iupac", "content": "CACGTG", "name": "MYC_Ebox", "prior": 0.01},
-    )
+    p_add = client.post("/api/pssms", json={"fmt": "iupac", "content": "CACGTG", "name": "MYC_Ebox", "prior": 0.01})
     assert p_add.status_code == 200, p_add.text
     myc_id = p_add.json()["created"][0]["id"]
 
-    # Oriented motif hits (zoomed in)
-    hits_res = client.get(
+    # A custom motif must never overwrite a builtin one with the same id.
+    clash = client.post("/api/pssms", json={"fmt": "iupac", "content": "ACGTAC", "name": "CTCF"}).json()
+    clash_id = clash["created"][0]["id"]
+    assert clash_id != "CTCF"
+    ctcf = next(p for p in clash["pssms"] if p["id"] == "CTCF")
+    assert ctcf["source"] == "builtin" and ctcf["length"] == 19
+
+    hits = client.get(
         "/api/pssm/hits",
         params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr11", "start": 57_826_700, "end": 57_831_700, "rel_thresh": 0.85},
     ).json()
-    assert hits_res["mode"] == "hits" and hits_res["total"] >= 1
-    assert all(h["strand"] in (1, -1) and len(h["seq"]) == 6 for h in hits_res["hits"])
+    assert hits["mode"] == "hits" and hits["total"] >= 1
+    assert all(h["strand"] in (1, -1) and len(h["seq"]) == 6 for h in hits["hits"])
 
-    # Zoomed-out pwm.count density mode (> 250 kb)
-    dens_res = client.get(
+    dens = client.get(
         "/api/pssm/hits",
         params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr11", "start": 57_000_000, "end": 58_000_000, "rel_thresh": 0.90},
     ).json()
-    assert dens_res["mode"] == "density" and len(dens_res["counts"]) > 10
+    assert dens["mode"] == "density" and len(dens["counts"]) > 10
 
-    # Continuous PWM score tracks via /api/signals (both 20bp vtrack & fast 1bp gseq_pwm path)
-    pwm_sig = client.post(
-        "/api/signals",
-        json={
-            "chrom": "chr11",
-            "start": 57_828_000,
-            "end": 57_829_000,
-            "width_px": 1200,
-            "tracks": [
-                {"id": "pwm_20", "kind": "pwm", "pssm_id": "CTCF", "func": "pwm.max", "strand_mode": "bidirect", "binsize": 20},
-                {"id": "pwm_1bp", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.max", "strand_mode": "fwd", "binsize": 1},
-                {"id": "pwm_cnt", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.count", "strand_mode": "bidirect", "rel_thresh": 0.85, "binsize": 50},
-            ],
-        },
+    pwm = _signals(
+        client,
+        [
+            {"id": "pwm_20", "kind": "pwm", "pssm_id": "CTCF", "func": "pwm.max", "strand_mode": "bidirect", "binsize": 20},
+            {"id": "pwm_1bp", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.max", "strand_mode": "fwd", "binsize": 1},
+            {"id": "pwm_cnt", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.count", "strand_mode": "bidirect", "rel_thresh": 0.85, "binsize": 50},
+        ],
+        chrom="chr11",
+        start=57_828_000,
+        end=57_829_000,
     ).json()
-    p_by_id = {t["id"]: t for t in pwm_sig["tracks"]}
-    assert "error" not in p_by_id["pwm_20"] and len(p_by_id["pwm_20"]["values"]) == 50
-    assert "error" not in p_by_id["pwm_1bp"] and len(p_by_id["pwm_1bp"]["values"]) == 1_000
-    assert "error" not in p_by_id["pwm_cnt"] and len(p_by_id["pwm_cnt"]["values"]) == 20
+    by_id = {t["id"]: t for t in pwm["tracks"]}
+    assert "error" not in by_id["pwm_20"] and len(by_id["pwm_20"]["values"]) == 50
+    assert "error" not in by_id["pwm_1bp"] and len(by_id["pwm_1bp"]["values"]) == 1_000
+    assert "error" not in by_id["pwm_cnt"] and len(by_id["pwm_cnt"]["values"]) == 20
 
-    # Cleanup custom motif
-    p_del = client.delete(f"/api/pssms/{myc_id}")
-    assert p_del.status_code == 200
-    print(f"[PASS] /api/pssms & /api/pssm/hits: {hits_res['total']} oriented E-box hits, density + 1bp/20bp PWM scores OK")
+    for pid in (myc_id, clash_id):
+        assert client.delete(f"/api/pssms/{pid}").status_code == 200
 
-    # 13. Live gscreen peak navigator (with C++ max-signal ranking)
-    scr_res = client.post(
-        "/api/screen",
-        json={
-            "expr": f"{dense_t} > {q_res['value']}",
-            "chrom": "chr19",
-            "iterator": 20,
-            "max_regions": 50,
-            "rank_track": dense_t,
-        },
-    )
-    assert scr_res.status_code == 200, scr_res.text
-    scr_data = scr_res.json()
-    assert scr_data["total"] > 0 and len(scr_data["regions"]) > 0
-    scores_list = [r["score"] for r in scr_data["regions"] if r.get("score") is not None]
-    assert scores_list == sorted(scores_list, reverse=True), "Screened peaks should be ranked descending by max score"
-    print(f"[PASS] /api/screen: chr19 found {scr_data['total']} peaks, top max={scores_list[0]}")
+
+def test_native_fallback_vtracks_do_not_accumulate(client, sparse_t):
+    import pymisha as pm
+
+    tracks = [{"id": f"uniq_{i}", "kind": "track", "track": sparse_t, "binsize": "native"} for i in range(3)]
+    for _ in range(2):
+        _signals(client, tracks, start=3_000_000, end=3_400_000)
+    leaked = [v for v in (pm.gvtrack_ls() or []) if str(v).startswith("_mb_fb_uniq")]
+    assert leaked == []
+
+
+def test_reload(client, meta):
+    after = client.post("/api/reload").json()
+    assert after["has_genes"] is True and len(after["chromosomes"]) == len(meta["chromosomes"])
+    # Gene search index is rebuilt after reload.
+    sr = client.get("/api/search", params={"q": "Hand1"}).json()
+    assert any(r["type"] == "gene" for r in sr["results"])
 
 
 if __name__ == "__main__":
-    run_all()
-    print("\nALL TESTS PASSED")
+    raise SystemExit(pytest.main([__file__, "-v"]))

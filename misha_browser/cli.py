@@ -11,7 +11,9 @@ from pathlib import Path
 
 import uvicorn
 
-from .server import create_app
+from .server import DEFAULT_ALLOWED_HOSTS, create_app
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -42,6 +44,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Bind port (default: 8765)",
     )
     parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOSTNAME",
+        help=(
+            "Extra Host header value to accept, e.g. the machine's name or IP when "
+            "binding to a non-loopback address (repeatable; '*' accepts any host)"
+        ),
+    )
+    parser.add_argument(
         "--no-open",
         action="store_true",
         help="Do not automatically open the browser tab",
@@ -56,9 +68,29 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Error: Misha DB directory not found: {db_path}", file=sys.stderr)
         sys.exit(1)
 
+    allowed_hosts = DEFAULT_ALLOWED_HOSTS + list(args.allowed_host)
+    if args.host not in LOOPBACK_HOSTS:
+        print(
+            f"WARNING: binding to {args.host} exposes this browser, and read access to every "
+            "track in the DB, to other machines on the network. There is no authentication.",
+            file=sys.stderr,
+        )
+        if args.host not in ("0.0.0.0", "::"):
+            allowed_hosts.append(args.host)
+        if not args.allowed_host:
+            print(
+                "WARNING: no --allowed-host given; requests are only accepted with a localhost "
+                "Host header. Pass --allowed-host <name-or-ip> (or '*') for remote access.",
+                file=sys.stderr,
+            )
+
     print(f"Connecting to Misha DB: {db_path}")
-    app = create_app(db_path=db_path, datasets=args.dataset)
-    url = f"http://{args.host}:{args.port}"
+    app = create_app(db_path=db_path, datasets=args.dataset, allowed_hosts=allowed_hosts)
+    # A wildcard bind address is not a usable Host header; open the loopback URL instead.
+    open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    if ":" in open_host:  # IPv6 literal
+        open_host = f"[{open_host}]"
+    url = f"http://{open_host}:{args.port}"
     print(f"Misha Genome Browser running at {url}")
 
     if not args.no_open:

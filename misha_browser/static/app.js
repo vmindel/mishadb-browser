@@ -5,6 +5,10 @@
 
   const R = window.MishaRenderer;
 
+  // Identifies this page to the server so it can skip superseded viewport requests.
+  const VIEW_CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let VIEW_SEQ = 0;
+
   const PALETTE = [
     "#38bdf8",
     "#a855f7",
@@ -152,6 +156,12 @@
 
   async function apiJson(url, opts = {}) {
     const res = await fetch(url, opts);
+    if (res.status === 409) {
+      // The server skipped this viewport request because a newer one arrived.
+      const stale = new Error("Superseded by a newer request");
+      stale.name = "StaleError";
+      throw stale;
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
@@ -251,7 +261,7 @@
         <div class="bookmark-row" data-bidx="${idx}">
           <div style="min-width:0;flex:1;">
             <div class="bookmark-name">${escapeHtml(b.name)}</div>
-            <div class="bookmark-locus">${b.chrom}:${R.formatCoord(b.start)}-${R.formatCoord(b.end)}</div>
+            <div class="bookmark-locus">${escapeHtml(b.chrom)}:${R.formatCoord(b.start)}-${R.formatCoord(b.end)}</div>
           </div>
           <button class="tiny-btn close" data-del-bm="${idx}" title="Delete">&times;</button>
         </div>`;
@@ -291,7 +301,14 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  /* Only allow plain colour values into style attributes (session files are untrusted). */
+  function safeColor(c) {
+    const s = String(c || "");
+    return /^(#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\)|hsla?\([\d\s.,%deg]+\)|[a-zA-Z]{3,20})$/.test(s) ? s : "#888888";
   }
 
   /* Navigation & History */
@@ -370,6 +387,10 @@
     const ctrl = new AbortController();
     state.abortCtrl = ctrl;
     const sig = ctrl.signal;
+    // Aborting only cancels the request in the browser; these headers let the server
+    // skip superseded viewport requests that are still queued behind slower ones.
+    VIEW_SEQ += 1;
+    const viewHeaders = { "X-View-Client": VIEW_CLIENT_ID, "X-View-Seq": String(VIEW_SEQ) };
 
     const chrom = state.chrom;
     const start = state.start;
@@ -416,7 +437,7 @@
       promises.push(
         apiJson("/api/signals", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...viewHeaders },
           body: JSON.stringify(payload),
           signal: sig,
         }).then((res) => {
@@ -432,7 +453,7 @@
       promises.push(
         apiJson(
           `/api/sequence?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
-          { signal: sig }
+          { signal: sig, headers: viewHeaders }
         ).then((res) => {
           state.data.sequence = res;
         })
@@ -478,12 +499,12 @@
       });
       if (pt.prior != null) qs.set("prior", String(pt.prior));
       promises.push(
-        apiJson(`/api/pssm/hits?${qs.toString()}`, { signal: sig })
+        apiJson(`/api/pssm/hits?${qs.toString()}`, { signal: sig, headers: viewHeaders })
           .then((res) => {
             state.data.pssmHits[pt.id] = res;
           })
           .catch((err) => {
-            if (err.name === "AbortError") throw err;
+            if (err.name === "AbortError" || err.name === "StaleError") throw err;
             state.data.pssmHits[pt.id] = { error: err.message };
           })
       );
@@ -500,7 +521,7 @@
       updateTrackBadges();
       redrawAll();
     } catch (err) {
-      if (err.name === "AbortError") return;
+      if (err.name === "AbortError" || err.name === "StaleError") return;
       state.isLoading = false;
       setStatus(`Error: ${err.message}`);
     }
@@ -822,7 +843,7 @@
       head.className = "track-head-row";
       const titleTip = t.description ? `${t.label}\n${t.description}` : t.label;
       head.innerHTML = `
-        <span class="color-dot" style="background:${t.color}" title="Click to change color"></span>
+        <span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>
         <span class="track-title" title="${escapeHtml(titleTip)}">${escapeHtml(t.label)}</span>
         <div class="track-actions">
           <button class="tiny-btn" data-act="up" title="Move up">&#8593;</button>
@@ -1971,7 +1992,7 @@
         (it, i) => `
         <div class="search-item ${i === searchActiveIdx ? "active" : ""}" data-sidx="${i}">
           <span class="search-item-label">${escapeHtml(it.label)}</span>
-          <span class="search-item-meta">${it.chrom}:${R.formatCoord(it.start)}-${R.formatCoord(it.end)}</span>
+          <span class="search-item-meta">${escapeHtml(it.chrom)}:${R.formatCoord(it.start)}-${R.formatCoord(it.end)}</span>
         </div>`
       )
       .join("");
@@ -2435,7 +2456,9 @@
     // 1. Restore custom PSSMs on backend if missing
     const pssmIdRemap = {};
     for (const cp of sess.customPssms || []) {
-      if (state.pssmMap[cp.id]) {
+      // Reuse only a custom motif with this id; a builtin/DB motif sharing the id is a
+      // different matrix, so re-import (the backend then assigns a non-clashing id).
+      if (state.pssmMap[cp.id]?.source === "custom") {
         pssmIdRemap[cp.id] = cp.id;
         continue;
       }
@@ -3100,11 +3123,16 @@
             rank_track: rankTrack,
           }),
         });
+        const shown = res.ranked ? `Top ${res.regions.length}` : `First ${res.regions.length}`;
         const label = res.truncated
-          ? `Top ${res.regions.length} of ${res.total.toLocaleString()} hits`
+          ? `${shown} of ${res.total.toLocaleString()} hits`
           : `${res.total} hits`;
         setPeakQueue(res.regions, label);
-        setStatus(`gscreen found ${res.total} regions`);
+        if (res.rank_note) {
+          errEl.textContent = res.rank_note;
+          errEl.classList.remove("hidden");
+        }
+        setStatus(`gscreen found ${res.total} regions${res.rank_note ? " (see note)" : ""}`);
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
