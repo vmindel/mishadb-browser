@@ -75,14 +75,17 @@ def main(argv: list[str] | None = None) -> None:
             "track in the DB, to other machines on the network. There is no authentication.",
             file=sys.stderr,
         )
-        if args.host not in ("0.0.0.0", "::"):
+        if args.host in ("0.0.0.0", "::"):
+            if not args.allowed_host:
+                print(
+                    "WARNING: no --allowed-host given; requests are only accepted with a localhost "
+                    "Host header. Pass --allowed-host <name-or-ip> (or '*') for remote access.",
+                    file=sys.stderr,
+                )
+        else:
             allowed_hosts.append(args.host)
-        if not args.allowed_host:
-            print(
-                "WARNING: no --allowed-host given; requests are only accepted with a localhost "
-                "Host header. Pass --allowed-host <name-or-ip> (or '*') for remote access.",
-                file=sys.stderr,
-            )
+            if ":" in args.host and not args.host.startswith("["):
+                allowed_hosts.append(f"[{args.host}]")
 
     print(f"Connecting to Misha DB: {db_path}")
     app = create_app(db_path=db_path, datasets=args.dataset, allowed_hosts=allowed_hosts)

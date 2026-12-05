@@ -263,7 +263,7 @@ class MishaEngine:
             try:
                 future = self._get_pool().submit(fn, ctx, *args)
                 return future.result()
-            except BrokenProcessPool:
+            except (BrokenProcessPool, PermissionError, OSError):
                 self._discard_pool()
             except RuntimeError as exc:
                 # e.g. "cannot schedule new futures after shutdown"; job errors from
@@ -271,9 +271,10 @@ class MishaEngine:
                 if "futures" not in str(exc) and "shutdown" not in str(exc):
                     raise
                 self._discard_pool()
-        # Fallback: same code, in this process, under the engine lock.
+        # Fallback: run in-process under self._lock with ctx=None so we reuse the main
+        # process's existing gsetroot and vtracks instead of calling gsetroot again.
         with self._lock:
-            return fn(ctx, *args)
+            return fn(None, *args)
 
     def _discard_pool(self) -> None:
         with self._pool_lock:
@@ -1064,24 +1065,25 @@ class MishaEngine:
         if cached is not None:
             return {"chrom": chrom, "size": self.chrom_sizes[chrom], "bands": cached}
         bands: list[dict[str, Any]] = []
-        if self.cytoband_set:
-            with self._lock:
-                df = pm.gintervals_load(self.cytoband_set, chrom=chrom)
-            if df is not None and len(df) > 0:
-                df = df.sort_values("start")
-                has_name = "name" in df.columns
-                has_stain = "stain" in df.columns
-                for _, r in df.iterrows():
-                    bands.append(
-                        {
-                            "start": int(r["start"]),
-                            "end": int(r["end"]),
-                            "name": str(r["name"]) if has_name and pd.notna(r["name"]) else "",
-                            "stain": str(r["stain"]) if has_stain and pd.notna(r["stain"]) else "gneg",
-                        }
-                    )
+        with self._lock:
+            ver = self._catalog_version
+            df = pm.gintervals_load(self.cytoband_set, chrom=chrom) if self.cytoband_set else None
+        if df is not None and len(df) > 0:
+            df = df.sort_values("start")
+            has_name = "name" in df.columns
+            has_stain = "stain" in df.columns
+            for _, r in df.iterrows():
+                bands.append(
+                    {
+                        "start": int(r["start"]),
+                        "end": int(r["end"]),
+                        "name": str(r["name"]) if has_name and pd.notna(r["name"]) else "",
+                        "stain": str(r["stain"]) if has_stain and pd.notna(r["stain"]) else "gneg",
+                    }
+                )
         with self._cache_lock:
-            self._cytoband_cache[chrom] = bands
+            if self._catalog_version == ver:
+                self._cytoband_cache[chrom] = bands
         return {"chrom": chrom, "size": self.chrom_sizes[chrom], "bands": bands}
 
     # ------------------------------------------------------------------
@@ -1097,6 +1099,7 @@ class MishaEngine:
                 return cached
 
         with self._lock:
+            ver = self._catalog_version
             if not pm.gintervals_exists(name):
                 raise ValueError(f"Interval set not found: {name}")
             df = pm.gintervals_load(name, chrom=chrom)
@@ -1121,9 +1124,10 @@ class MishaEngine:
             }
 
         with self._cache_lock:
-            self._iv_cache[key] = entry
-            while len(self._iv_cache) > INTERVAL_CACHE_LIMIT:
-                self._iv_cache.popitem(last=False)
+            if self._catalog_version == ver:
+                self._iv_cache[key] = entry
+                while len(self._iv_cache) > INTERVAL_CACHE_LIMIT:
+                    self._iv_cache.popitem(last=False)
         return entry
 
     def query_intervals(
@@ -1217,11 +1221,12 @@ class MishaEngine:
     # Composite IGV Gene Models (from exons / tss)
     # ------------------------------------------------------------------
 
-    def _cache_genes(self, chrom: str, entry: dict[str, Any]) -> dict[str, Any]:
+    def _cache_genes(self, chrom: str, entry: dict[str, Any], ver: int) -> dict[str, Any]:
         with self._cache_lock:
-            self._gene_chrom_cache[chrom] = entry
-            while len(self._gene_chrom_cache) > GENE_CACHE_LIMIT:
-                self._gene_chrom_cache.popitem(last=False)
+            if self._catalog_version == ver:
+                self._gene_chrom_cache[chrom] = entry
+                while len(self._gene_chrom_cache) > GENE_CACHE_LIMIT:
+                    self._gene_chrom_cache.popitem(last=False)
         return entry
 
     def _load_genes_for_chrom(self, chrom: str) -> dict[str, Any]:
@@ -1237,13 +1242,12 @@ class MishaEngine:
             "ends": np.empty(0, dtype=np.int64),
             "prefix_max_end": np.empty(0, dtype=np.int64),
         }
-        if not self.exons_set:
-            return self._cache_genes(chrom, empty)
-
         with self._lock:
-            df = pm.gintervals_load(self.exons_set, chrom=chrom)
-        if df is None or len(df) == 0:
-            return self._cache_genes(chrom, empty)
+            ver = self._catalog_version
+            exons_set = self.exons_set
+            df = pm.gintervals_load(exons_set, chrom=chrom) if exons_set else None
+        if not exons_set or df is None or len(df) == 0:
+            return self._cache_genes(chrom, empty, ver)
 
         has_gene = "geneName" in df.columns
         has_name = "name" in df.columns
@@ -1293,6 +1297,7 @@ class MishaEngine:
         return self._cache_genes(
             chrom,
             {"records": records, "starts": starts, "ends": ends, "prefix_max_end": prefix_max_end},
+            ver,
         )
 
     def query_genes(
@@ -1319,17 +1324,26 @@ class MishaEngine:
         matched = [entry["records"][int(i)] for i in indices]
 
         if collapse_isoforms:
-            # Keep the longest / richest-exon transcript per geneName
-            best: dict[str, dict[str, Any]] = {}
+            # Keep the longest / richest-exon transcript per (geneName, locus), preserving
+            # distant copies of duplicated genes split by MAX_TRANSCRIPT_EXON_GAP.
+            loci_by_gene: dict[str, list[dict[str, Any]]] = {}
             for g in matched:
                 gn = g["geneName"]
-                cur = best.get(gn)
-                if cur is None or (len(g["exons"]), g["end"] - g["start"]) > (
-                    len(cur["exons"]),
-                    cur["end"] - cur["start"],
-                ):
-                    best[gn] = g
-            matched = sorted(best.values(), key=lambda r: (r["start"], r["end"]))
+                g_score = (len(g["exons"]), g["end"] - g["start"])
+                loci = loci_by_gene.setdefault(gn, [])
+                placed = False
+                for i, cur in enumerate(loci):
+                    if g["start"] <= cur["end"] + MAX_TRANSCRIPT_EXON_GAP and cur["start"] <= g["end"] + MAX_TRANSCRIPT_EXON_GAP:
+                        if g_score > (len(cur["exons"]), cur["end"] - cur["start"]):
+                            loci[i] = g
+                        placed = True
+                        break
+                if not placed:
+                    loci.append(g)
+            matched = sorted(
+                (g for loci in loci_by_gene.values() for g in loci),
+                key=lambda r: (r["start"], r["end"]),
+            )
 
         total = len(matched)
         truncated = False

@@ -207,15 +207,21 @@ def test_screen_uses_session_vtracks(client, dense_t):
 
 
 def test_heavy_jobs_fall_back_in_process(client, dense_t, monkeypatch):
-    """If the worker process cannot be used, quantile/screen still run in-process."""
+    """If the worker process cannot be used, quantile/screen run in-process without resetting main vtracks."""
+    import pymisha as pm
+
     eng = client.app.state.engine
+    assert client.post("/api/vtracks", json={"name": "fb_keep_vt", "src": dense_t, "func": "max"}).status_code == 200
+    try:
+        def broken_pool():
+            raise PermissionError("semaphores disabled")
 
-    def broken_pool():
-        raise RuntimeError("cannot schedule new futures after shutdown")
-
-    monkeypatch.setattr(eng, "_get_pool", broken_pool)
-    r = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.5, "chrom": "chr19"})
-    assert r.status_code == 200 and r.json()["value"] is not None
+        monkeypatch.setattr(eng, "_get_pool", broken_pool)
+        r = client.post("/api/quantile", json={"expr": "fb_keep_vt", "percentile": 0.5, "chrom": "chr19"})
+        assert r.status_code == 200 and r.json()["value"] is not None
+        assert "fb_keep_vt" in (pm.gvtrack_ls() or [])
+    finally:
+        client.delete("/api/vtracks/fb_keep_vt")
 
 
 def test_pssms(client):

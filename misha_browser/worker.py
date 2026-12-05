@@ -90,7 +90,7 @@ def _scope(chrom: str | None, chrom_len: int | None):
 
 
 def run_quantile(
-    ctx: dict[str, Any],
+    ctx: dict[str, Any] | None,
     expr: str,
     percentile: float,
     chrom: str | None,
@@ -98,8 +98,9 @@ def run_quantile(
     nan_as_zero: bool,
     iterator: int | None,
 ) -> float | None:
-    _ensure_db(ctx["db_path"], ctx["datasets"], ctx["catalog_version"])
-    _sync_vtracks(ctx["vtracks"])
+    if ctx is not None:
+        _ensure_db(ctx["db_path"], ctx["datasets"], ctx["catalog_version"])
+        _sync_vtracks(ctx["vtracks"])
     full_expr = nan_to_zero_expr(expr) if nan_as_zero else expr
     kwargs: dict[str, Any] = {"percentiles": percentile, "intervals": _scope(chrom, chrom_len)}
     if iterator is not None:
@@ -110,7 +111,7 @@ def run_quantile(
 
 
 def run_screen(
-    ctx: dict[str, Any],
+    ctx: dict[str, Any] | None,
     expr: str,
     chrom: str | None,
     chrom_len: int | None,
@@ -118,8 +119,9 @@ def run_screen(
     max_regions: int,
     rank_track: str | None,
 ) -> dict[str, Any]:
-    _ensure_db(ctx["db_path"], ctx["datasets"], ctx["catalog_version"])
-    _sync_vtracks(ctx["vtracks"])
+    if ctx is not None:
+        _ensure_db(ctx["db_path"], ctx["datasets"], ctx["catalog_version"])
+        _sync_vtracks(ctx["vtracks"])
 
     peaks = pm.gscreen(expr, intervals=_scope(chrom, chrom_len), iterator=iterator)
     if peaks is None or len(peaks) == 0:

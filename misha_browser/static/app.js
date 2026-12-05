@@ -311,6 +311,11 @@
     return /^(#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\)|hsla?\([\d\s.,%deg]+\)|[a-zA-Z]{3,20})$/.test(s) ? s : "#888888";
   }
 
+  function safeNum(v, fallback = 0) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   /* Navigation & History */
   function navigateTo(chrom, start, end, { pushHistory = true, immediate = true } = {}) {
     const c = clampRegion(chrom, start, end);
@@ -833,7 +838,7 @@
       const row = document.createElement("div");
       row.className = "track-row";
       row.dataset.tid = t.id;
-      row.style.height = `${t.height}px`;
+      row.style.height = `${Math.max(36, Math.min(420, safeNum(t.height, 80)))}px`;
 
       const gutter = document.createElement("div");
       gutter.className = "track-gutter";
@@ -1216,17 +1221,17 @@
       <div id="pop-fixed-row" class="popover-grid ${t.scaleMode === "fixed" ? "" : "hidden"}">
         <div class="popover-field">
           <label>Y Min</label>
-          <input id="pop-ymin" type="number" step="any" value="${t.yMin}" />
+          <input id="pop-ymin" type="number" step="any" value="${safeNum(t.yMin, 0)}" />
         </div>
         <div class="popover-field">
           <label>Y Max</label>
-          <input id="pop-ymax" type="number" step="any" value="${t.yMax}" />
+          <input id="pop-ymax" type="number" step="any" value="${safeNum(t.yMax, 10)}" />
         </div>
       </div>
       ${
         t.kind === "track" || t.kind === "expr"
           ? `<div style="margin-bottom:8px;">
-              <button id="pop-q99" class="btn btn-ghost btn-sm" style="width:100%" type="button">Set Fixed Y-Max = 99th %ile (${state.chrom})</button>
+              <button id="pop-q99" class="btn btn-ghost btn-sm" style="width:100%" type="button">Set Fixed Y-Max = 99th %ile (${escapeHtml(state.chrom)})</button>
             </div>`
           : ""
       }
@@ -1235,11 +1240,11 @@
           ? `<div class="popover-grid">
               <div class="popover-field">
                 <label>sshift (bp)</label>
-                <input id="pop-sshift" type="number" step="100" value="${t.sshift || 0}" />
+                <input id="pop-sshift" type="number" step="100" value="${safeNum(t.sshift, 0)}" />
               </div>
               <div class="popover-field">
                 <label>eshift (bp)</label>
-                <input id="pop-eshift" type="number" step="100" value="${t.eshift || 0}" />
+                <input id="pop-eshift" type="number" step="100" value="${safeNum(t.eshift, 0)}" />
               </div>
             </div>`
           : t.kind === "expr"
@@ -1250,11 +1255,11 @@
           : `<div class="popover-grid">
               <div class="popover-field">
                 <label>Prior</label>
-                <input id="pop-prior" type="number" step="0.005" min="0.0001" max="0.4" value="${t.prior ?? 0.01}" />
+                <input id="pop-prior" type="number" step="0.005" min="0.0001" max="0.4" value="${safeNum(t.prior, 0.01)}" />
               </div>
               <div class="popover-field">
                 <label>Count Thresh (%)</label>
-                <input id="pop-relthresh" type="number" step="1" min="50" max="100" value="${Math.round((t.relThresh ?? 0.85) * 100)}" />
+                <input id="pop-relthresh" type="number" step="1" min="50" max="100" value="${Math.round(safeNum(t.relThresh, 0.85) * 100)}" />
               </div>
             </div>`
       }
@@ -2509,6 +2514,15 @@
         if (!state.pssmMap[mapped]) continue;
         copy.pssmId = mapped;
       }
+      // Coerce untrusted session fields cleanly
+      copy.color = safeColor(copy.color);
+      copy.height = Math.max(36, Math.min(420, safeNum(copy.height, 80)));
+      if (copy.yMin !== undefined) copy.yMin = safeNum(copy.yMin, 0);
+      if (copy.yMax !== undefined) copy.yMax = safeNum(copy.yMax, 10);
+      if (copy.sshift !== undefined) copy.sshift = Math.trunc(safeNum(copy.sshift, 0));
+      if (copy.eshift !== undefined) copy.eshift = Math.trunc(safeNum(copy.eshift, 0));
+      if (copy.prior !== undefined) copy.prior = safeNum(copy.prior, 0.01);
+      if (copy.relThresh !== undefined) copy.relThresh = Math.max(0, Math.min(1, safeNum(copy.relThresh, 0.85)));
       restored.push(copy);
     }
 
@@ -3060,7 +3074,12 @@
     // Peak / gscreen Navigator events
     el.btnPeakPrev.addEventListener("click", () => stepPeak(-1));
     el.btnPeakNext.addEventListener("click", () => stepPeak(1));
-    document.getElementById("btn-clear-peaks").addEventListener("click", () => setPeakQueue([], "No regions loaded"));
+    document.getElementById("btn-clear-peaks").addEventListener("click", () => {
+      const errEl = document.getElementById("peak-error");
+      errEl.classList.add("hidden");
+      errEl.classList.remove("is-note");
+      setPeakQueue([], "No regions loaded");
+    });
 
     document.querySelectorAll(".psub").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3105,6 +3124,7 @@
       const rankTrack = document.getElementById("scr-track-select").value || null;
       const errEl = document.getElementById("peak-error");
       errEl.classList.add("hidden");
+      errEl.classList.remove("is-note");
       if (!expr) {
         errEl.textContent = "Enter a gscreen expression (or click Fill above).";
         errEl.classList.remove("hidden");
@@ -3130,11 +3150,13 @@
         setPeakQueue(res.regions, label);
         if (res.rank_note) {
           errEl.textContent = res.rank_note;
+          errEl.classList.add("is-note");
           errEl.classList.remove("hidden");
         }
         setStatus(`gscreen found ${res.total} regions${res.rank_note ? " (see note)" : ""}`);
       } catch (err) {
         errEl.textContent = err.message;
+        errEl.classList.remove("is-note");
         errEl.classList.remove("hidden");
       }
     });

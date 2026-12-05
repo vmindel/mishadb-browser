@@ -1426,6 +1426,12 @@ html, body, #app {
   margin: 8px 0;
 }
 
+.form-error.is-note {
+  background: var(--amber-bg);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--amber);
+}
+
 .modal-footer {
   display: flex;
   justify-content: flex-end;
