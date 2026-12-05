@@ -224,6 +224,34 @@ def test_heavy_jobs_fall_back_in_process(client, dense_t, monkeypatch):
         client.delete("/api/vtracks/fb_keep_vt")
 
 
+def test_heavy_job_errors_are_not_retried(client, monkeypatch):
+    """An OSError raised by the job itself must propagate once, not trigger a
+    worker restart and an in-process rerun."""
+    from concurrent.futures import Future
+
+    eng = client.app.state.engine
+    submits = []
+
+    class FakePool:
+        def submit(self, fn, *args):
+            submits.append(fn)
+            fut = Future()
+            fut.set_exception(FileNotFoundError("track file missing"))
+            return fut
+
+        def shutdown(self, **_kw):
+            pass
+
+    def in_process_run(*_a, **_kw):
+        raise AssertionError("job must not be rerun in-process")
+
+    monkeypatch.setattr(eng, "_get_pool", lambda: FakePool())
+    monkeypatch.setattr(eng, "_discard_pool", lambda: submits.append("discard"))
+    with pytest.raises(FileNotFoundError):
+        eng._run_heavy(in_process_run)
+    assert submits == [in_process_run]
+
+
 def test_pssms(client):
     pssms = client.get("/api/pssms").json()["pssms"]
     assert len(pssms) >= 8 and any(p["id"] == "CTCF" for p in pssms)

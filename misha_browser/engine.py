@@ -260,16 +260,20 @@ class MishaEngine:
         """Run a worker function in the worker process; fall back to in-process on failure."""
         ctx = self._worker_ctx()
         for _attempt in range(2):  # a crashed worker gets replaced once
+            # Starting / submitting to the pool: any failure here means the worker is
+            # unusable (e.g. PermissionError where semaphores are disabled, or
+            # "cannot schedule new futures after shutdown").
             try:
                 future = self._get_pool().submit(fn, ctx, *args)
-                return future.result()
-            except (BrokenProcessPool, PermissionError, OSError):
+            except (OSError, RuntimeError):
                 self._discard_pool()
-            except RuntimeError as exc:
-                # e.g. "cannot schedule new futures after shutdown"; job errors from
-                # pymisha itself are re-raised unchanged.
-                if "futures" not in str(exc) and "shutdown" not in str(exc):
-                    raise
+                continue
+            # Waiting for the result: only BrokenProcessPool means the worker died.
+            # Anything else (OSError, RuntimeError, ValueError...) was raised by the job
+            # itself and must propagate unchanged rather than being retried.
+            try:
+                return future.result()
+            except BrokenProcessPool:
                 self._discard_pool()
         # Fallback: run in-process under self._lock with ctx=None so we reuse the main
         # process's existing gsetroot and vtracks instead of calling gsetroot again.
