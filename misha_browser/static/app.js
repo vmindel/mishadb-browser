@@ -588,7 +588,7 @@
   /* Data Fetching */
   async function fetchCytobands(chrom) {
     try {
-      state.data.cytobands = await apiJson(`/api/cytobands?chrom=${encodeURIComponent(chrom)}`);
+      state.data.cytobands = await apiJson(`api/cytobands?chrom=${encodeURIComponent(chrom)}`);
       R.drawIdeogram(el.canvasIdeogram, state.data.cytobands, state.start, state.end, state.theme);
     } catch (_) {}
   }
@@ -657,7 +657,7 @@
         })),
       };
       promises.push(
-        apiJson("/api/signals", {
+        apiJson("api/signals", {
           method: "POST",
           headers: { "Content-Type": "application/json", ...viewHeaders },
           body: JSON.stringify(payload),
@@ -683,7 +683,7 @@
     if (span <= 400) {
       promises.push(
         apiJson(
-          `/api/sequence?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
+          `api/sequence?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
           { signal: sig, headers: viewHeaders }
         ).then((res) => {
           state.data.sequence = res;
@@ -698,7 +698,7 @@
       const collapse = geneTrack.collapseIsoforms !== false;
       promises.push(
         apiJson(
-          `/api/genes?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}&collapse=${collapse}`,
+          `api/genes?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}&collapse=${collapse}`,
           { signal: sig }
         ).then((res) => {
           state.data.genes = res;
@@ -710,7 +710,7 @@
     for (const ivt of intervalTracks) {
       promises.push(
         apiJson(
-          `/api/intervals?name=${encodeURIComponent(ivt.intervalName)}&chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
+          `api/intervals?name=${encodeURIComponent(ivt.intervalName)}&chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
           { signal: sig }
         ).then((res) => {
           state.data.intervals[ivt.intervalName] = res;
@@ -730,7 +730,7 @@
       });
       if (pt.prior != null) qs.set("prior", String(pt.prior));
       promises.push(
-        apiJson(`/api/pssm/hits?${qs.toString()}`, { signal: sig, headers: viewHeaders })
+        apiJson(`api/pssm/hits?${qs.toString()}`, { signal: sig, headers: viewHeaders })
           .then((res) => {
             state.data.pssmHits[pt.id] = res;
           })
@@ -1918,7 +1918,7 @@
       btn.textContent = "Computing 99th %ile...";
       try {
         const expr = t.kind === "track" ? t.track : t.expr;
-        const res = await apiJson("/api/quantile", {
+        const res = await apiJson("api/quantile", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -2499,7 +2499,7 @@
       if (delBtn) {
         delBtn.addEventListener("click", async () => {
           try {
-            const res = await apiJson(`/api/pssms/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+            const res = await apiJson(`api/pssms/${encodeURIComponent(p.id)}`, { method: "DELETE" });
             state.meta.pssms = res.pssms;
             state.pssmMap = Object.fromEntries(res.pssms.map((x) => [x.id, x]));
             renderPssmSidebar();
@@ -2608,7 +2608,7 @@
       });
       row.querySelector("[data-del]").addEventListener("click", async () => {
         try {
-          const res = await apiJson(`/api/vtracks/${encodeURIComponent(vt.name)}`, { method: "DELETE" });
+          const res = await apiJson(`api/vtracks/${encodeURIComponent(vt.name)}`, { method: "DELETE" });
           state.meta.vtracks = res.vtracks;
           renderVTrackSidebar();
         } catch (err) {
@@ -2649,7 +2649,7 @@
       return;
     }
     try {
-      const res = await apiJson(`/api/search?q=${encodeURIComponent(q)}&limit=15`);
+      const res = await apiJson(`api/search?q=${encodeURIComponent(q)}&limit=15`);
       searchItems = res.results || [];
       if (jumpIfSingle && searchItems.length > 0) {
         const first = searchItems[0];
@@ -3307,7 +3307,7 @@
       if (!Array.isArray(cp.matrix) || cp.matrix.length < 3) continue;
       try {
         const text = "A\tC\tG\tT\n" + cp.matrix.map((r) => r.join("\t")).join("\n");
-        const res = await apiJson("/api/pssms", {
+        const res = await apiJson("api/pssms", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ fmt: "matrix", content: text, name: cp.name, prior: cp.prior ?? 0.01 }),
@@ -3321,7 +3321,7 @@
     // 2. Restore session virtual tracks on backend
     for (const vt of sess.vtracks || []) {
       try {
-        const res = await apiJson("/api/vtracks", {
+        const res = await apiJson("api/vtracks", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -3743,7 +3743,7 @@
     setStatus("Extracting DNA FASTA...");
     try {
       const res = await apiJson(
-        `/api/sequence?chrom=${encodeURIComponent(state.chrom)}&start=${state.start}&end=${state.end}`
+        `api/sequence?chrom=${encodeURIComponent(state.chrom)}&start=${state.start}&end=${state.end}`
       );
       if (!res.sequence) {
         setStatus("No sequence returned for this window");
@@ -3760,7 +3760,7 @@
   async function exportMishaBrowserYaml({ copyOnly = false } = {}) {
     setStatus("Generating misha.browser YAML...");
     try {
-      const res = await apiJson("/api/config/export-yaml", {
+      const res = await apiJson("api/config/export-yaml", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session: serializeSession() }),
@@ -3784,7 +3784,7 @@
   async function importMishaBrowserYamlText(yamlText, sourceLabel = "YAML") {
     setStatus(`Importing ${sourceLabel}...`);
     try {
-      const res = await apiJson("/api/config/import-yaml", {
+      const res = await apiJson("api/config/import-yaml", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ yaml: yamlText }),
@@ -3894,7 +3894,7 @@
     el.btnReloadDb.addEventListener("click", async () => {
       setStatus("Reloading Misha DB...");
       try {
-        state.meta = await apiJson("/api/reload", { method: "POST" });
+        state.meta = await apiJson("api/reload", { method: "POST" });
         state.trackMap = Object.fromEntries((state.meta.tracks || []).map((t) => [t.name, t]));
         state.pssmMap = Object.fromEntries((state.meta.pssms || []).map((p) => [p.id, p]));
         state.fullTrackTree = null;
@@ -4112,7 +4112,7 @@
       if (!tr) return;
       setStatus(`Computing ${pct * 100}% quantile for ${tr}...`);
       try {
-        const res = await apiJson("/api/quantile", {
+        const res = await apiJson("api/quantile", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -4145,7 +4145,7 @@
       }
       setStatus(`Running gscreen: ${expr}...`);
       try {
-        const res = await apiJson("/api/screen", {
+        const res = await apiJson("api/screen", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -4382,7 +4382,7 @@
       errEl.classList.add("hidden");
 
       try {
-        const res = await apiJson("/api/pssms", {
+        const res = await apiJson("api/pssms", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ fmt, content, name, prior }),
@@ -4478,7 +4478,7 @@
       errEl.classList.add("hidden");
 
       try {
-        const res = await apiJson("/api/vtracks", {
+        const res = await apiJson("api/vtracks", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name, src, func, sshift, eshift, kmer, strand }),
@@ -4642,7 +4642,7 @@
     setStatus("Connecting to Misha DB...");
 
     try {
-      const meta = await apiJson("/api/meta");
+      const meta = await apiJson("api/meta");
       state.meta = meta;
       state.chromSizes = Object.fromEntries(meta.chromosomes.map((c) => [c.chrom, c.size]));
       state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
