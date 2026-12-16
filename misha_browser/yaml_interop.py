@@ -221,9 +221,10 @@ def export_misha_browser_yaml(
     tracks = session.get("tracks") or []
     user_vtracks = session.get("vtracks") or []
 
-    # Collect numeric binsizes to choose a sensible plot.iterator & extraction_mode
+    # Collect numeric binsizes & smoothing to choose plot.iterator & extraction_mode
     numeric_bins: list[int] = []
     any_auto = False
+    any_smooth = False
     for t in tracks:
         if t.get("kind") in ("track", "expr", "heatmap"):
             b = t.get("binsize", "auto")
@@ -233,9 +234,12 @@ def export_misha_browser_yaml(
                 numeric_bins.append(int(b))
             else:
                 any_auto = True
+            if int(t.get("smoothWindow") or 0) > 1:
+                any_smooth = True
 
     base_iter = min(numeric_bins) if numeric_bins else 32
-    extraction_mode = "dynamic" if any_auto or not numeric_bins else "fixed"
+    # misha.browser skips smooth transforms in dynamic mode, so prefer fixed when smoothing is used
+    extraction_mode = "fixed" if (any_smooth or (numeric_bins and not any_auto)) else "dynamic"
 
     used_vt_names: set[str] = set()
     yaml_vtracks: list[dict[str, Any]] = []
@@ -388,6 +392,8 @@ def export_misha_browser_yaml(
             color = str(t.get("color") or "#38bdf8")
             colors[ref_name] = color
             plot_type = _STYLE_TO_PLOT_TYPE.get(str(t.get("style") or "area"), "area")
+            t_bin = t.get("binsize")
+            panel_iter = int(t_bin) if (isinstance(t_bin, int) and t_bin >= 1) or (isinstance(t_bin, str) and t_bin.isdigit()) else base_iter
             panel = {
                 "name": unique_panel_name(t.get("label") or tname.split(".")[-1]),
                 "type": "data",
@@ -398,12 +404,21 @@ def export_misha_browser_yaml(
                 "y_title": str(t.get("label") or tname),
                 "show_legend": False,
             }
-            if plot_type in ("area", "histogram"):
+            if panel_iter != base_iter:
+                panel["iterator"] = panel_iter
+            if plot_type == "area":
                 panel["fill"] = color
+            elif plot_type == "histogram":
+                # Do NOT set `fill:` on histogram panels: misha.browser skips
+                # scale_color_manual / scale_fill_manual when panel$fill is set.
+                panel["bar_width"] = max(1, round(panel_iter * 0.85))
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
                 panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
             elif isinstance(t.get("scaleMode"), str) and t["scaleMode"].startswith("group:"):
                 panel["x_mishadb_scale_group"] = t["scaleMode"]
+            sw = int(t.get("smoothWindow") or 0)
+            if sw > 1:
+                panel["smooth_window"] = sw
             transforms = build_transforms(t)
             if transforms:
                 panel["transforms"] = transforms
@@ -429,6 +444,8 @@ def export_misha_browser_yaml(
             color = str(t.get("color") or "#38bdf8")
             colors[ref_name] = color
             plot_type = _STYLE_TO_PLOT_TYPE.get(str(t.get("style") or "area"), "line")
+            t_bin = t.get("binsize")
+            panel_iter = int(t_bin) if (isinstance(t_bin, int) and t_bin >= 1) or (isinstance(t_bin, str) and t_bin.isdigit()) else base_iter
             panel = {
                 "name": unique_panel_name(t.get("label") or ref_name),
                 "type": "data",
@@ -439,10 +456,17 @@ def export_misha_browser_yaml(
                 "y_title": str(t.get("label") or ref_name),
                 "show_legend": False,
             }
-            if plot_type in ("area", "histogram"):
+            if panel_iter != base_iter:
+                panel["iterator"] = panel_iter
+            if plot_type == "area":
                 panel["fill"] = color
+            elif plot_type == "histogram":
+                panel["bar_width"] = max(1, round(panel_iter * 0.85))
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
                 panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
+            sw = int(t.get("smoothWindow") or 0)
+            if sw > 1:
+                panel["smooth_window"] = sw
             transforms = build_transforms(t)
             if transforms:
                 panel["transforms"] = transforms
@@ -480,11 +504,28 @@ def export_misha_browser_yaml(
                 else:
                     ref_tracks.append(rname)
 
+            # Strip shared dotted namespace prefix in ggplot facet strip labels via grouping regex
+            hm_grouping: dict[str, Any] | None = None
+            facet_col = "track"
+            if len(ref_tracks) > 1 and all("." in r for r in ref_tracks):
+                parts_list = [r.split(".") for r in ref_tracks]
+                min_len = min(len(p) for p in parts_list)
+                shared = 0
+                while shared < min_len - 1 and len({p[shared] for p in parts_list}) == 1:
+                    shared += 1
+                if shared > 0:
+                    prefix = ".".join(parts_list[0][:shared]) + "."
+                    hm_grouping = {
+                        "color_by": "row",
+                        "pattern": f"^{re.escape(prefix)}(?<row>.+)$",
+                    }
+                    facet_col = "row"
+
             panel = {
                 "name": unique_panel_name(t.get("label") or f"heatmap_{idx + 1}"),
                 "type": "data",
                 "tracks": ref_tracks,
-                "facet_by": "track",
+                "facet_by": facet_col,
                 "plot_type": "area",
                 "height": round(max(1.5, min(12.0, height_px / 40.0)), 2),
                 "y_title": str(t.get("label") or "Heatmap"),
@@ -496,6 +537,8 @@ def export_misha_browser_yaml(
                 "x_mishadb_transform": str(t.get("transform") or "none"),
                 "x_mishadb_source_tracks": hm_tracks,
             }
+            if hm_grouping is not None:
+                panel["grouping"] = hm_grouping
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
                 panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
             transforms = build_transforms(t)
@@ -519,7 +562,7 @@ def export_misha_browser_yaml(
         "ui": {
             "title": f"{genome or 'Misha'} Genome Browser",
             "span_default": span,
-            "smooth_window_default": 10,
+            "smooth_window_default": 1,
             "show_coordinates": True,
         },
         "plot": {

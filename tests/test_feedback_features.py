@@ -391,7 +391,12 @@ def test_yaml_interop_roundtrip_and_silicus_style_import(tmp_path: Path):
         parsed = yaml.safe_load(yaml_text)
         assert parsed["profiles"]["local"]["misha_root"] == eng.db_path
         assert parsed["start"]["coords"] == {"chrom": "chr1", "start": 1000, "end": 8000}
+        assert parsed["ui"]["smooth_window_default"] == 1
         assert len(parsed["panels"]) == 5
+        # Smoothed panel carries explicit smooth_window; heatmap panel strips shared prefix for facet_by
+        assert parsed["panels"][2]["smooth_window"] == 5
+        assert parsed["panels"][4]["facet_by"] == "row"
+        assert "grouping" in parsed["panels"][4]
 
         # Round-trip import back into mishadb-browser session
         reimp = import_misha_browser_yaml(yaml_text, eng)
