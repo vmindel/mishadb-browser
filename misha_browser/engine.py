@@ -41,6 +41,8 @@ from .pssm import (
 
 
 MAX_BINS_PER_TRACK = 25_000
+MAX_HEATMAP_TRACKS = 200
+MAX_HEATMAP_BINS = 2_000
 MAX_NATIVE_SPARSE_SPAN = 500_000
 MAX_NATIVE_SPARSE_POINTS = 50_000
 MAX_INTERVALS_RETURNED = 3_000
@@ -52,6 +54,9 @@ GENE_CACHE_LIMIT = 12
 VIEW_CLIENT_LIMIT = 256
 # Exons of one transcript name further apart than this are treated as separate loci.
 MAX_TRANSCRIPT_EXON_GAP = 5_000_000
+
+_GENE_SYMBOL_COLS = ("geneName", "geneSymbol", "gene_name", "symbol", "gene", "gene_id")
+_TX_ID_COLS = ("name", "kgID", "transcript", "txName", "transcript_id", "id")
 
 VALID_FUNCS = {
     "avg",
@@ -123,6 +128,28 @@ def _clean_float_list(arr: np.ndarray) -> list[float | None]:
     return out
 
 
+def _pick_col(columns: Any, candidates: tuple[str, ...]) -> str | None:
+    col_set = set(columns)
+    for c in candidates:
+        if c in col_set:
+            return c
+    return None
+
+
+def _strip_common_prefix(names: list[str]) -> list[str]:
+    """Strip shared dotted namespace prefix for compact heatmap row labels."""
+    if len(names) <= 1:
+        return [n.split(".")[-1] for n in names]
+    split = [n.split(".") for n in names]
+    min_len = min(len(p) for p in split)
+    shared = 0
+    while shared < min_len - 1 and len({p[shared] for p in split}) == 1:
+        shared += 1
+    if shared == 0:
+        return list(names)
+    return [".".join(p[shared:]) for p in split]
+
+
 class MishaEngine:
     """Wraps a connected pymisha database with fast viewport queries and caching."""
 
@@ -168,21 +195,51 @@ class MishaEngine:
         """(Re)read chromosomes, tracks, interval sets and annotation sets. Caller holds self._lock."""
         self.gdb_info = pm.gdb_info()
 
-        chrom_df = self.gdb_info.get("chromosomes")
-        if chrom_df is None or len(chrom_df) == 0:
+        # Prefer pm.gintervals_all() over gdb_info["chromosomes"]: chrom_sizes.txt can list
+        # bare names (1, 2, X) while misha interval sets and gintervals() normalize them to
+        # canonical names (chr1, chr2, chrX).
+        all_iv = None
+        try:
             all_iv = pm.gintervals_all()
+        except Exception:
+            all_iv = None
+
+        chrom_records: list[dict[str, Any]] = []
+        if all_iv is not None and len(all_iv) > 0:
             chrom_records = [
                 {"chrom": str(r["chrom"]), "size": int(r["end"])}
                 for _, r in all_iv.iterrows()
             ]
         else:
-            chrom_records = [
-                {"chrom": str(r["chrom"]), "size": int(r["size"])}
-                for _, r in chrom_df.iterrows()
-            ]
+            chrom_df = self.gdb_info.get("chromosomes")
+            if chrom_df is not None and len(chrom_df) > 0:
+                for _, r in chrom_df.iterrows():
+                    raw_c = str(r["chrom"])
+                    size = int(r["size"])
+                    try:
+                        norm_df = pm.gintervals(raw_c, 0, min(1, size))
+                        cname = str(norm_df["chrom"].iloc[0]) if len(norm_df) else raw_c
+                    except Exception:
+                        cname = raw_c
+                    chrom_records.append({"chrom": cname, "size": size})
         chrom_records.sort(key=lambda r: _natural_chrom_key(r["chrom"]))
         self.chromosomes: list[dict[str, Any]] = chrom_records
         self.chrom_sizes: dict[str, int] = {r["chrom"]: r["size"] for r in chrom_records}
+
+        aliases: dict[str, str] = {}
+        for r in chrom_records:
+            c = r["chrom"]
+            aliases[c] = c
+            aliases[c.lower()] = c
+            if c.lower().startswith("chr"):
+                bare = c[3:]
+                aliases.setdefault(bare, c)
+                aliases.setdefault(bare.lower(), c)
+            else:
+                pref = f"chr{c}"
+                aliases.setdefault(pref, c)
+                aliases.setdefault(pref.lower(), c)
+        self._chrom_aliases: dict[str, str] = aliases
 
         self._track_names: list[str] = sorted(pm.gtrack_ls() or [])
         self._interval_names: list[str] = sorted(pm.gintervals_ls() or [])
@@ -198,6 +255,13 @@ class MishaEngine:
         self.tss_set = self._find_interval_set(["tss", "intervs.global.tss"])
         self.utr5_set = self._find_interval_set(["utr5", "intervs.global.utr5"])
         self.utr3_set = self._find_interval_set(["utr3", "intervs.global.utr3"])
+        self.gene_label_col: str = "geneSymbol"
+
+    def resolve_chrom(self, chrom: str) -> str | None:
+        """Resolve a chromosome name (e.g. '1' or 'chr1') to the DB's canonical name."""
+        if chrom in self.chrom_sizes:
+            return chrom
+        return self._chrom_aliases.get(chrom) or self._chrom_aliases.get(chrom.lower())
 
     def _start_gene_index_build(self) -> None:
         if self.exons_set or self.tss_set:
@@ -373,7 +437,7 @@ class MishaEngine:
                         }
                     )
                 else:
-                    tracks.append({"name": t, "type": "unknown", "bin_size": None, "description": ""})
+                    tracks.append({"name": t, "type": "unknown"})
 
             return {
                 "genome": self.genome_name,
@@ -391,6 +455,7 @@ class MishaEngine:
                     "tss": self.tss_set,
                     "utr5": self.utr5_set,
                     "utr3": self.utr3_set,
+                    "label_field": self.gene_label_col,
                 },
                 "vtracks": list(self._user_vtracks.values()),
                 "pssms": [serialize_pssm(p) for p in self._pssms.values()],
@@ -421,8 +486,10 @@ class MishaEngine:
         return {"chrom": default_chrom, "start": int(start), "end": int(end)}
 
     def clamp_region(self, chrom: str, start: int, end: int) -> tuple[str, int, int]:
-        if chrom not in self.chrom_sizes:
+        resolved = self.resolve_chrom(chrom)
+        if resolved is None:
             raise ValueError(f"Unknown chromosome: {chrom}")
+        chrom = resolved
         chrom_len = self.chrom_sizes[chrom]
         s = max(0, min(int(start), chrom_len - 1))
         e = max(s + 1, min(int(end), chrom_len))
@@ -453,9 +520,9 @@ class MishaEngine:
         strand: int | None = None,
     ) -> dict[str, Any]:
         name = name.strip()
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$", name):
             raise ValueError(
-                "Virtual track name must be a valid Python identifier (letters, digits, underscores; cannot start with a digit)."
+                "Virtual track name must start with a letter or underscore and contain only letters, digits, underscores, or single dots."
             )
         if name.startswith("_mb_"):
             raise ValueError("Names starting with '_mb_' are reserved for internal browser vtracks.")
@@ -539,6 +606,15 @@ class MishaEngine:
         # Group binned queries by effective_binsize so we make ONE gextract per bin size (Rule 2 / A10)
         binned_groups: dict[int, list[dict[str, Any]]] = {}
         sparse_native_jobs: list[dict[str, Any]] = []
+        heatmap_specs: dict[str, dict[str, Any]] = {}
+        heatmap_bins: dict[str, dict[str, Any]] = {}
+        vt_counter = 0
+
+        def next_vt_name() -> str:
+            nonlocal vt_counter
+            name = f"_mb_q_{vt_counter}"
+            vt_counter += 1
+            return name
 
         with self._lock:
             # Requests queue on this lock; skip ones superseded while waiting.
@@ -560,6 +636,12 @@ class MishaEngine:
                         results[tid] = {"id": tid, "error": f"Track not found: {tname}"}
                         continue
                     tinfo = self._get_track_info_locked(tname)
+                    if tinfo["dimensions"] != 1:
+                        results[tid] = {
+                            "id": tid,
+                            "error": f"2D track '{tname}' is not supported as a 1D signal track yet",
+                        }
+                        continue
                     ttype = tinfo["type"]
                     native_bin = tinfo["bin_size"]
 
@@ -586,6 +668,8 @@ class MishaEngine:
                                 "nan_as_zero": nan_as_zero,
                                 "auto_binsize": auto_binsize,
                                 "min_safe_bin": min_safe_bin,
+                                "track_type": ttype,
+                                "native_bin_size": native_bin,
                             }
                         )
                         continue
@@ -615,7 +699,7 @@ class MishaEngine:
                     eff_bin = min_safe_bin if clamped else req_bin
 
                     # Build an internal vtrack so aggregation happens in C++ (Rule 1)
-                    vt_name = f"_mb_q_{idx}"
+                    vt_name = next_vt_name()
                     vt_kwargs: dict[str, Any] = {"func": func}
                     if sshift:
                         vt_kwargs["sshift"] = sshift
@@ -642,6 +726,94 @@ class MishaEngine:
                             "native_bin_size": native_bin,
                         }
                     )
+
+                elif kind == "heatmap":
+                    raw_list = req.get("tracks") or []
+                    clean_tracks = [str(x).strip() for x in raw_list if str(x).strip()]
+                    if not clean_tracks:
+                        results[tid] = {"id": tid, "error": "Heatmap has no tracks selected"}
+                        continue
+                    if len(clean_tracks) > MAX_HEATMAP_TRACKS:
+                        clean_tracks = clean_tracks[:MAX_HEATMAP_TRACKS]
+
+                    hm_target_bins = max(160, min(1200, int(max(300, width_px))))
+                    hm_auto_bin = max(1, math.ceil(span / hm_target_bins))
+                    hm_min_safe_bin = max(1, math.ceil(span / MAX_HEATMAP_BINS))
+
+                    if raw_binsize in ("auto", "native", None, ""):
+                        req_bin = hm_auto_bin
+                        requested_label = "auto"
+                    else:
+                        try:
+                            req_bin = max(1, int(raw_binsize))
+                        except (TypeError, ValueError):
+                            req_bin = hm_auto_bin
+                        requested_label = req_bin
+
+                    clamped = req_bin < hm_min_safe_bin
+                    eff_bin = hm_min_safe_bin if clamped else req_bin
+
+                    hm_func_explicit = func if func in SIGNAL_FUNCS else ""
+                    hm_spec: dict[str, Any] = {
+                        "id": tid,
+                        "requested_binsize": requested_label,
+                        "effective_binsize": eff_bin,
+                        "clamped": clamped,
+                        "func": hm_func_explicit or "auto",
+                        "ordered_tracks": clean_tracks,
+                        "row_errors": {},
+                    }
+                    heatmap_specs[tid] = hm_spec
+                    heatmap_bins[tid] = {"starts": [], "ends": [], "rows": {}}
+
+                    valid_count = 0
+                    for r_idx, rname in enumerate(clean_tracks):
+                        if rname in self._user_vtracks and not hm_func_explicit and sshift == 0 and eshift == 0:
+                            expr = worker.nan_to_zero_expr(rname) if nan_as_zero else rname
+                            row_func = self._user_vtracks[rname].get("func", "vtrack")
+                        elif pm.gtrack_exists(rname):
+                            tinfo = self._get_track_info_locked(rname)
+                            if tinfo["dimensions"] != 1:
+                                hm_spec["row_errors"][rname] = "2D tracks are not supported in 1D heatmaps"
+                                continue
+                            ttype = tinfo["type"]
+                            row_func = hm_func_explicit or ("sum" if ttype == "sparse" else "avg")
+                            vt_name = next_vt_name()
+                            vt_kwargs = {"func": row_func}
+                            if sshift:
+                                vt_kwargs["sshift"] = sshift
+                            if eshift:
+                                vt_kwargs["eshift"] = eshift
+                            pm.gvtrack_create(vt_name, src=rname, **vt_kwargs)
+                            expr = worker.nan_to_zero_expr(vt_name) if nan_as_zero else vt_name
+                        else:
+                            hm_spec["row_errors"][rname] = f"Track not found: {rname}"
+                            continue
+
+                        if hm_spec["func"] == "auto":
+                            hm_spec["func"] = row_func
+                        valid_count += 1
+                        binned_groups.setdefault(eff_bin, []).append(
+                            {
+                                "id": f"{tid}__r{r_idx}",
+                                "heatmap_id": tid,
+                                "row_track": rname,
+                                "col": f"h_{idx}_{r_idx}",
+                                "expr": expr,
+                                "requested_binsize": requested_label,
+                                "effective_binsize": eff_bin,
+                                "clamped": clamped,
+                                "func": row_func,
+                                "track_type": "heatmap",
+                                "native_bin_size": None,
+                            }
+                        )
+
+                    if valid_count == 0:
+                        first_err = next(iter(hm_spec["row_errors"].values()), "No valid tracks")
+                        results[tid] = {"id": tid, "error": first_err, "row_errors": hm_spec["row_errors"]}
+                        heatmap_specs.pop(tid, None)
+                        heatmap_bins.pop(tid, None)
 
                 elif kind == "expr":
                     raw_expr = str(req.get("expr", "")).strip()
@@ -753,7 +925,7 @@ class MishaEngine:
                             results[tid] = {"id": tid, "error": str(exc)}
                         continue
 
-                    vt_name = f"_mb_q_{idx}"
+                    vt_name = next_vt_name()
                     vt_kwargs = {
                         "func": pwm_func,
                         "pssm": pssm_df,
@@ -817,6 +989,8 @@ class MishaEngine:
                             "effective_binsize": 1,
                             "clamped": False,
                             "func": "native",
+                            "track_type": job.get("track_type"),
+                            "native_bin_size": job.get("native_bin_size"),
                             "starts": [],
                             "ends": [],
                             "values": [],
@@ -859,6 +1033,8 @@ class MishaEngine:
                             "effective_binsize": 1,
                             "clamped": False,
                             "func": "native",
+                            "track_type": job.get("track_type"),
+                            "native_bin_size": job.get("native_bin_size"),
                             "starts": df["start"].astype(np.int64).tolist(),
                             "ends": df["end"].astype(np.int64).tolist(),
                             "values": _clean_float_list(vals),
@@ -880,7 +1056,7 @@ class MishaEngine:
                         iterator=eff_bin,
                         colnames=cols,
                     )
-                    self._unpack_binned_df(df, jobs, results)
+                    self._unpack_binned_df(df, jobs, results, heatmap_bins)
                 except Exception:
                     # Isolate faulty expression(s) without breaking sibling tracks
                     for j in jobs:
@@ -891,14 +1067,71 @@ class MishaEngine:
                                 iterator=eff_bin,
                                 colnames=[j["col"]],
                             )
-                            self._unpack_binned_df(df_one, [j], results)
+                            self._unpack_binned_df(df_one, [j], results, heatmap_bins)
                         except Exception as exc:
-                            results[j["id"]] = {
-                                "id": j["id"],
-                                "error": str(exc),
-                                "requested_binsize": j["requested_binsize"],
-                                "effective_binsize": eff_bin,
-                            }
+                            hm_id = j.get("heatmap_id")
+                            if hm_id:
+                                heatmap_specs[hm_id]["row_errors"][j["row_track"]] = str(exc)
+                            else:
+                                results[j["id"]] = {
+                                    "id": j["id"],
+                                    "error": str(exc),
+                                    "requested_binsize": j["requested_binsize"],
+                                    "effective_binsize": eff_bin,
+                                }
+
+            # Assemble compact heatmap payloads (single starts/ends array shared by all rows)
+            for hm_id, spec in heatmap_specs.items():
+                hdata = heatmap_bins[hm_id]
+                row_tracks: list[str] = []
+                rows_clean: list[list[float | None]] = []
+                finite_chunks: list[np.ndarray] = []
+                for rname in spec["ordered_tracks"]:
+                    if rname in hdata["rows"]:
+                        arr = hdata["rows"][rname]
+                        row_tracks.append(rname)
+                        rows_clean.append(_clean_float_list(arr))
+                        f = arr[np.isfinite(arr)]
+                        if len(f):
+                            finite_chunks.append(f)
+
+                if not row_tracks:
+                    first_err = next(iter(spec["row_errors"].values()), "All heatmap tracks failed")
+                    results[hm_id] = {
+                        "id": hm_id,
+                        "error": first_err,
+                        "row_errors": spec["row_errors"],
+                        "requested_binsize": spec["requested_binsize"],
+                        "effective_binsize": spec["effective_binsize"],
+                    }
+                    continue
+
+                if finite_chunks:
+                    all_f = np.concatenate(finite_chunks)
+                    g_min = float(np.min(all_f))
+                    g_max = float(np.max(all_f))
+                    g_p98 = float(np.percentile(all_f, 98))
+                else:
+                    g_min = g_max = g_p98 = None
+
+                results[hm_id] = {
+                    "id": hm_id,
+                    "mode": "heatmap",
+                    "requested_binsize": spec["requested_binsize"],
+                    "effective_binsize": spec["effective_binsize"],
+                    "clamped": spec["clamped"],
+                    "func": spec["func"],
+                    "starts": hdata["starts"],
+                    "ends": hdata["ends"],
+                    "row_tracks": row_tracks,
+                    "row_names": _strip_common_prefix(row_tracks),
+                    "rows": rows_clean,
+                    "row_errors": spec["row_errors"],
+                    "min": g_min,
+                    "max": g_max,
+                    "p98": g_p98,
+                    "count": len(row_tracks),
+                }
 
         return {
             "chrom": chrom,
@@ -914,9 +1147,14 @@ class MishaEngine:
         df: pd.DataFrame | None,
         jobs: list[dict[str, Any]],
         results: dict[str, dict[str, Any]],
+        heatmap_bins: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         if df is None or len(df) == 0:
             for j in jobs:
+                hm_id = j.get("heatmap_id")
+                if hm_id and heatmap_bins is not None:
+                    heatmap_bins[hm_id]["rows"][j["row_track"]] = np.empty(0, dtype=np.float64)
+                    continue
                 results[j["id"]] = {
                     "id": j["id"],
                     "mode": "binned",
@@ -924,6 +1162,8 @@ class MishaEngine:
                     "effective_binsize": j["effective_binsize"],
                     "clamped": j["clamped"],
                     "func": j["func"],
+                    "track_type": j.get("track_type"),
+                    "native_bin_size": j.get("native_bin_size"),
                     "starts": [],
                     "ends": [],
                     "values": [],
@@ -938,6 +1178,14 @@ class MishaEngine:
         ends = df["end"].astype(np.int64).tolist()
         for j in jobs:
             vals = df[j["col"]].to_numpy(dtype=np.float64, copy=False)
+            hm_id = j.get("heatmap_id")
+            if hm_id and heatmap_bins is not None:
+                hdata = heatmap_bins[hm_id]
+                if not hdata["starts"]:
+                    hdata["starts"] = starts
+                    hdata["ends"] = ends
+                hdata["rows"][j["row_track"]] = vals.copy()
+                continue
             finite = vals[np.isfinite(vals)]
             results[j["id"]] = {
                 "id": j["id"],
@@ -946,6 +1194,8 @@ class MishaEngine:
                 "effective_binsize": j["effective_binsize"],
                 "clamped": j["clamped"],
                 "func": j["func"],
+                "track_type": j.get("track_type"),
+                "native_bin_size": j.get("native_bin_size"),
                 "starts": starts,
                 "ends": ends,
                 "values": _clean_float_list(vals),
@@ -969,8 +1219,11 @@ class MishaEngine:
         p = float(percentile)
         if not (0.0 <= p <= 1.0):
             raise ValueError("percentile must be between 0 and 1.")
-        if chrom and chrom not in self.chrom_sizes:
-            raise ValueError(f"Unknown chromosome: {chrom}")
+        if chrom:
+            resolved = self.resolve_chrom(chrom)
+            if resolved is None:
+                raise ValueError(f"Unknown chromosome: {chrom}")
+            chrom = resolved
         # Genome-wide quantiles can be slow: run in the worker process, not under self._lock.
         val = self._run_heavy(
             worker.run_quantile,
@@ -1000,8 +1253,11 @@ class MishaEngine:
             raise ValueError("Screen expression cannot be empty.")
         it = max(1, int(iterator))
         max_regions = max(1, min(2_000, int(max_regions)))
-        if chrom and chrom not in self.chrom_sizes:
-            raise ValueError(f"Unknown chromosome: {chrom}")
+        if chrom:
+            resolved = self.resolve_chrom(chrom)
+            if resolved is None:
+                raise ValueError(f"Unknown chromosome: {chrom}")
+            chrom = resolved
 
         # gscreen over a whole genome can take minutes: run it in the worker process so
         # viewport requests are not blocked behind self._lock meanwhile.
@@ -1062,8 +1318,10 @@ class MishaEngine:
     # ------------------------------------------------------------------
 
     def query_cytobands(self, chrom: str) -> dict[str, Any]:
-        if chrom not in self.chrom_sizes:
+        resolved = self.resolve_chrom(chrom)
+        if resolved is None:
             raise ValueError(f"Unknown chromosome: {chrom}")
+        chrom = resolved
         with self._cache_lock:
             cached = self._cytoband_cache.get(chrom)
         if cached is not None:
@@ -1253,21 +1511,33 @@ class MishaEngine:
         if not exons_set or df is None or len(df) == 0:
             return self._cache_genes(chrom, empty, ver)
 
-        has_gene = "geneName" in df.columns
-        has_name = "name" in df.columns
-        has_strand = "strand" in df.columns
+        cols = list(df.columns)
+        col_idx = {c: i for i, c in enumerate(cols)}
+        start_i = col_idx["start"]
+        end_i = col_idx["end"]
+        gene_col = _pick_col(cols, _GENE_SYMBOL_COLS)
+        tx_col = _pick_col(cols, _TX_ID_COLS)
+        gene_i = col_idx[gene_col] if gene_col else None
+        tx_i = col_idx[tx_col] if tx_col else None
+        strand_i = col_idx["strand"] if "strand" in col_idx else None
 
-        # An exon row's `name` may list every transcript sharing it ("NM_1;XM_2"),
+        if gene_col:
+            self.gene_label_col = gene_col
+
+        # An exon row's transcript column may list every transcript sharing it ("NM_1;XM_2"),
         # so assign the exon to each listed transcript rather than to the joined string.
         grouped: dict[tuple[str, str, int], set[tuple[int, int]]] = {}
-        for row in df.itertuples(index=False):
-            raw_tx = str(getattr(row, "name")) if has_name and pd.notna(getattr(row, "name")) else ""
-            gene = str(getattr(row, "geneName")) if has_gene and pd.notna(getattr(row, "geneName")) else ""
-            strand = int(getattr(row, "strand")) if has_strand and pd.notna(getattr(row, "strand")) else 0
-            txs = [t.strip() for t in raw_tx.split(";") if t.strip()] or [gene]
+        for row_idx, row in enumerate(df.itertuples(index=False, name=None)):
+            raw_tx = str(row[tx_i]).strip() if tx_i is not None and pd.notna(row[tx_i]) else ""
+            gene = str(row[gene_i]).strip() if gene_i is not None and pd.notna(row[gene_i]) else ""
+            strand = int(row[strand_i]) if strand_i is not None and pd.notna(row[strand_i]) else 0
+            txs = [t.strip() for t in raw_tx.split(";") if t.strip()]
+            if not txs:
+                # Never collapse nameless exons across a chromosome into one giant gene.
+                txs = [gene] if gene else [f"exon_{row_idx}"]
             for tx in txs:
                 key = (tx or gene, gene or tx, strand)
-                grouped.setdefault(key, set()).add((int(row.start), int(row.end)))
+                grouped.setdefault(key, set()).add((int(row[start_i]), int(row[end_i])))
 
         records: list[dict[str, Any]] = []
         for (tx, gene, strand), exon_set in grouped.items():
@@ -1389,10 +1659,11 @@ class MishaEngine:
                 self._gene_index = []
                 return self._gene_index
 
-            label_col = "geneName" if "geneName" in df.columns else ("geneSymbol" if "geneSymbol" in df.columns else ("name" if "name" in df.columns else None))
+            label_col = _pick_col(df.columns, _GENE_SYMBOL_COLS + _TX_ID_COLS)
             if not label_col:
                 self._gene_index = []
                 return self._gene_index
+            self.gene_label_col = label_col
 
             has_strand = "strand" in df.columns
             # Group by (label_col, chrom) to get full gene span per chromosome
@@ -1404,8 +1675,12 @@ class MishaEngine:
             # Prefer canonical (non-alt) chromosomes when deduplicating by gene symbol
             best_by_gene: dict[str, dict[str, Any]] = {}
             for row in grouped.itertuples(index=False):
-                sym = str(getattr(row, label_col))
-                chrom = str(row.chrom)
+                sym = str(getattr(row, label_col)).strip()
+                if not sym:
+                    continue
+                chrom = self.resolve_chrom(str(row.chrom))
+                if chrom is None:
+                    continue
                 start = int(row.start)
                 end = int(row.end)
                 strand = int(row.strand) if has_strand and pd.notna(row.strand) else 0
@@ -1437,17 +1712,13 @@ class MishaEngine:
         )
         if not m:
             # Bare chromosome name
-            if q in self.chrom_sizes:
-                return {"chrom": q, "start": 0, "end": self.chrom_sizes[q]}
+            resolved = self.resolve_chrom(q)
+            if resolved is not None:
+                return {"chrom": resolved, "start": 0, "end": self.chrom_sizes[resolved]}
             return None
-        chrom = m.group(1)
-        if chrom not in self.chrom_sizes:
-            # Try prepending chr if omitted
-            alt = f"chr{chrom}"
-            if alt in self.chrom_sizes:
-                chrom = alt
-            else:
-                return None
+        chrom = self.resolve_chrom(m.group(1))
+        if chrom is None:
+            return None
         s = int(m.group(2).replace(",", ""))
         if m.group(3):
             e = int(m.group(3).replace(",", ""))
@@ -1495,6 +1766,8 @@ class MishaEngine:
                     contains.append(g)
 
         for g in (exact + prefix + contains)[:limit]:
+            if self.resolve_chrom(g["chrom"]) is None:
+                continue
             span = max(1, g["end"] - g["start"])
             pad = max(2_000, span // 5)
             chrom, s, e = self.clamp_region(g["chrom"], g["start"] - pad, g["end"] + pad)

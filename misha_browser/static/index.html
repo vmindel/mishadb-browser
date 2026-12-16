@@ -67,24 +67,33 @@
         </div>
 
         <div class="menu-wrap">
-          <button id="btn-sessions-menu" class="btn btn-ghost btn-sm" title="Sessions &amp; Presets (auto-saved)">Sessions &#9662;</button>
+          <button id="btn-sessions-menu" class="btn btn-ghost btn-sm" title="Sessions, Presets &amp; YAML Config">Sessions &#9662;</button>
           <div id="sessions-popover" class="popover menu-popover hidden"></div>
           <input id="session-import-input" type="file" accept=".json" style="display:none" />
+          <input id="yaml-import-input" type="file" accept=".yaml,.yml" style="display:none" />
         </div>
+
+        <button id="btn-share-link" class="btn btn-ghost btn-sm" title="Copy shareable link (locus + tracks + settings)">
+          Share
+        </button>
 
         <button id="btn-open-pssm" class="btn btn-accent btn-sm" title="Scan a PSSM / PWM motif (IUPAC, JASPAR, MEME, HOMER)">
           + PSSM
         </button>
-        <button id="btn-open-expr" class="btn btn-ghost btn-sm" title="Create Live Expression or Virtual Track">
+        <button id="btn-open-expr" class="btn btn-ghost btn-sm" title="Create Live Expression, Virtual Track, or Heatmap">
           + Expr / VTrack
         </button>
 
         <div class="menu-wrap">
-          <button id="btn-copy-menu" class="btn btn-ghost btn-sm" title="Copy DNA FASTA, pymisha code, or export PNG">Export &#9662;</button>
+          <button id="btn-copy-menu" class="btn btn-ghost btn-sm" title="Copy share link, DNA FASTA, pymisha code, YAML, or PNG">Export &#9662;</button>
           <div id="copy-popover" class="popover menu-popover hidden">
+            <button type="button" class="menu-item" id="act-copy-link">Copy shareable view link</button>
             <button type="button" class="menu-item" id="act-copy-locus">Copy locus coordinates</button>
             <button type="button" class="menu-item" id="act-copy-fasta">Copy DNA sequence (FASTA &le; 50 kb)</button>
             <button type="button" class="menu-item" id="act-copy-code">Copy pymisha Python snippet</button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-item" id="act-export-yaml">Export misha.browser YAML</button>
+            <button type="button" class="menu-item" id="act-copy-yaml">Copy misha.browser YAML</button>
             <div class="menu-sep"></div>
             <button type="button" class="menu-item" id="act-export-png">Download viewport PNG</button>
           </div>
@@ -116,6 +125,9 @@
         </div>
 
         <div id="panel-tracks" class="sidebar-panel active">
+          <div class="vtrack-toolbar">
+            <button id="btn-new-heatmap-sidebar" class="btn btn-accent btn-sm" style="width:100%" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ New Multi-Track Heatmap</button>
+          </div>
           <div id="track-tree" class="tree-container"></div>
         </div>
 
@@ -280,6 +292,7 @@
           <button class="mtab active" data-mtab="expr">Live Expression</button>
           <button class="mtab" data-mtab="vtrack">Virtual Track</button>
           <button class="mtab" data-mtab="pssm">PSSM / Motif Scan</button>
+          <button class="mtab" data-mtab="heatmap">Heatmap Row</button>
         </div>
         <button id="btn-close-modal" class="icon-btn">&times;</button>
       </div>
@@ -525,6 +538,96 @@
         <div class="modal-footer">
           <button id="btn-cancel-pssm" class="btn btn-ghost" type="button">Cancel</button>
           <button id="btn-save-pssm" class="btn btn-primary" type="button">Add &amp; Scan Motif</button>
+        </div>
+      </div>
+
+      <!-- Tab 4: Multi-Track Heatmap Row -->
+      <div id="mpanel-heatmap" class="modal-body">
+        <div class="form-row">
+          <label>Heatmap Label</label>
+          <input id="hm-label" type="text" placeholder="e.g. Gastrulation ATAC Metacells" />
+        </div>
+
+        <div class="form-row">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <label style="margin:0;">Match DB Tracks / VTracks <span class="label-hint">(substring or /regex/)</span></label>
+            <span id="hm-match-count" class="vt-selected-pill">0 matching</span>
+          </div>
+          <div class="insert-bar" style="margin-bottom:5px;">
+            <input id="hm-filter" type="search" placeholder="e.g. atac.mc_ or /^gast\..*mc_\d+$/" autocomplete="off" style="flex:1;height:28px;padding:0 8px;" />
+            <button id="btn-hm-add-matched" class="btn btn-accent btn-sm" type="button">Add matched</button>
+            <button id="btn-hm-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+          <div class="hm-picker-grid">
+            <div>
+              <div class="hm-col-head">Matching Tracks <span class="label-hint">(click to add)</span></div>
+              <div id="hm-avail-list" class="hm-list"></div>
+            </div>
+            <div>
+              <div class="hm-col-head">Selected Rows (<span id="hm-selected-count">0</span> / 200)</div>
+              <div id="hm-selected-list" class="hm-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label>Colormap</label>
+            <select id="hm-colormap">
+              <option value="viridis" selected>Viridis</option>
+              <option value="magma">Magma</option>
+              <option value="inferno">Inferno</option>
+              <option value="whiteRed">White–Red</option>
+              <option value="blues">Blues</option>
+              <option value="rdbu">RdBu (diverging)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Transform</label>
+            <select id="hm-transform">
+              <option value="none" selected>Raw</option>
+              <option value="log2">log2(|x| + 1)</option>
+              <option value="zscore">Row z-score</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Color Scale</label>
+            <select id="hm-scale">
+              <option value="p98" selected>Auto (0–98th %ile)</option>
+              <option value="auto">Auto (min–max)</option>
+              <option value="row">Per-row min–max</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label>Bin Size</label>
+            <select id="hm-binsize">
+              <option value="auto" selected>Auto (pixel)</option>
+              <option value="20">20 bp</option>
+              <option value="50">50 bp</option>
+              <option value="100">100 bp</option>
+              <option value="500">500 bp</option>
+              <option value="1000">1 kb</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Aggregator (func)</label>
+            <select id="hm-func">
+              <option value="auto" selected>Auto (sum sparse / avg dense)</option>
+              <option value="sum">sum</option>
+              <option value="avg">avg</option>
+              <option value="max">max</option>
+              <option value="min">min</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="hm-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="btn-cancel-hm" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-hm" class="btn btn-primary" type="button">Add Heatmap Track</button>
         </div>
       </div>
     </div>

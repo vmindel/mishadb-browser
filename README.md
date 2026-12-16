@@ -4,7 +4,10 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 
 ## Highlights
 
-- **Direct `pymisha` C++ streaming**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass.
+- **Direct `pymisha` C++ streaming**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass, with GZip response compression and lazy-rendered sidebar trees built for 160k+ track databases.
+- **Multi-Track Heatmap Rows**: Stack up to 200 tracks (e.g., ~40+ metacell ATAC tracks) into one compact canvas heatmap row fetched in a single `gextract` pass, with one-click **`+ hm`** from any sidebar folder, regex/substring picker, 6 colormaps (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), `0–98th %ile` / per-row / fixed scaling, `log2` and row `z-score` transforms, and `Alt+Click` to pop any row out as a wiggle track.
+- **Shareable View URLs**: The URL hash encodes the locus **and** active tracks, virtual tracks, and track settings (deflate-compressed base64url, plus simple `#chr1:1000-2000&tracks=a,b` links) so any view can be shared via the **Share** button.
+- **`tanaylab/misha.browser` YAML Interop**: Export the current interactive view as a [`misha.browser`](https://github.com/tanaylab/misha.browser) YAML config for publication-quality `ggplot2` figures, import existing YAML configs from **Sessions ▾**, or launch directly with `misha-browser --config view.yaml`.
 - **Per-track bin-size & aggregator selection**: Choose `Auto` (pixel-matched), `Native` (exact stored sparse coordinates via `iterator=<track>`—ideal for 1 bp ChEC-seq tracks), `1 bp`, `5 bp`, `10 bp`, `20 bp`, `100 bp`, `1 kb`, or custom bp. Includes a zoom-clamp safeguard (`25,000` bin cap with amber indicator badge) and per-pixel min/max canvas envelope rendering so 1 bp spikes never disappear to sub-pixel aliasing.
 - **Guided Virtual Track Builder (`gvtrack_create`)**: 4 dedicated modes (**Signal Window**, **Feature Distance**, **Interval Cover**, **DNA k-mer**) with searchable source picker, flanking window chips (`±100 bp` to `±5 kb`), auto-suggested identifiers, and a live `pm.gvtrack_create(...)` preview.
 - **Live Expressions**: Plot on-the-fly element-wise Python/NumPy misha formulas (`np.log2(a + 1) - np.log2(b + 1)`, NaN-safe means, virtual track combinations) with per-track error isolation and positive/negative split coloring.
@@ -12,9 +15,9 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 - **Peak / `gscreen` Navigator**: Run live `pm.gscreen(...)` queries directly from the browser (with `gquantiles(..., percentiles=...)` threshold calibration and max-signal ranking) or paste/upload BED/locus lists and step through peaks with `[` and `]`.
 - **IGV Essentials & Productivity**:
   - Real `cytoband` chromosome ideogram (click/drag to jump), coordinate ruler, and base-colored reference DNA sequence (`≤ 400 bp`, with soft-mask dimming).
-  - Composite RefSeq gene models (`exons` + introns + directional chevrons + isoform toggle) and O(log N) cached interval sets (with ENCODE cCRE color coding and zoomed-out density mode).
-  - **Group Autoscale** (`A` / `B` / `C`), Fixed Y-scale, 99th-percentile Y-max helper, `log2(|x|+1)` display, and in-expression `NaN → 0`.
-  - Auto-saved sessions (`localStorage`), named presets, portable **Session JSON** export/import, **Copy DNA FASTA** (`≤ 50 kb`), **Copy `pymisha` Python snippet**, dark/light themes, bookmarks, and **PNG export**.
+  - Composite gene models (`exons` supporting both RefSeq `name`/`geneName` and UCSC knownGene `kgID`/`geneSymbol` columns + introns + directional chevrons + isoform toggle) and O(log N) cached interval sets (with ENCODE cCRE color coding and zoomed-out density mode).
+  - **Group Autoscale** (`A` / `B` / `C`), Fixed Y-scale, 99th-percentile Y-max helper, rolling **smooth**, `log2(|x|+1)`, viewport **z-score**, horizontal **reference lines**, and in-expression `NaN → 0`.
+  - Auto-saved sessions (`localStorage`), named presets, portable **Session JSON** & **`misha.browser` YAML** export/import, **Copy DNA FASTA** (`≤ 50 kb`), **Copy `pymisha` Python snippet**, dark/light themes, bookmarks, and **PNG export**.
 
 ---
 
@@ -39,7 +42,9 @@ python3 -m venv .venv
 
 | Flag | Default | Description |
 |---|---|---|
-| `--db PATH` | `db` | Path to the Misha database root (`<GROOT>`) |
+| `--db PATH` | `db` | Path to the Misha database root (`<GROOT>`); falls back to `misha_root` from `--config` if given |
+| `--config PATH` | *(none)* | Optional `tanaylab/misha.browser` YAML config to load on startup |
+| `--profile NAME` | *(auto)* | Optional profile name inside `--config` YAML (`local`, `server`, etc.) |
 | `--dataset PATH` | *(none)* | Optional extra Misha dataset directory (`gdataset_load`, repeatable) |
 | `--host HOST` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8765` | Bind port |
@@ -89,17 +94,20 @@ See [docs/guide.md](docs/guide.md) for:
 ```text
 misha_browser/
 ├── cli.py           # CLI launcher (`misha-browser`)
-├── engine.py        # Thread-safe pymisha query engine, caching, gextract batching
+├── engine.py        # Thread-safe pymisha query engine, caching, gextract & heatmap batching
 ├── worker.py        # Separate process for slow genome-wide jobs (gscreen, gquantiles)
 ├── pssm.py          # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
-├── server.py        # FastAPI application & REST API
+├── yaml_interop.py  # Import/export for tanaylab/misha.browser YAML configs
+├── server.py        # FastAPI application, GZip middleware & REST API
 └── static/
     ├── index.html   # Browser layout & modals
     ├── styles.css   # Dark & light themes
-    ├── renderer.js  # High-DPI HTML5 Canvas renderers (ideogram, DNA, signals, genes, motifs, logos)
-    └── app.js       # State, pan/zoom, sessions, peak navigator, export/copy
+    ├── renderer.js  # High-DPI HTML5 Canvas renderers (ideogram, DNA, signals, heatmaps, genes, motifs, logos)
+    └── app.js       # State, pan/zoom, shareable URLs, lazy sidebar, sessions, peak navigator, export/copy
 tests/
-└── test_api.py      # End-to-end API verification script against a local Misha DB
+├── test_pssm.py              # Motif parser/calibration unit tests (no DB required)
+├── test_feedback_features.py # Synthetic-DB tests (chroms, knownGene, gzip, heatmaps, YAML interop)
+└── test_api.py               # End-to-end API tests against a local Misha DB
 ```
 
 ## Running Tests

@@ -12,6 +12,7 @@ from pathlib import Path
 import uvicorn
 
 from .server import DEFAULT_ALLOWED_HOSTS, create_app
+from .yaml_interop import resolve_yaml_misha_root
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -23,8 +24,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--db",
-        default="db",
-        help="Path to the misha database root directory (default: ./db)",
+        default=None,
+        help="Path to the misha database root directory (default: ./db, or misha_root from --config)",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="YAML_PATH",
+        help="Optional tanaylab/misha.browser YAML config file to load on startup",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Optional profile name to select inside --config YAML (e.g. local, server)",
     )
     parser.add_argument(
         "--dataset",
@@ -63,7 +75,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    db_path = Path(args.db).expanduser().resolve()
+    config_path: Path | None = None
+    if args.config:
+        config_path = Path(args.config).expanduser().resolve()
+        if not config_path.exists():
+            print(f"Error: YAML config file not found: {config_path}", file=sys.stderr)
+            sys.exit(1)
+
+    raw_db = args.db
+    if raw_db is None and config_path is not None:
+        raw_db = resolve_yaml_misha_root(config_path, profile=args.profile)
+    if raw_db is None:
+        raw_db = "db"
+
+    db_path = Path(raw_db).expanduser().resolve()
     if not db_path.exists():
         print(f"Error: Misha DB directory not found: {db_path}", file=sys.stderr)
         sys.exit(1)
@@ -88,7 +113,14 @@ def main(argv: list[str] | None = None) -> None:
                 allowed_hosts.append(f"[{args.host}]")
 
     print(f"Connecting to Misha DB: {db_path}")
-    app = create_app(db_path=db_path, datasets=args.dataset, allowed_hosts=allowed_hosts)
+    if config_path is not None:
+        print(f"Loading misha.browser YAML config: {config_path}")
+    app = create_app(
+        db_path=db_path,
+        datasets=args.dataset,
+        allowed_hosts=allowed_hosts,
+        initial_config=config_path,
+    )
     # A wildcard bind address is not a usable Host header; open the loopback URL instead.
     open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     if ":" in open_host:  # IPv6 literal

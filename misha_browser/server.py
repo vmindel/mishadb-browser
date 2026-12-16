@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import MishaEngine, StaleRequestError
+from .yaml_interop import export_misha_browser_yaml, import_misha_browser_yaml
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -26,8 +29,9 @@ DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]", "testserver"]
 
 class SignalTrackRequest(BaseModel):
     id: str
-    kind: str = "track"  # "track" | "expr" | "pwm"
+    kind: str = "track"  # "track" | "expr" | "pwm" | "heatmap"
     track: str | None = None
+    tracks: list[str] | None = None
     expr: str | None = None
     pssm_id: str | None = None
     strand_mode: str = "bidirect"  # "bidirect" | "fwd" | "rev"
@@ -82,13 +86,30 @@ class ScreenRequest(BaseModel):
     rank_track: str | None = None
 
 
+class YamlExportRequest(BaseModel):
+    session: dict[str, Any]
+
+
+class YamlImportRequest(BaseModel):
+    yaml: str
+
+
 def create_app(
     db_path: str | Path,
     datasets: list[str] | None = None,
     allowed_hosts: list[str] | None = None,
+    initial_config: str | Path | None = None,
 ) -> FastAPI:
     """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check."""
     engine = MishaEngine(db_path=db_path, datasets=datasets)
+
+    initial_session: dict[str, Any] | None = None
+    initial_warnings: list[str] = []
+    if initial_config is not None:
+        cfg_path = Path(initial_config).expanduser().resolve()
+        parsed_cfg = import_misha_browser_yaml(cfg_path.read_text(encoding="utf-8"), engine)
+        initial_session = parsed_cfg["session"]
+        initial_warnings = parsed_cfg["warnings"]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -114,6 +135,11 @@ def create_app(
 
     app = FastAPI(**app_kwargs)
     app.state.engine = engine
+    app.state.initial_session = initial_session
+    app.state.initial_warnings = initial_warnings
+    # GZip dramatically shrinks /api/meta on large DBs (e.g. 160k tracks: ~20 MB -> ~0.6 MB)
+    # as well as /api/signals and /api/genes payloads.
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
     hosts = allowed_hosts if allowed_hosts is not None else DEFAULT_ALLOWED_HOSTS
     if "*" not in hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
@@ -127,7 +153,39 @@ def create_app(
 
     @app.get("/api/meta")
     def api_meta() -> dict[str, Any]:
-        return engine.get_metadata()
+        meta = engine.get_metadata()
+        if initial_session is not None:
+            meta["initial_session"] = initial_session
+            meta["initial_warnings"] = initial_warnings
+        return meta
+
+    @app.post("/api/config/export-yaml")
+    def api_export_yaml(req: YamlExportRequest) -> dict[str, Any]:
+        try:
+            yaml_str = export_misha_browser_yaml(
+                req.session,
+                db_path=engine.db_path,
+                genome=engine.genome_name,
+                gene_sets={
+                    "exons": engine.exons_set,
+                    "tss": engine.tss_set,
+                    "label_field": engine.gene_label_col,
+                },
+                cytoband_set=engine.cytoband_set,
+            )
+            return {
+                "yaml": yaml_str,
+                "filename": f"misha_browser_{engine.genome_name or 'view'}.yaml",
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/config/import-yaml")
+    def api_import_yaml(req: YamlImportRequest) -> dict[str, Any]:
+        try:
+            return import_misha_browser_yaml(req.yaml, engine)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/reload")
     def api_reload() -> dict[str, Any]:
@@ -215,7 +273,10 @@ def create_app(
         q: str = Query(..., min_length=1),
         limit: int = Query(default=20, ge=1, le=50),
     ) -> dict[str, Any]:
-        return {"query": q, "results": engine.search_genes(q, limit=limit)}
+        try:
+            return {"query": q, "results": engine.search_genes(q, limit=limit)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/vtracks")
     def api_list_vtracks() -> dict[str, Any]:
@@ -328,8 +389,20 @@ def create_app(
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    def _asset_version(filename: str) -> str:
+        data = (STATIC_DIR / filename).read_bytes()
+        return hashlib.sha256(data).hexdigest()[:10]
+
     @app.get("/")
-    def index() -> FileResponse:
-        return FileResponse(str(STATIC_DIR / "index.html"))
+    def index() -> HTMLResponse:
+        # Inject content-hash cache busters so browser refreshes never pair a new
+        # index.html with a stale cached app.js / renderer.js / styles.css.
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        for asset in ("styles.css", "renderer.js", "app.js"):
+            html = html.replace(f"/static/{asset}", f"/static/{asset}?v={_asset_version(asset)}")
+        return HTMLResponse(
+            content=html,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app

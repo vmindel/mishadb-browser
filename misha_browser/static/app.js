@@ -40,28 +40,42 @@
   ];
 
   const FUNC_OPTIONS = ["sum", "max", "avg", "min", "stdev", "lse"];
+  const HM_SWATCH_GRADIENTS = {
+    viridis: "linear-gradient(90deg, #440154, #21918c, #fde725)",
+    magma: "linear-gradient(90deg, #000004, #b73779, #fcfdbf)",
+    inferno: "linear-gradient(90deg, #000004, #bc3754, #fcffa4)",
+    whiteRed: "linear-gradient(90deg, #f8fafc, #fed976, #800026)",
+    blues: "linear-gradient(90deg, #f7fbff, #3182bd, #08306b)",
+    rdbu: "linear-gradient(90deg, #2166ac, #f7f7f7, #b2182b)",
+  };
+  const SIDEBAR_LEAF_CHUNK = 200;
+  const SIDEBAR_FILTER_CAP = 1000;
+  const SELECT_TRACK_CAP = 300;
+  const MAX_HEATMAP_TRACKS = 200;
 
   const state = {
     meta: null,
     chromSizes: {},
     trackMap: {},
+    fullTrackTree: null,
     chrom: "chr1",
     start: 0,
     end: 100000,
     history: [],
     historyIdx: -1,
-    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'pssm_hits'|'genes'|'interval', ... }
+    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'pssm_hits'|'genes'|'interval', ... }
     pssmMap: {},
     data: {
       cytobands: null,
       sequence: null,
-      signals: {}, // id -> response
+      signals: {}, // id -> response (also stores heatmap responses)
       pssmHits: {}, // id -> response
       genes: null,
       intervals: {}, // name -> response
     },
     hitBoxes: {}, // trackId -> hitBoxes[]
     hoverX: null,
+    hoverY: null,
     hoverTrackId: null,
     selection: null, // { x0, x1 }
     theme: localStorage.getItem("mb_theme") || "dark",
@@ -74,6 +88,11 @@
     isLoading: false,
     sessionReady: false,
     saveTimer: null,
+    urlStateToken: "",
+    urlSyncTimer: null,
+    sidebarSearchTimer: null,
+    hmEditTrackId: null,
+    hmSelectedTracks: [],
     peaks: [],
     peakIdx: -1,
   };
@@ -104,6 +123,8 @@
     btnSessionsMenu: document.getElementById("btn-sessions-menu"),
     sessionsPopover: document.getElementById("sessions-popover"),
     sessionImportInput: document.getElementById("session-import-input"),
+    yamlImportInput: document.getElementById("yaml-import-input"),
+    btnShareLink: document.getElementById("btn-share-link"),
     btnOpenPssm: document.getElementById("btn-open-pssm"),
     btnOpenExpr: document.getElementById("btn-open-expr"),
     btnCopyMenu: document.getElementById("btn-copy-menu"),
@@ -134,10 +155,17 @@
     tooltip: document.getElementById("tooltip"),
     exprModal: document.getElementById("expr-modal"),
     btnCloseModal: document.getElementById("btn-close-modal"),
+    btnNewHeatmapSidebar: document.getElementById("btn-new-heatmap-sidebar"),
     btnNewVtrackSidebar: document.getElementById("btn-new-vtrack-sidebar"),
     btnNewPssmSidebar: document.getElementById("btn-new-pssm-sidebar"),
     canvasPssmLogo: document.getElementById("canvas-pssm-logo"),
   };
+
+  /* Natural numeric string sort (mc_2 before mc_10) */
+  const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  function naturalTrackCompare(a, b) {
+    return naturalCollator.compare(a, b);
+  }
 
   /* Utilities */
   function nextColor() {
@@ -355,9 +383,197 @@
     el.rowSequence.classList.toggle("collapsed", !showSeq);
     el.seqStatusLabel.textContent = showSeq ? `${span} bp` : "Zoom \u2264 400 bp";
 
-    // Sync URL hash without adding browser history noise
-    history.replaceState(null, "", `#${state.chrom}:${state.start}-${state.end}`);
+    // Sync URL hash without adding browser history noise (preserving cached view token)
+    writeUrlHash();
     updateBookmarkStar();
+  }
+
+  function writeUrlHash() {
+    const base = `#${state.chrom}:${state.start}-${state.end}`;
+    const full = state.urlStateToken ? `${base}&v=${state.urlStateToken}` : base;
+    if (window.location.hash !== full) {
+      history.replaceState(null, "", full);
+    }
+  }
+
+  function bytesToBase64Url(bytes) {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function base64UrlToBytes(str) {
+    const b64 = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function compactTrackForUrl(t) {
+    const o = { kind: t.kind };
+    if (t.kind === "track") {
+      o.track = t.track;
+      if (t.label && t.label !== t.track) o.label = t.label;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.func) o.func = t.func;
+      if (t.style) o.style = t.style;
+      if (t.color) o.color = t.color;
+      if (t.height && t.height !== 86) o.height = t.height;
+    } else if (t.kind === "expr") {
+      o.expr = t.expr;
+      if (t.label && t.label !== t.expr) o.label = t.label;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.style && t.style !== "area") o.style = t.style;
+      if (t.color) o.color = t.color;
+      if (t.height && t.height !== 92) o.height = t.height;
+    } else if (t.kind === "heatmap") {
+      o.tracks = t.tracks || [];
+      if (t.label) o.label = t.label;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.func && t.func !== "auto") o.func = t.func;
+      if (t.colormap) o.colormap = t.colormap;
+      if (t.transform && t.transform !== "none") o.transform = t.transform;
+      if (t.scaleMode && t.scaleMode !== "p98") o.scaleMode = t.scaleMode;
+      if (t.scaleMode === "fixed") {
+        o.yMin = t.yMin;
+        o.yMax = t.yMax;
+      }
+      if (t.showLabels === false) o.showLabels = false;
+      if (t.nanAsZero) o.nanAsZero = true;
+      if (t.sshift) o.sshift = t.sshift;
+      if (t.eshift) o.eshift = t.eshift;
+      if (t.height) o.height = t.height;
+      return o;
+    } else if (t.kind === "genes") {
+      if (t.collapseIsoforms === false) o.collapseIsoforms = false;
+      if (t.height && t.height !== 78) o.height = t.height;
+      return o;
+    } else if (t.kind === "interval") {
+      o.intervalName = t.intervalName;
+      if (t.color) o.color = t.color;
+      if (t.height && t.height !== 54) o.height = t.height;
+      return o;
+    } else if (t.kind === "pwm" || t.kind === "pssm_hits") {
+      o.pssmId = t.pssmId;
+      if (t.label) o.label = t.label;
+      if (t.func) o.func = t.func;
+      if (t.strandMode) o.strandMode = t.strandMode;
+      if (t.prior != null) o.prior = t.prior;
+      if (t.relThresh != null) o.relThresh = t.relThresh;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.style) o.style = t.style;
+      if (t.color) o.color = t.color;
+      if (t.height) o.height = t.height;
+    }
+    if (t.scaleMode && t.scaleMode !== "auto") {
+      o.scaleMode = t.scaleMode;
+      if (t.scaleMode === "fixed") {
+        o.yMin = t.yMin;
+        o.yMax = t.yMax;
+      }
+    }
+    if (t.logScale) o.logScale = true;
+    if (t.smoothWindow > 1) o.smoothWindow = t.smoothWindow;
+    if (t.zscore) o.zscore = true;
+    if (t.nanAsZero) o.nanAsZero = true;
+    if (t.sshift) o.sshift = t.sshift;
+    if (t.eshift) o.eshift = t.eshift;
+    if (Array.isArray(t.hlines) && t.hlines.length > 0) o.hlines = t.hlines;
+    return o;
+  }
+
+  async function encodeShareState() {
+    if (state.tracks.length === 0 && (state.meta?.vtracks || []).length === 0) return "";
+    const payload = { v: 2, tracks: state.tracks.map(compactTrackForUrl) };
+    const vts = state.meta?.vtracks || [];
+    if (vts.length > 0) payload.vtracks = vts;
+    const usedPssmIds = new Set(
+      state.tracks.filter((t) => t.kind === "pwm" || t.kind === "pssm_hits").map((t) => t.pssmId)
+    );
+    const customPssms = (state.meta?.pssms || [])
+      .filter((p) => p.source === "custom" && usedPssmIds.has(p.id))
+      .map((p) => ({ id: p.id, name: p.name, prior: p.prior, matrix: p.matrix }));
+    if (customPssms.length > 0) payload.customPssms = customPssms;
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+    if (typeof CompressionStream === "function") {
+      try {
+        const cs = new CompressionStream("deflate-raw");
+        const readPromise = new Response(cs.readable).arrayBuffer();
+        const writer = cs.writable.getWriter();
+        await writer.write(jsonBytes);
+        await writer.close();
+        const compressed = new Uint8Array(await readPromise);
+        if (compressed.length < jsonBytes.length) {
+          return "z." + bytesToBase64Url(compressed);
+        }
+      } catch (_) {}
+    }
+    return "j." + bytesToBase64Url(jsonBytes);
+  }
+
+  async function decodeShareState(token) {
+    if (!token || typeof token !== "string") return null;
+    try {
+      let jsonStr = "";
+      if (token.startsWith("z.") && typeof DecompressionStream === "function") {
+        const bytes = base64UrlToBytes(token.slice(2));
+        const ds = new DecompressionStream("deflate-raw");
+        const readPromise = new Response(ds.readable).arrayBuffer();
+        const writer = ds.writable.getWriter();
+        await writer.write(bytes);
+        await writer.close();
+        const decompressed = new Uint8Array(await readPromise);
+        jsonStr = new TextDecoder().decode(decompressed);
+      } else if (token.startsWith("j.")) {
+        jsonStr = new TextDecoder().decode(base64UrlToBytes(token.slice(2)));
+      } else {
+        jsonStr = new TextDecoder().decode(base64UrlToBytes(token));
+      }
+      const parsed = JSON.parse(jsonStr);
+      if (parsed && Array.isArray(parsed.tracks)) return parsed;
+    } catch (_) {}
+    return null;
+  }
+
+  async function syncUrlStateNow() {
+    if (!state.sessionReady) return;
+    const tok = await encodeShareState();
+    // Guard against absurdly huge URLs (> 32 KB)
+    state.urlStateToken = tok.length <= 32000 ? tok : "";
+    writeUrlHash();
+  }
+
+  function scheduleUrlStateSync() {
+    if (!state.sessionReady) return;
+    if (state.urlSyncTimer) clearTimeout(state.urlSyncTimer);
+    state.urlSyncTimer = setTimeout(() => {
+      syncUrlStateNow();
+    }, 200);
+  }
+
+  let shareFlashTimer = null;
+  async function copyShareableLink() {
+    try {
+      await syncUrlStateNow();
+      await copyTextToClipboard(
+        window.location.href,
+        `Copied shareable link (${state.tracks.length} track${state.tracks.length === 1 ? "" : "s"})`
+      );
+      if (el.btnShareLink) {
+        el.btnShareLink.textContent = "Copied \u2713";
+        if (shareFlashTimer) clearTimeout(shareFlashTimer);
+        shareFlashTimer = setTimeout(() => {
+          el.btnShareLink.textContent = "Share";
+        }, 1600);
+      }
+    } catch (err) {
+      setStatus(`Share link error: ${err.message}`);
+    }
   }
 
   function zoomBy(factor, anchorFrac = 0.5) {
@@ -408,7 +624,7 @@
     setStatus(`Querying ${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)}...`);
 
     const signalTracks = state.tracks.filter(
-      (t) => t.kind === "track" || t.kind === "expr" || t.kind === "pwm"
+      (t) => t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap"
     );
     const pssmHitTracks = state.tracks.filter((t) => t.kind === "pssm_hits");
     const geneTrack = state.tracks.find((t) => t.kind === "genes");
@@ -416,7 +632,7 @@
 
     const promises = [];
 
-    // 1. Batched signal tracks (unified gextract on backend!)
+    // 1. Batched signal & heatmap tracks (unified gextract on backend!)
     if (signalTracks.length > 0) {
       const payload = {
         chrom,
@@ -427,13 +643,14 @@
           id: t.id,
           kind: t.kind,
           track: t.track || null,
+          tracks: t.kind === "heatmap" ? (t.tracks || []) : null,
           expr: t.expr || null,
           pssm_id: t.pssmId || null,
           strand_mode: t.strandMode || "bidirect",
           prior: t.prior ?? null,
           rel_thresh: t.relThresh ?? null,
           binsize: t.binsize,
-          func: t.func || null,
+          func: t.func && t.func !== "auto" ? t.func : null,
           nan_as_zero: !!t.nanAsZero,
           sshift: Number(t.sshift || 0),
           eshift: Number(t.eshift || 0),
@@ -446,8 +663,17 @@
           body: JSON.stringify(payload),
           signal: sig,
         }).then((res) => {
+          const trackById = Object.fromEntries(signalTracks.map((t) => [t.id, t]));
           for (const tr of res.tracks || []) {
             state.data.signals[tr.id] = tr;
+            // Lazily enrich trackMap metadata on large (>500 track) DBs
+            const cfg = trackById[tr.id];
+            if (cfg && cfg.kind === "track" && tr.track_type && state.trackMap[cfg.track]?.type === "unknown") {
+              state.trackMap[cfg.track].type = tr.track_type;
+              state.trackMap[cfg.track].bin_size = tr.native_bin_size ?? null;
+              cfg.trackType = tr.track_type;
+              cfg.nativeBin = tr.native_bin_size ?? null;
+            }
           }
         })
       );
@@ -601,6 +827,18 @@
           state.hoverX,
           state.selection
         );
+      } else if (t.kind === "heatmap") {
+        R.drawHeatmapTrack(
+          canvas,
+          state.start,
+          state.end,
+          t,
+          state.data.signals[t.id],
+          state.theme,
+          state.hoverX,
+          state.hoverTrackId === t.id ? state.hoverY : null,
+          state.selection
+        );
       } else if (t.kind === "pssm_hits") {
         state.hitBoxes[t.id] = R.drawPssmHitsTrack(
           canvas,
@@ -656,16 +894,61 @@
       color: opts.color || nextColor(),
       height: opts.height || 86,
       scaleMode: opts.scaleMode || "auto",
-      yMin: 0,
-      yMax: 10,
-      logScale: false,
-      nanAsZero: false,
-      sshift: 0,
-      eshift: 0,
+      yMin: opts.yMin ?? 0,
+      yMax: opts.yMax ?? 10,
+      logScale: !!opts.logScale,
+      smoothWindow: opts.smoothWindow || 0,
+      zscore: !!opts.zscore,
+      hlines: Array.isArray(opts.hlines) ? opts.hlines : [],
+      nanAsZero: !!opts.nanAsZero,
+      sshift: opts.sshift || 0,
+      eshift: opts.eshift || 0,
+    };
+    if (typeof opts.insertAt === "number" && opts.insertAt >= 0 && opts.insertAt <= state.tracks.length) {
+      state.tracks.splice(opts.insertAt, 0, track);
+    } else {
+      state.tracks.push(track);
+    }
+    renderTrackList();
+    syncSidebarActiveStates();
+    scheduleFetch(0);
+    return track;
+  }
+
+  function addHeatmapTrack(trackNames, opts = {}) {
+    const seen = new Set();
+    const clean = [];
+    for (const raw of trackNames || []) {
+      const n = String(raw || "").trim();
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      clean.push(n);
+      if (clean.length >= MAX_HEATMAP_TRACKS) break;
+    }
+    if (clean.length === 0) return null;
+    const defaultH = Math.max(88, Math.min(340, Math.round(clean.length * 6.5) + 12));
+    const track = {
+      id: genId("hm"),
+      kind: "heatmap",
+      tracks: clean,
+      label: opts.label || `Heatmap (${clean.length} tracks)`,
+      description: `${clean.length} tracks stacked as heatmap`,
+      binsize: opts.binsize ?? "auto",
+      func: opts.func || "auto",
+      colormap: opts.colormap || (state.theme === "light" ? "whiteRed" : "viridis"),
+      transform: opts.transform || "none",
+      scaleMode: opts.scaleMode || "p98",
+      yMin: opts.yMin ?? 0,
+      yMax: opts.yMax ?? 10,
+      showLabels: opts.showLabels ?? clean.length <= 24,
+      nanAsZero: !!opts.nanAsZero,
+      sshift: opts.sshift || 0,
+      eshift: opts.eshift || 0,
+      height: opts.height || defaultH,
+      color: "#38bdf8",
     };
     state.tracks.push(track);
     renderTrackList();
-    syncSidebarActiveStates();
     scheduleFetch(0);
     return track;
   }
@@ -686,6 +969,9 @@
       yMin: 0,
       yMax: 10,
       logScale: false,
+      smoothWindow: 0,
+      zscore: false,
+      hlines: [],
       nanAsZero,
       sshift: 0,
       eshift: 0,
@@ -838,38 +1124,49 @@
       const row = document.createElement("div");
       row.className = "track-row";
       row.dataset.tid = t.id;
-      row.style.height = `${Math.max(36, Math.min(420, safeNum(t.height, 80)))}px`;
+      const maxH = t.kind === "heatmap" ? 640 : 420;
+      row.style.height = `${Math.max(36, Math.min(maxH, safeNum(t.height, 80)))}px`;
 
       const gutter = document.createElement("div");
       gutter.className = "track-gutter";
 
-      // Row 1: color dot + title + actions
+      // Row 1: color dot (or colormap swatch) + title + actions
       const head = document.createElement("div");
       head.className = "track-head-row";
       const titleTip = t.description ? `${t.label}\n${t.description}` : t.label;
+      const hasSettings =
+        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap";
+      const swatchHtml =
+        t.kind === "heatmap"
+          ? `<span class="hm-swatch" style="background:${HM_SWATCH_GRADIENTS[t.colormap] || HM_SWATCH_GRADIENTS.viridis}" title="Colormap: ${escapeHtml(t.colormap || "viridis")}"></span>`
+          : `<span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>`;
       head.innerHTML = `
-        <span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>
+        ${swatchHtml}
         <span class="track-title" title="${escapeHtml(titleTip)}">${escapeHtml(t.label)}</span>
         <div class="track-actions">
           <button class="tiny-btn" data-act="up" title="Move up">&#8593;</button>
           <button class="tiny-btn" data-act="down" title="Move down">&#8595;</button>
-          ${t.kind === "track" || t.kind === "expr" || t.kind === "pwm" ? '<button class="tiny-btn" data-act="settings" title="Track settings">&#9881;</button>' : ""}
+          ${hasSettings ? '<button class="tiny-btn" data-act="settings" title="Track settings">&#9881;</button>' : ""}
           <button class="tiny-btn close" data-act="remove" title="Remove track">&times;</button>
         </div>`;
       gutter.appendChild(head);
 
-      // Color picker via dot click
-      head.querySelector(".color-dot").addEventListener("click", () => {
-        const inp = document.createElement("input");
-        inp.type = "color";
-        inp.value = t.color;
-        inp.addEventListener("input", () => {
-          t.color = inp.value;
-          head.querySelector(".color-dot").style.background = t.color;
-          redrawAll();
+      // Color picker via dot click (non-heatmap tracks)
+      const colorDot = head.querySelector(".color-dot");
+      if (colorDot) {
+        colorDot.addEventListener("click", () => {
+          const inp = document.createElement("input");
+          inp.type = "color";
+          inp.value = t.color;
+          inp.addEventListener("input", () => {
+            t.color = inp.value;
+            colorDot.style.background = t.color;
+            redrawAll();
+            scheduleAutoSave();
+          });
+          inp.click();
         });
-        inp.click();
-      });
+      }
 
       head.querySelector('[data-act="up"]').addEventListener("click", () => moveTrack(t.id, -1));
       head.querySelector('[data-act="down"]').addEventListener("click", () => moveTrack(t.id, 1));
@@ -1013,6 +1310,84 @@
           });
           ctrlRow.appendChild(sc);
         }
+      } else if (t.kind === "heatmap") {
+        // Bin size dropdown
+        const binSel = document.createElement("select");
+        binSel.className = "mini-select";
+        binSel.title = "Heatmap bin size";
+        const curBinStr = String(t.binsize ?? "auto");
+        let foundPreset = false;
+        for (const opt of BIN_OPTIONS) {
+          if (opt.value === "native") continue;
+          const o = document.createElement("option");
+          o.value = opt.value;
+          o.textContent = opt.label;
+          if (opt.value === curBinStr) {
+            o.selected = true;
+            foundPreset = true;
+          }
+          binSel.appendChild(o);
+        }
+        if (!foundPreset) {
+          const customOpt = document.createElement("option");
+          customOpt.value = curBinStr;
+          customOpt.textContent = formatBinShort(curBinStr);
+          customOpt.selected = true;
+          binSel.insertBefore(customOpt, binSel.lastElementChild);
+        }
+        binSel.addEventListener("change", () => {
+          if (binSel.value === "__custom__") {
+            const val = prompt("Enter bin size in base pairs (integer >= 1):", "100");
+            const num = parseInt(val, 10);
+            if (num >= 1) {
+              t.binsize = num;
+              renderTrackList();
+              scheduleFetch(0);
+            } else {
+              binSel.value = String(t.binsize);
+            }
+            return;
+          }
+          t.binsize = binSel.value === "auto" ? "auto" : parseInt(binSel.value, 10);
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(binSel);
+
+        const fnSel = document.createElement("select");
+        fnSel.className = "mini-select";
+        fnSel.title = "Aggregation function across heatmap rows";
+        for (const fn of ["auto", "sum", "avg", "max", "min"]) {
+          const o = document.createElement("option");
+          o.value = fn;
+          o.textContent = fn;
+          if (fn === (t.func || "auto")) o.selected = true;
+          fnSel.appendChild(o);
+        }
+        fnSel.addEventListener("change", () => {
+          t.func = fnSel.value;
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(fnSel);
+
+        const rowPill = document.createElement("span");
+        rowPill.className = "mini-badge group-badge";
+        rowPill.textContent = `${(t.tracks || []).length} rows`;
+        rowPill.title = "Click to edit tracks in this heatmap";
+        rowPill.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openHeatmapModal(t.id);
+        });
+        ctrlRow.appendChild(rowPill);
+
+        const effBadge = document.createElement("span");
+        effBadge.className = "mini-badge";
+        effBadge.id = `badge_eff_${t.id}`;
+        effBadge.textContent = "--";
+        effBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, effBadge);
+        });
+        ctrlRow.appendChild(effBadge);
       } else if (t.kind === "pssm_hits") {
         // Live relative threshold slider right in the track gutter
         const pct = Math.round((t.relThresh ?? 0.85) * 100);
@@ -1105,7 +1480,8 @@
         const startY = e.clientY;
         const startH = t.height;
         const onMove = (ev) => {
-          t.height = Math.max(36, Math.min(420, startH + (ev.clientY - startY)));
+          const maxH = t.kind === "heatmap" ? 640 : 420;
+          t.height = Math.max(36, Math.min(maxH, startH + (ev.clientY - startY)));
           row.style.height = `${t.height}px`;
           redrawAll();
         };
@@ -1132,7 +1508,7 @@
       if (!badge) continue;
       badge.classList.remove("clamped", "err-badge");
 
-      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
+      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap") {
         const td = state.data.signals[t.id];
         if (!td) {
           badge.textContent = "...";
@@ -1140,6 +1516,15 @@
           badge.textContent = "error";
           badge.title = td.error;
           badge.classList.add("err-badge");
+        } else if (td.mode === "heatmap") {
+          const errN = Object.keys(td.row_errors || {}).length;
+          badge.textContent = td.clamped
+            ? `${formatBinShort(td.requested_binsize)}\u2192${formatBinShort(td.effective_binsize)}`
+            : formatBinShort(td.effective_binsize);
+          if (td.clamped) badge.classList.add("clamped");
+          badge.title =
+            `${td.count} rows @ ${td.effective_binsize} bp (${td.func})` +
+            (errN ? ` \u2022 ${errN} track(s) skipped` : "");
         } else if (td.mode === "sparse_native") {
           badge.textContent = `native (${td.count})`;
           badge.title = `Exact sparse points (${td.count} points in view)`;
@@ -1192,6 +1577,132 @@
     }
     state.activePopoverTrackId = trackId;
     const pop = el.trackPopover;
+
+    if (t.kind === "heatmap") {
+      pop.innerHTML = `
+        <div class="popover-title">
+          <span>${escapeHtml(t.label)}</span>
+          <button class="tiny-btn" id="pop-close">&times;</button>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Colormap</label>
+            <select id="pop-hm-cmap">
+              <option value="viridis" ${t.colormap === "viridis" ? "selected" : ""}>Viridis</option>
+              <option value="magma" ${t.colormap === "magma" ? "selected" : ""}>Magma</option>
+              <option value="inferno" ${t.colormap === "inferno" ? "selected" : ""}>Inferno</option>
+              <option value="whiteRed" ${t.colormap === "whiteRed" ? "selected" : ""}>White–Red</option>
+              <option value="blues" ${t.colormap === "blues" ? "selected" : ""}>Blues</option>
+              <option value="rdbu" ${t.colormap === "rdbu" ? "selected" : ""}>RdBu (diverging)</option>
+            </select>
+          </div>
+          <div class="popover-field">
+            <label>Transform</label>
+            <select id="pop-hm-xform">
+              <option value="none" ${(t.transform || "none") === "none" ? "selected" : ""}>Raw</option>
+              <option value="log2" ${t.transform === "log2" ? "selected" : ""}>log2(|x| + 1)</option>
+              <option value="zscore" ${t.transform === "zscore" ? "selected" : ""}>Row z-score</option>
+            </select>
+          </div>
+        </div>
+        <div class="popover-field" style="margin-bottom:8px;">
+          <label>Color Scale</label>
+          <select id="pop-hm-scale">
+            <option value="p98" ${(t.scaleMode || "p98") === "p98" ? "selected" : ""}>Auto (0–98th %ile)</option>
+            <option value="auto" ${t.scaleMode === "auto" ? "selected" : ""}>Auto (min–max)</option>
+            <option value="row" ${t.scaleMode === "row" ? "selected" : ""}>Per-row min–max</option>
+            <option value="fixed" ${t.scaleMode === "fixed" ? "selected" : ""}>Fixed Min/Max</option>
+          </select>
+        </div>
+        <div id="pop-fixed-row" class="popover-grid ${t.scaleMode === "fixed" ? "" : "hidden"}">
+          <div class="popover-field">
+            <label>Min</label>
+            <input id="pop-ymin" type="number" step="any" value="${safeNum(t.yMin, 0)}" />
+          </div>
+          <div class="popover-field">
+            <label>Max</label>
+            <input id="pop-ymax" type="number" step="any" value="${safeNum(t.yMax, 10)}" />
+          </div>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>sshift (bp)</label>
+            <input id="pop-sshift" type="number" step="100" value="${safeNum(t.sshift, 0)}" />
+          </div>
+          <div class="popover-field">
+            <label>eshift (bp)</label>
+            <input id="pop-eshift" type="number" step="100" value="${safeNum(t.eshift, 0)}" />
+          </div>
+        </div>
+        <label class="check-row"><input id="pop-hm-labels" type="checkbox" ${t.showLabels !== false ? "checked" : ""}/> <span>Show row labels (when legible)</span></label>
+        <label class="check-row"><input id="pop-nan0" type="checkbox" ${t.nanAsZero ? "checked" : ""}/> <span>NaN &rarr; 0 inside misha expression</span></label>
+        <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+          <button id="pop-hm-edit" class="btn btn-accent btn-sm" style="width:100%" type="button">Edit Heatmap Tracks (${(t.tracks || []).length})...</button>
+        </div>`;
+
+      const rect = anchorEl.getBoundingClientRect();
+      pop.classList.remove("hidden");
+      const popRect = pop.getBoundingClientRect();
+      pop.style.top = `${Math.min(window.innerHeight - popRect.height - 12, rect.bottom + 6)}px`;
+      pop.style.left = `${Math.min(window.innerWidth - popRect.width - 12, Math.max(8, rect.left))}px`;
+
+      pop.querySelector("#pop-close").addEventListener("click", closeTrackPopover);
+      pop.querySelector("#pop-hm-cmap").addEventListener("change", (e) => {
+        t.colormap = e.target.value;
+        renderTrackList();
+        redrawAll();
+      });
+      pop.querySelector("#pop-hm-xform").addEventListener("change", (e) => {
+        t.transform = e.target.value;
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hm-scale").addEventListener("change", (e) => {
+        t.scaleMode = e.target.value;
+        pop.querySelector("#pop-fixed-row").classList.toggle("hidden", t.scaleMode !== "fixed");
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-ymin").addEventListener("change", (e) => {
+        t.yMin = parseFloat(e.target.value);
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-ymax").addEventListener("change", (e) => {
+        t.yMax = parseFloat(e.target.value);
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hm-labels").addEventListener("change", (e) => {
+        t.showLabels = e.target.checked;
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-nan0").addEventListener("change", (e) => {
+        t.nanAsZero = e.target.checked;
+        scheduleFetch(0);
+      });
+      const ss = pop.querySelector("#pop-sshift");
+      const es = pop.querySelector("#pop-eshift");
+      const onShift = () => {
+        t.sshift = parseInt(ss.value, 10) || 0;
+        t.eshift = parseInt(es.value, 10) || 0;
+        scheduleFetch(0);
+      };
+      ss.addEventListener("change", onShift);
+      es.addEventListener("change", onShift);
+      pop.querySelector("#pop-hm-edit").addEventListener("click", () => {
+        closeTrackPopover();
+        openHeatmapModal(t.id);
+      });
+      return;
+    }
+
+    const fixedHlinesStr = (t.hlines || [])
+      .filter((h) => h && h.y !== undefined && h.y !== null)
+      .map((h) => String(h.y))
+      .join(", ");
+
     pop.innerHTML = `
       <div class="popover-title">
         <span>${escapeHtml(t.label)}</span>
@@ -1235,6 +1746,16 @@
             </div>`
           : ""
       }
+      <div class="popover-grid">
+        <div class="popover-field">
+          <label>Smooth (bins, 0=off)</label>
+          <input id="pop-smooth" type="number" min="0" max="500" step="1" value="${safeNum(t.smoothWindow, 0)}" />
+        </div>
+        <div class="popover-field">
+          <label>Ref line(s) y</label>
+          <input id="pop-hlines" type="text" placeholder="e.g. 0.5 or 2, 6" value="${escapeHtml(fixedHlinesStr)}" />
+        </div>
+      </div>
       ${
         t.kind === "track"
           ? `<div class="popover-grid">
@@ -1264,6 +1785,7 @@
             </div>`
       }
       <label class="check-row"><input id="pop-log" type="checkbox" ${t.logScale ? "checked" : ""}/> <span>Display log2(|x| + 1)</span></label>
+      <label class="check-row"><input id="pop-zscore" type="checkbox" ${t.zscore ? "checked" : ""}/> <span>Z-score normalize (viewport)</span></label>
       <label class="check-row"><input id="pop-nan0" type="checkbox" ${t.nanAsZero ? "checked" : ""}/> <span>NaN &rarr; 0 inside misha expression</span></label>
       ${
         t.kind === "track"
@@ -1286,6 +1808,7 @@
     pop.querySelector("#pop-style").addEventListener("change", (e) => {
       t.style = e.target.value;
       redrawAll();
+      scheduleAutoSave();
     });
     pop.querySelector("#pop-scale").addEventListener("change", (e) => {
       t.scaleMode = e.target.value;
@@ -1296,14 +1819,40 @@
     pop.querySelector("#pop-ymin").addEventListener("change", (e) => {
       t.yMin = parseFloat(e.target.value);
       redrawAll();
+      scheduleAutoSave();
     });
     pop.querySelector("#pop-ymax").addEventListener("change", (e) => {
       t.yMax = parseFloat(e.target.value);
       redrawAll();
+      scheduleAutoSave();
+    });
+    pop.querySelector("#pop-smooth").addEventListener("change", (e) => {
+      t.smoothWindow = Math.max(0, Math.min(500, parseInt(e.target.value, 10) || 0));
+      redrawAll();
+      scheduleAutoSave();
+    });
+    pop.querySelector("#pop-hlines").addEventListener("change", (e) => {
+      const statLines = (t.hlines || []).filter((h) => h && h.stat);
+      const parsedY = String(e.target.value || "")
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map(Number)
+        .filter(Number.isFinite)
+        .map((y) => ({ y, color: "#94a3b8", linetype: "dashed" }));
+      t.hlines = [...parsedY, ...statLines];
+      redrawAll();
+      scheduleAutoSave();
     });
     pop.querySelector("#pop-log").addEventListener("change", (e) => {
       t.logScale = e.target.checked;
       redrawAll();
+      scheduleAutoSave();
+    });
+    pop.querySelector("#pop-zscore").addEventListener("change", (e) => {
+      t.zscore = e.target.checked;
+      redrawAll();
+      scheduleAutoSave();
     });
     pop.querySelector("#pop-nan0").addEventListener("change", (e) => {
       t.nanAsZero = e.target.checked;
@@ -1406,6 +1955,27 @@
 
     wrap.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
+      if (e.altKey && trackId) {
+        const t = state.tracks.find((tr) => tr.id === trackId);
+        if (t && t.kind === "heatmap") {
+          const rect = wrap.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const y = e.clientY - rect.top;
+          const coord = Math.floor(state.start + (x / Math.max(1, rect.width)) * (state.end - state.start));
+          const hit = R.hitTestHeatmap(state.data.signals[t.id], coord, y, rect.height);
+          if (hit && hit.trackName) {
+            e.preventDefault();
+            const idx = state.tracks.findIndex((tr) => tr.id === t.id);
+            if (state.trackMap[hit.trackName]) {
+              addSignalTrack(hit.trackName, { label: hit.rowName, insertAt: idx + 1 });
+            } else {
+              addExpressionTrack({ label: hit.rowName, expr: hit.trackName });
+            }
+            setStatus(`Opened "${hit.rowName}" as wiggle track`);
+            return;
+          }
+        }
+      }
       closeTrackPopover();
       const rect = wrap.getBoundingClientRect();
       dragStartX = e.clientX - rect.left;
@@ -1497,15 +2067,17 @@
       const y = e.clientY - rect.top;
       const w = Math.max(1, rect.width);
       state.hoverX = x;
+      state.hoverY = y;
       state.hoverTrackId = trackId;
       const coord = Math.floor(state.start + (x / w) * (state.end - state.start));
       el.cursorPosReadout.textContent = `${state.chrom}:${R.formatCoord(coord)}`;
       redrawAll();
-      updateHoverTooltip(trackId, x, y, coord, e.clientX, e.clientY);
+      updateHoverTooltip(trackId, x, y, coord, e.clientX, e.clientY, rect.height);
     });
 
     wrap.addEventListener("mouseleave", () => {
       state.hoverX = null;
+      state.hoverY = null;
       state.hoverTrackId = null;
       el.cursorPosReadout.textContent = "--";
       hideTooltip();
@@ -1549,7 +2121,7 @@
     tip.style.top = `${Math.max(8, top)}px`;
   }
 
-  function updateHoverTooltip(trackId, x, y, coord, clientX, clientY) {
+  function updateHoverTooltip(trackId, x, y, coord, clientX, clientY, canvasH = 80) {
     if (!trackId) {
       hideTooltip();
       return;
@@ -1560,7 +2132,20 @@
       return;
     }
 
-    if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
+    if (t.kind === "heatmap") {
+      const hit = R.hitTestHeatmap(state.data.signals[t.id], coord, y, canvasH);
+      if (!hit) {
+        hideTooltip();
+        return;
+      }
+      const html = `
+        <div class="tooltip-title">${escapeHtml(hit.rowName)} <span style="font-weight:400;color:#94a3b8;">(${hit.rowIndex + 1}/${hit.nRows})</span></div>
+        ${hit.trackName && hit.trackName !== hit.rowName ? `<div style="font-family:var(--font-mono);font-size:10px;color:#94a3b8;margin-bottom:2px;word-break:break-all;">${escapeHtml(hit.trackName)}</div>` : ""}
+        <div class="tooltip-kv"><span class="tooltip-k">Bin</span><span>${R.formatCoord(hit.start)}-${R.formatCoord(hit.end)} (${hit.end - hit.start} bp)</span></div>
+        <div class="tooltip-kv"><span class="tooltip-k">Value</span><span>${R.formatVal(hit.value)}</span></div>
+        <div style="color:#94a3b8;font-size:10px;margin-top:3px;">Alt+Click row to open as wiggle track</div>`;
+      showTooltip(html, clientX, clientY);
+    } else if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
       const hit = R.hitTestSignal(state.data.signals[t.id], coord);
       if (!hit) {
         hideTooltip();
@@ -1650,26 +2235,27 @@
     });
   }
 
-  /* Sidebar: Hierarchical Namespace Tree for Misha Tracks */
+  /* Sidebar: Hierarchical Namespace Tree for Misha Tracks (Lazy-Rendered for 160k+ tracks) */
   function buildTrackTree(tracks) {
-    const root = { name: "", children: {}, leaves: [] };
+    const root = { name: "", children: {}, leaves: [], total: 0 };
     for (const t of tracks) {
       const parts = t.name.split(".");
       let node = root;
       for (let i = 0; i < parts.length - 1; i++) {
         const p = parts[i];
-        if (!node.children[p]) node.children[p] = { name: p, children: {}, leaves: [] };
+        if (!node.children[p]) node.children[p] = { name: p, children: {}, leaves: [], total: 0 };
         node = node.children[p];
       }
       node.leaves.push({ shortName: parts[parts.length - 1], ...t });
     }
+    const computeTotals = (node) => {
+      let n = node.leaves.length;
+      for (const c of Object.values(node.children)) n += computeTotals(c);
+      node.total = n;
+      return n;
+    };
+    computeTotals(root);
     return root;
-  }
-
-  function countNodeLeaves(node) {
-    let n = node.leaves.length;
-    for (const c of Object.values(node.children)) n += countNodeLeaves(c);
-    return n;
   }
 
   function collectNodeLeaves(node, out = []) {
@@ -1681,80 +2267,170 @@
   function renderSidebar() {
     const filter = (el.sidebarSearch.value || "").trim().toLowerCase();
     const allTracks = state.meta.tracks || [];
-    const filteredTracks = filter
-      ? allTracks.filter(
-          (t) =>
-            t.name.toLowerCase().includes(filter) ||
-            (t.description || "").toLowerCase().includes(filter)
-        )
-      : allTracks;
+    const isLargeDb = allTracks.length > 500;
 
-    el.countTracks.textContent = filteredTracks.length;
+    let tree;
+    let totalMatched = allTracks.length;
+    let truncatedFilter = false;
+
+    if (!filter) {
+      if (!state.fullTrackTree) {
+        state.fullTrackTree = buildTrackTree(allTracks);
+      }
+      tree = state.fullTrackTree;
+    } else {
+      const matched = [];
+      totalMatched = 0;
+      for (let i = 0; i < allTracks.length; i++) {
+        const t = allTracks[i];
+        if (
+          t.name.toLowerCase().includes(filter) ||
+          (t.description || "").toLowerCase().includes(filter)
+        ) {
+          totalMatched++;
+          if (matched.length < SIDEBAR_FILTER_CAP) {
+            matched.push(t);
+          } else {
+            truncatedFilter = true;
+          }
+        }
+      }
+      tree = buildTrackTree(matched);
+    }
+
+    el.countTracks.textContent = totalMatched.toLocaleString();
     el.trackTree.innerHTML = "";
 
-    const tree = buildTrackTree(filteredTracks);
+    if (truncatedFilter) {
+      const note = document.createElement("div");
+      note.className = "tree-limit-note";
+      note.textContent = `Showing first ${SIDEBAR_FILTER_CAP.toLocaleString()} of ${totalMatched.toLocaleString()} matches — type more to narrow.`;
+      el.trackTree.appendChild(note);
+    }
+
     const activeSet = new Set(state.tracks.filter((t) => t.kind === "track").map((t) => t.track));
 
-    const renderNode = (node, container, depth = 0) => {
-      const folderKeys = Object.keys(node.children).sort();
+    const makeLeafEl = (leaf) => {
+      const item = document.createElement("div");
+      item.className = "tree-leaf" + (activeSet.has(leaf.name) ? " active" : "");
+      item.dataset.track = leaf.name;
+      const tip = leaf.description ? `${leaf.name}\n${leaf.description}` : leaf.name;
+      item.title = tip;
+      const pillCls = leaf.type === "sparse" ? "pill-sparse" : "pill-dense";
+      const pillTxt =
+        leaf.type === "sparse"
+          ? "sparse"
+          : leaf.bin_size
+          ? `${leaf.bin_size}bp`
+          : leaf.type === "unknown"
+          ? "track"
+          : leaf.type;
+      item.innerHTML = `
+        <span class="leaf-name">${escapeHtml(leaf.shortName)}</span>
+        <span class="type-pill ${pillCls}">${escapeHtml(pillTxt)}</span>`;
+      item.addEventListener("click", () => toggleSignalTrack(leaf.name));
+      return item;
+    };
+
+    const renderNode = (node, container, depth = 0, pathPrefix = "") => {
+      const folderKeys = Object.keys(node.children).sort(naturalTrackCompare);
       for (const fk of folderKeys) {
         const child = node.children[fk];
-        const total = countNodeLeaves(child);
+        const total = child.total;
+        const folderPath = pathPrefix ? `${pathPrefix}.${fk}` : fk;
         const wrap = document.createElement("div");
 
         const head = document.createElement("div");
         head.className = "tree-folder-head";
-        const defaultExpanded = depth < 1 || !!filter || total <= 8;
+        const defaultExpanded = !!filter || (!isLargeDb && (depth < 1 || total <= 8));
+        const showAddAll = total <= 8;
+        const showAddHm = total >= 2 && total <= MAX_HEATMAP_TRACKS;
         head.innerHTML = `
           <div class="tree-folder-left">
             <span class="tree-caret">${defaultExpanded ? "&#9662;" : "&#9656;"}</span>
             <span>${escapeHtml(fk)}</span>
-            <span class="tree-folder-count">${total}</span>
+            <span class="tree-folder-count">${total.toLocaleString()}</span>
           </div>
-          ${total <= 8 ? '<button class="tree-folder-add" title="Add all in folder">+ all</button>' : ""}`;
+          <div class="tree-folder-actions">
+            ${showAddHm ? '<button class="tree-folder-add" data-fact="hm" title="Add folder as one compact heatmap row">+ hm</button>' : ""}
+            ${showAddAll ? '<button class="tree-folder-add" data-fact="all" title="Add all tracks in folder">+ all</button>' : ""}
+          </div>`;
 
         const kids = document.createElement("div");
         kids.className = "tree-children" + (defaultExpanded ? "" : " collapsed");
+        let childrenRendered = false;
+
+        const ensureChildrenRendered = () => {
+          if (childrenRendered) return;
+          childrenRendered = true;
+          renderNode(child, kids, depth + 1, folderPath);
+        };
 
         head.addEventListener("click", (e) => {
-          if (e.target.closest(".tree-folder-add")) {
+          const actBtn = e.target.closest(".tree-folder-add");
+          if (actBtn) {
             e.stopPropagation();
             const leaves = collectNodeLeaves(child);
-            for (const lv of leaves) {
-              if (!state.tracks.some((t) => t.kind === "track" && t.track === lv.name)) {
-                addSignalTrack(lv.name);
+            leaves.sort((a, b) => naturalTrackCompare(a.name, b.name));
+            if (actBtn.dataset.fact === "hm") {
+              addHeatmapTrack(
+                leaves.map((lv) => lv.name),
+                { label: `${folderPath} (${leaves.length})` }
+              );
+              setStatus(`Added heatmap "${folderPath}" (${leaves.length} tracks)`);
+            } else {
+              for (const lv of leaves) {
+                if (!state.tracks.some((t) => t.kind === "track" && t.track === lv.name)) {
+                  addSignalTrack(lv.name);
+                }
               }
             }
             return;
           }
+          const willExpand = kids.classList.contains("collapsed");
+          if (willExpand) ensureChildrenRendered();
           const collapsed = kids.classList.toggle("collapsed");
           head.querySelector(".tree-caret").innerHTML = collapsed ? "&#9656;" : "&#9662;";
         });
 
-        renderNode(child, kids, depth + 1);
+        if (defaultExpanded) {
+          ensureChildrenRendered();
+        }
         wrap.appendChild(head);
         wrap.appendChild(kids);
         container.appendChild(wrap);
       }
 
-      for (const leaf of node.leaves) {
-        const item = document.createElement("div");
-        item.className = "tree-leaf" + (activeSet.has(leaf.name) ? " active" : "");
-        item.dataset.track = leaf.name;
-        const tip = leaf.description ? `${leaf.name}\n${leaf.description}` : leaf.name;
-        item.title = tip;
-        const pillCls = leaf.type === "sparse" ? "pill-sparse" : "pill-dense";
-        const pillTxt =
-          leaf.type === "sparse" ? "sparse" : leaf.bin_size ? `${leaf.bin_size}bp` : leaf.type;
-        item.innerHTML = `
-          <span class="leaf-name">${escapeHtml(leaf.shortName)}</span>
-          <span class="type-pill ${pillCls}">${escapeHtml(pillTxt)}</span>`;
-        item.addEventListener("click", () => toggleSignalTrack(leaf.name));
-        container.appendChild(item);
+      // Render direct leaves in chunks so even flat 5,000-track folders stay snappy
+      if (node.leaves.length > 0) {
+        const sortedLeaves = [...node.leaves].sort((a, b) => naturalTrackCompare(a.shortName, b.shortName));
+        let rendered = 0;
+        const appendChunk = () => {
+          const frag = document.createDocumentFragment();
+          const endIdx = Math.min(sortedLeaves.length, rendered + SIDEBAR_LEAF_CHUNK);
+          for (let i = rendered; i < endIdx; i++) {
+            frag.appendChild(makeLeafEl(sortedLeaves[i]));
+          }
+          rendered = endIdx;
+          container.appendChild(frag);
+          if (rendered < sortedLeaves.length) {
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "tree-more-btn";
+            const rem = sortedLeaves.length - rendered;
+            moreBtn.textContent = `Show ${Math.min(SIDEBAR_LEAF_CHUNK, rem)} more (${rem.toLocaleString()} remaining)...`;
+            moreBtn.addEventListener("click", () => {
+              moreBtn.remove();
+              appendChunk();
+            });
+            container.appendChild(moreBtn);
+          }
+        };
+        appendChunk();
       }
     };
 
-    renderNode(tree, el.trackTree, 0);
+    renderNode(tree, el.trackTree, 0, "");
 
     // Intervals panel
     const ivs = state.meta.intervals || [];
@@ -2301,10 +2977,147 @@
     document.getElementById("expr-error").classList.add("hidden");
     document.getElementById("vt-error").classList.add("hidden");
     document.getElementById("pssm-error").classList.add("hidden");
+    document.getElementById("hm-error").classList.add("hidden");
     switchModalTab(tab);
     el.exprModal.classList.remove("hidden");
     if (tab === "vtrack") setVtMode("signal");
     if (tab === "pssm") setTimeout(updatePssmLogoPreview, 20);
+    if (tab === "heatmap") renderHeatmapPicker();
+  }
+
+  /* Multi-Track Heatmap Modal Builder */
+  function getHeatmapCandidateNames() {
+    const vts = (state.meta?.vtracks || []).map((v) => v.name);
+    const dbs = (state.meta?.tracks || []).map((t) => t.name);
+    return [...vts, ...dbs];
+  }
+
+  function matchHeatmapFilter(names, rawQuery) {
+    const q = (rawQuery || "").trim();
+    if (!q) return names;
+    if (q.startsWith("/") && q.length > 2 && q.lastIndexOf("/") > 0) {
+      const lastSlash = q.lastIndexOf("/");
+      const pat = q.slice(1, lastSlash);
+      const flags = q.slice(lastSlash + 1) || "i";
+      try {
+        const re = new RegExp(pat, flags);
+        return names.filter((n) => re.test(n));
+      } catch (_) {}
+    }
+    const ql = q.toLowerCase();
+    return names.filter((n) => n.toLowerCase().includes(ql));
+  }
+
+  function renderHeatmapPicker() {
+    const filterVal = document.getElementById("hm-filter").value || "";
+    const allNames = getHeatmapCandidateNames();
+    const matched = matchHeatmapFilter(allNames, filterVal);
+    const selSet = new Set(state.hmSelectedTracks);
+
+    document.getElementById("hm-match-count").textContent = `${matched.length.toLocaleString()} matching`;
+    document.getElementById("hm-selected-count").textContent = String(state.hmSelectedTracks.length);
+
+    const availEl = document.getElementById("hm-avail-list");
+    availEl.innerHTML = "";
+    const fragA = document.createDocumentFragment();
+    let shown = 0;
+    for (let i = 0; i < matched.length && shown < 200; i++) {
+      const name = matched[i];
+      if (selSet.has(name)) continue;
+      const row = document.createElement("div");
+      row.className = "hm-row-item";
+      row.title = name;
+      row.innerHTML = `<span class="leaf-name">${escapeHtml(name)}</span><span style="color:var(--accent);">+</span>`;
+      row.addEventListener("click", () => {
+        if (state.hmSelectedTracks.length >= MAX_HEATMAP_TRACKS) return;
+        state.hmSelectedTracks.push(name);
+        renderHeatmapPicker();
+      });
+      fragA.appendChild(row);
+      shown++;
+    }
+    if (shown === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:8px;color:var(--text-dim);font-size:11px;";
+      empty.textContent = matched.length ? "All matching tracks are selected" : "No matching tracks";
+      fragA.appendChild(empty);
+    }
+    availEl.appendChild(fragA);
+
+    const selEl = document.getElementById("hm-selected-list");
+    selEl.innerHTML = "";
+    const fragS = document.createDocumentFragment();
+    state.hmSelectedTracks.forEach((name, idx) => {
+      const row = document.createElement("div");
+      row.className = "hm-row-item selected";
+      row.title = name;
+      row.innerHTML = `
+        <span class="leaf-name">${idx + 1}. ${escapeHtml(name)}</span>
+        <span style="display:flex;gap:2px;flex-shrink:0;">
+          <button type="button" class="tiny-btn" data-hmup="${idx}" title="Move up">&#8593;</button>
+          <button type="button" class="tiny-btn" data-hmdn="${idx}" title="Move down">&#8595;</button>
+          <button type="button" class="tiny-btn close" data-hmrm="${idx}" title="Remove">&times;</button>
+        </span>`;
+      row.querySelector("[data-hmup]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (idx > 0) {
+          [state.hmSelectedTracks[idx - 1], state.hmSelectedTracks[idx]] = [
+            state.hmSelectedTracks[idx],
+            state.hmSelectedTracks[idx - 1],
+          ];
+          renderHeatmapPicker();
+        }
+      });
+      row.querySelector("[data-hmdn]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (idx < state.hmSelectedTracks.length - 1) {
+          [state.hmSelectedTracks[idx + 1], state.hmSelectedTracks[idx]] = [
+            state.hmSelectedTracks[idx],
+            state.hmSelectedTracks[idx + 1],
+          ];
+          renderHeatmapPicker();
+        }
+      });
+      row.querySelector("[data-hmrm]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.hmSelectedTracks.splice(idx, 1);
+        renderHeatmapPicker();
+      });
+      fragS.appendChild(row);
+    });
+    if (state.hmSelectedTracks.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:8px;color:var(--text-dim);font-size:11px;";
+      empty.textContent = "Click tracks on the left or use 'Add matched' above.";
+      fragS.appendChild(empty);
+    }
+    selEl.appendChild(fragS);
+  }
+
+  function openHeatmapModal(editTrackId = null) {
+    state.hmEditTrackId = editTrackId;
+    const existing = editTrackId ? state.tracks.find((t) => t.id === editTrackId) : null;
+    if (existing && existing.kind === "heatmap") {
+      state.hmSelectedTracks = [...(existing.tracks || [])];
+      document.getElementById("hm-label").value = existing.label || "";
+      document.getElementById("hm-colormap").value = existing.colormap || "viridis";
+      document.getElementById("hm-transform").value = existing.transform || "none";
+      document.getElementById("hm-scale").value = existing.scaleMode === "fixed" ? "p98" : (existing.scaleMode || "p98");
+      document.getElementById("hm-binsize").value = String(existing.binsize ?? "auto");
+      document.getElementById("hm-func").value = existing.func || "auto";
+      document.getElementById("btn-save-hm").textContent = "Update Heatmap Track";
+    } else {
+      state.hmSelectedTracks = [];
+      document.getElementById("hm-label").value = "";
+      document.getElementById("hm-colormap").value = state.theme === "light" ? "whiteRed" : "viridis";
+      document.getElementById("hm-transform").value = "none";
+      document.getElementById("hm-scale").value = "p98";
+      document.getElementById("hm-binsize").value = "auto";
+      document.getElementById("hm-func").value = "auto";
+      document.getElementById("btn-save-hm").textContent = "Add Heatmap Track";
+    }
+    document.getElementById("hm-filter").value = "";
+    openModal("heatmap");
   }
 
   function closeModal() {
@@ -2319,9 +3132,22 @@
   function populateModalSelectors() {
     const tracks = state.meta?.tracks || [];
     const vts = state.meta?.vtracks || [];
+    const plotted = state.tracks.filter((t) => t.kind === "track").map((t) => t.track);
+    const plottedSet = new Set(plotted);
 
     const insertSel = document.getElementById("expr-insert-select");
     insertSel.innerHTML = "";
+    if (plotted.length) {
+      const ogP = document.createElement("optgroup");
+      ogP.label = "Currently Plotted";
+      for (const name of plotted) {
+        const o = document.createElement("option");
+        o.value = name;
+        o.textContent = name;
+        ogP.appendChild(o);
+      }
+      insertSel.appendChild(ogP);
+    }
     if (vts.length) {
       const og = document.createElement("optgroup");
       og.label = "Virtual Tracks";
@@ -2334,12 +3160,22 @@
       insertSel.appendChild(og);
     }
     const ogT = document.createElement("optgroup");
-    ogT.label = "DB Tracks";
+    ogT.label = tracks.length > SELECT_TRACK_CAP ? `DB Tracks (first ${SELECT_TRACK_CAP} of ${tracks.length.toLocaleString()})` : "DB Tracks";
+    let added = 0;
     for (const t of tracks) {
+      if (plottedSet.has(t.name)) continue;
+      if (added >= SELECT_TRACK_CAP) break;
       const o = document.createElement("option");
       o.value = t.name;
       o.textContent = t.name;
       ogT.appendChild(o);
+      added++;
+    }
+    if (tracks.length > SELECT_TRACK_CAP) {
+      const note = document.createElement("option");
+      note.disabled = true;
+      note.textContent = `\u2026 ${(tracks.length - added).toLocaleString()} more (type track name directly)`;
+      ogT.appendChild(note);
     }
     insertSel.appendChild(ogT);
   }
@@ -2437,6 +3273,7 @@
         localStorage.setItem(sessionStorageKey(), JSON.stringify(serializeSession()));
       } catch (_) {}
     }, 250);
+    scheduleUrlStateSync();
   }
 
   function loadPresets() {
@@ -2503,20 +3340,74 @@
 
     // 3. Restore tracks that are valid in the current DB
     const ivSet = new Set(state.meta?.intervals || []);
+    const vtSet = new Set((state.meta?.vtracks || []).map((v) => v.name));
     const restored = [];
     for (const t of sess.tracks) {
       const copy = { ...t, id: genId(t.kind || "tr") };
-      if (copy.kind === "track" && !state.trackMap[copy.track]) continue;
-      if (copy.kind === "interval" && !ivSet.has(copy.intervalName)) continue;
-      if (copy.kind === "genes" && !state.meta?.has_genes) continue;
-      if (copy.kind === "pssm_hits" || copy.kind === "pwm") {
+      if (copy.kind === "track") {
+        if (!state.trackMap[copy.track]) continue;
+        const info = state.trackMap[copy.track];
+        copy.label = copy.label || copy.track;
+        copy.trackType = info.type;
+        copy.nativeBin = info.bin_size ?? null;
+        copy.binsize = copy.binsize ?? (info.type === "sparse" ? "1" : "auto");
+        copy.func = copy.func || (info.type === "sparse" ? "sum" : "avg");
+        copy.style = copy.style || (info.type === "sparse" ? "bar" : "area");
+        copy.scaleMode = copy.scaleMode || "auto";
+        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
+        copy.zscore = !!copy.zscore;
+        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+      } else if (copy.kind === "expr") {
+        copy.label = copy.label || copy.expr;
+        copy.binsize = copy.binsize ?? "auto";
+        copy.func = "expr";
+        copy.style = copy.style || "area";
+        copy.scaleMode = copy.scaleMode || "auto";
+        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
+        copy.zscore = !!copy.zscore;
+        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+      } else if (copy.kind === "heatmap") {
+        const list = (Array.isArray(copy.tracks) ? copy.tracks : [])
+          .map((n) => String(n || "").trim())
+          .filter((n) => n && (state.trackMap[n] || vtSet.has(n)))
+          .slice(0, MAX_HEATMAP_TRACKS);
+        if (list.length === 0) continue;
+        copy.tracks = list;
+        copy.label = copy.label || `Heatmap (${list.length} tracks)`;
+        copy.binsize = copy.binsize ?? "auto";
+        copy.func = copy.func || "auto";
+        copy.colormap = copy.colormap || (state.theme === "light" ? "whiteRed" : "viridis");
+        copy.transform = copy.transform || "none";
+        copy.scaleMode = copy.scaleMode || "p98";
+        copy.showLabels = copy.showLabels ?? list.length <= 24;
+      } else if (copy.kind === "interval") {
+        if (!ivSet.has(copy.intervalName)) continue;
+        copy.label = copy.label || copy.intervalName;
+      } else if (copy.kind === "genes") {
+        if (!state.meta?.has_genes) continue;
+        copy.label = copy.label || "Gene Models";
+      } else if (copy.kind === "pssm_hits" || copy.kind === "pwm") {
         const mapped = pssmIdRemap[copy.pssmId] || copy.pssmId;
         if (!state.pssmMap[mapped]) continue;
         copy.pssmId = mapped;
+        const p = state.pssmMap[mapped];
+        copy.label = copy.label || (copy.kind === "pwm" ? `${p.name} score` : `${p.name} hits`);
+        if (copy.kind === "pwm") {
+          copy.binsize = copy.binsize ?? "auto";
+          copy.func = copy.func || "pwm.max";
+          copy.style = copy.style || "area";
+          copy.scaleMode = copy.scaleMode || "auto";
+          copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
+          copy.zscore = !!copy.zscore;
+          copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+        }
+      } else {
+        continue;
       }
       // Coerce untrusted session fields cleanly
-      copy.color = safeColor(copy.color);
-      copy.height = Math.max(36, Math.min(420, safeNum(copy.height, 80)));
+      copy.color = safeColor(copy.color || nextColor());
+      const maxH = copy.kind === "heatmap" ? 640 : 420;
+      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" ? 160 : 80)));
       if (copy.yMin !== undefined) copy.yMin = safeNum(copy.yMin, 0);
       if (copy.yMax !== undefined) copy.yMax = safeNum(copy.yMax, 10);
       if (copy.sshift !== undefined) copy.sshift = Math.trunc(safeNum(copy.sshift, 0));
@@ -2531,8 +3422,9 @@
     state.data.pssmHits = {};
     state.hitBoxes = {};
 
-    if (restoreLocus && sess.locus && state.chromSizes[sess.locus.chrom]) {
-      const c = clampRegion(sess.locus.chrom, sess.locus.start, sess.locus.end);
+    if (restoreLocus && sess.locus && resolveChromName(sess.locus.chrom)) {
+      const ch = resolveChromName(sess.locus.chrom);
+      const c = clampRegion(ch, sess.locus.start, sess.locus.end);
       state.chrom = c.chrom;
       state.start = c.start;
       state.end = c.end;
@@ -2545,6 +3437,7 @@
     renderSidebar();
     renderTrackList();
     syncTopbar();
+    scheduleUrlStateSync();
     scheduleFetch(0);
     return true;
   }
@@ -2582,8 +3475,11 @@
     const pop = el.sessionsPopover;
     const presets = loadPresets();
     let html = `
-      <div class="popover-title"><span>Sessions &amp; Presets</span><span class="gutter-sub">auto-saved</span></div>
+      <div class="popover-title"><span>Sessions &amp; Configs</span><span class="gutter-sub">auto-saved</span></div>
       <button type="button" class="menu-item" id="sess-save-preset">+ Save current setup as preset...</button>
+      <button type="button" class="menu-item" id="sess-import-yaml">Import misha.browser YAML...</button>
+      <button type="button" class="menu-item" id="sess-export-yaml">Export misha.browser YAML</button>
+      <div class="menu-sep"></div>
       <button type="button" class="menu-item" id="sess-export-json">Export session JSON</button>
       <button type="button" class="menu-item" id="sess-import-json">Import session JSON...</button>
       <button type="button" class="menu-item" id="sess-reset" style="color:var(--danger);">Reset to default tracks</button>`;
@@ -2611,6 +3507,17 @@
       savePresets(list);
       renderSessionsPopover();
       setStatus(`Saved preset "${name.trim()}"`);
+    });
+
+    pop.querySelector("#sess-import-yaml").addEventListener("click", () => {
+      pop.classList.add("hidden");
+      el.yamlImportInput.value = "";
+      el.yamlImportInput.click();
+    });
+
+    pop.querySelector("#sess-export-yaml").addEventListener("click", () => {
+      pop.classList.add("hidden");
+      exportMishaBrowserYaml({ copyOnly: false });
     });
 
     pop.querySelector("#sess-export-json").addEventListener("click", () => {
@@ -2674,10 +3581,15 @@
     const plotted = state.tracks.filter((t) => t.kind === "track").map((t) => t.track);
     const plottedSet = new Set(plotted);
     const vts = (state.meta?.vtracks || []).map((v) => v.name);
-    const others = (state.meta?.tracks || []).map((t) => t.name).filter((n) => !plottedSet.has(n));
+    const allTracks = state.meta?.tracks || [];
+    const others = [];
+    for (let i = 0; i < allTracks.length && others.length < SELECT_TRACK_CAP; i++) {
+      const n = allTracks[i].name;
+      if (!plottedSet.has(n)) others.push(n);
+    }
 
     sel.innerHTML = "";
-    const addGroup = (label, names) => {
+    const addGroup = (label, names, truncatedCount = 0) => {
       if (!names.length) return;
       const og = document.createElement("optgroup");
       og.label = label;
@@ -2687,11 +3599,22 @@
         o.textContent = n;
         og.appendChild(o);
       }
+      if (truncatedCount > 0) {
+        const o = document.createElement("option");
+        o.disabled = true;
+        o.textContent = `\u2026 ${truncatedCount.toLocaleString()} more tracks (plot or type directly)`;
+        og.appendChild(o);
+      }
       sel.appendChild(og);
     };
     addGroup("Currently Plotted", plotted);
     addGroup("Virtual Tracks", vts);
-    addGroup("DB Tracks", others);
+    const remaining = Math.max(0, allTracks.length - plotted.length - others.length);
+    addGroup(
+      remaining > 0 ? `DB Tracks (first ${SELECT_TRACK_CAP})` : "DB Tracks",
+      others,
+      remaining
+    );
     if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
   }
 
@@ -2784,8 +3707,8 @@
         if (scTok !== null && Number.isFinite(Number(scTok))) score = Number(scTok);
       }
       if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
-      if (!state.chromSizes[chrom] && state.chromSizes["chr" + chrom]) chrom = "chr" + chrom;
-      if (!state.chromSizes[chrom]) continue;
+      chrom = resolveChromName(chrom);
+      if (!chrom) continue;
       if (e < s) [s, e] = [e, s];
       if (e === s) e = s + 1;
       regions.push({ chrom, start: s, end: e, name, score });
@@ -2834,6 +3757,53 @@
     }
   }
 
+  async function exportMishaBrowserYaml({ copyOnly = false } = {}) {
+    setStatus("Generating misha.browser YAML...");
+    try {
+      const res = await apiJson("/api/config/export-yaml", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session: serializeSession() }),
+      });
+      if (copyOnly) {
+        await copyTextToClipboard(res.yaml, "Copied misha.browser YAML config to clipboard");
+      } else {
+        const blob = new Blob([res.yaml], { type: "text/yaml;charset=utf-8" });
+        const link = document.createElement("a");
+        link.download = res.filename || `misha_browser_${state.meta?.genome || "view"}.yaml`;
+        link.href = URL.createObjectURL(blob);
+        link.click();
+        URL.revokeObjectURL(link.href);
+        setStatus(`Exported ${link.download}`);
+      }
+    } catch (err) {
+      setStatus(`YAML export error: ${err.message}`);
+    }
+  }
+
+  async function importMishaBrowserYamlText(yamlText, sourceLabel = "YAML") {
+    setStatus(`Importing ${sourceLabel}...`);
+    try {
+      const res = await apiJson("/api/config/import-yaml", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ yaml: yamlText }),
+      });
+      const sess = res.session;
+      await applySession(sess, { restoreLocus: !!sess?.locus });
+      const warns = res.warnings || [];
+      const nTr = state.tracks.length;
+      if (warns.length > 0) {
+        console.warn("misha.browser YAML import warnings:", warns);
+        setStatus(`Imported ${nTr} track(s) from ${sourceLabel} (${warns.length} note${warns.length === 1 ? "" : "s"}: ${warns[0]})`);
+      } else {
+        setStatus(`Imported ${nTr} track(s) from ${sourceLabel}`);
+      }
+    } catch (err) {
+      setStatus(`YAML import failed: ${err.message}`);
+    }
+  }
+
   function buildPymishaSnippet() {
     const lines = [
       "import numpy as np",
@@ -2860,12 +3830,30 @@
     if ((state.meta?.vtracks || []).length) lines.push("");
 
     // Emit unified gextract grouped by effective bin size (Rule 2 / A10)
-    const sigTracks = state.tracks.filter((t) => t.kind === "track" || t.kind === "expr");
+    const sigTracks = state.tracks.filter((t) => t.kind === "track" || t.kind === "expr" || t.kind === "heatmap");
     const groups = new Map();
     let vtIdx = 0;
     for (const t of sigTracks) {
       const td = state.data.signals[t.id];
       const effBin = td?.effective_binsize || (typeof t.binsize === "number" ? t.binsize : 20);
+      if (t.kind === "heatmap") {
+        if (!groups.has(effBin)) groups.set(effBin, []);
+        for (const rname of t.tracks || []) {
+          const col = sanitizeIdent(rname.split(".").pop() || `hm_${vtIdx++}`);
+          let expr = rname;
+          if (t.sshift || t.eshift || (t.func && t.func !== "auto" && t.func !== "avg")) {
+            const vname = `vt_${col}_${vtIdx++}`;
+            const vargs = [JSON.stringify(vname), `src=${JSON.stringify(rname)}`, `func=${JSON.stringify(t.func === "auto" ? "avg" : t.func)}`];
+            if (t.sshift) vargs.push(`sshift=${t.sshift}`);
+            if (t.eshift) vargs.push(`eshift=${t.eshift}`);
+            lines.push(`pm.gvtrack_create(${vargs.join(", ")})`);
+            expr = vname;
+          }
+          if (t.nanAsZero) expr = `np.nan_to_num((${expr}), nan=0.0)`;
+          groups.get(effBin).push({ expr, col });
+        }
+        continue;
+      }
       let expr = t.kind === "expr" ? t.expr : t.track;
       const col = sanitizeIdent(t.label.split(".").pop() || `t_${vtIdx}`);
       if (t.kind === "track" && (t.sshift || t.eshift || (t.func && t.func !== "avg"))) {
@@ -2876,7 +3864,7 @@
         lines.push(`pm.gvtrack_create(${vargs.join(", ")})`);
         expr = vname;
       }
-      if (t.nanAsZero) expr = `np.where(np.isnan(${expr}), 0, ${expr})`;
+      if (t.nanAsZero) expr = `np.nan_to_num((${expr}), nan=0.0)`;
       if (!groups.has(effBin)) groups.set(effBin, []);
       groups.get(effBin).push({ expr, col });
     }
@@ -2909,6 +3897,7 @@
         state.meta = await apiJson("/api/reload", { method: "POST" });
         state.trackMap = Object.fromEntries((state.meta.tracks || []).map((t) => [t.name, t]));
         state.pssmMap = Object.fromEntries((state.meta.pssms || []).map((p) => [p.id, p]));
+        state.fullTrackTree = null;
         renderSidebar();
         scheduleFetch(0);
         setStatus("Reloaded Misha DB catalog");
@@ -3044,6 +4033,18 @@
       reader.readAsText(file);
     });
 
+    el.yamlImportInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        await importMishaBrowserYamlText(String(reader.result || ""), file.name);
+      };
+      reader.readAsText(file);
+    });
+
+    el.btnShareLink.addEventListener("click", () => copyShareableLink());
+
     el.btnCopyMenu.addEventListener("click", (e) => {
       e.stopPropagation();
       el.sessionsPopover.classList.add("hidden");
@@ -3051,6 +4052,10 @@
       el.copyPopover.classList.toggle("hidden");
     });
 
+    document.getElementById("act-copy-link").addEventListener("click", () => {
+      el.copyPopover.classList.add("hidden");
+      copyShareableLink();
+    });
     document.getElementById("act-copy-locus").addEventListener("click", () => {
       el.copyPopover.classList.add("hidden");
       copyTextToClipboard(
@@ -3065,6 +4070,14 @@
     document.getElementById("act-copy-code").addEventListener("click", () => {
       el.copyPopover.classList.add("hidden");
       copyTextToClipboard(buildPymishaSnippet(), "Copied pymisha Python snippet to clipboard");
+    });
+    document.getElementById("act-export-yaml").addEventListener("click", () => {
+      el.copyPopover.classList.add("hidden");
+      exportMishaBrowserYaml({ copyOnly: false });
+    });
+    document.getElementById("act-copy-yaml").addEventListener("click", () => {
+      el.copyPopover.classList.add("hidden");
+      exportMishaBrowserYaml({ copyOnly: true });
     });
     document.getElementById("act-export-png").addEventListener("click", () => {
       el.copyPopover.classList.add("hidden");
@@ -3186,7 +4199,7 @@
       setStatus(`Loaded ${regions.length} regions into peak queue`);
     });
 
-    // Sidebar tabs & search
+    // Sidebar tabs & debounced search (keeps 160k-track DBs responsive while typing)
     document.querySelectorAll(".stab").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".stab").forEach((b) => b.classList.toggle("active", b === btn));
@@ -3195,23 +4208,100 @@
         });
       });
     });
-    el.sidebarSearch.addEventListener("input", renderSidebar);
+    el.sidebarSearch.addEventListener("input", () => {
+      if (state.sidebarSearchTimer) clearTimeout(state.sidebarSearchTimer);
+      state.sidebarSearchTimer = setTimeout(renderSidebar, 160);
+    });
 
     // Modal controls
     el.btnOpenPssm.addEventListener("click", () => openModal("pssm"));
     el.btnOpenExpr.addEventListener("click", () => openModal("expr"));
+    el.btnNewHeatmapSidebar.addEventListener("click", () => openHeatmapModal(null));
     el.btnNewVtrackSidebar.addEventListener("click", () => openModal("vtrack"));
     el.btnNewPssmSidebar.addEventListener("click", () => openModal("pssm"));
     el.btnCloseModal.addEventListener("click", closeModal);
     document.getElementById("btn-cancel-expr").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-vt").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-pssm").addEventListener("click", closeModal);
+    document.getElementById("btn-cancel-hm").addEventListener("click", closeModal);
     el.exprModal.querySelectorAll(".mtab").forEach((b) => {
       b.addEventListener("click", () => {
         switchModalTab(b.dataset.mtab);
         if (b.dataset.mtab === "vtrack") setVtMode(vtBuilder.mode);
         if (b.dataset.mtab === "pssm") setTimeout(updatePssmLogoPreview, 20);
+        if (b.dataset.mtab === "heatmap") renderHeatmapPicker();
       });
+    });
+
+    // Heatmap modal events
+    let hmFilterTimer = null;
+    document.getElementById("hm-filter").addEventListener("input", () => {
+      if (hmFilterTimer) clearTimeout(hmFilterTimer);
+      hmFilterTimer = setTimeout(renderHeatmapPicker, 120);
+    });
+    document.getElementById("btn-hm-add-matched").addEventListener("click", () => {
+      const q = document.getElementById("hm-filter").value || "";
+      const matched = matchHeatmapFilter(getHeatmapCandidateNames(), q).sort(naturalTrackCompare);
+      const selSet = new Set(state.hmSelectedTracks);
+      for (const n of matched) {
+        if (state.hmSelectedTracks.length >= MAX_HEATMAP_TRACKS) break;
+        if (!selSet.has(n)) {
+          selSet.add(n);
+          state.hmSelectedTracks.push(n);
+        }
+      }
+      renderHeatmapPicker();
+    });
+    document.getElementById("btn-hm-clear").addEventListener("click", () => {
+      state.hmSelectedTracks = [];
+      renderHeatmapPicker();
+    });
+    document.getElementById("btn-save-hm").addEventListener("click", () => {
+      const errEl = document.getElementById("hm-error");
+      errEl.classList.add("hidden");
+      if (state.hmSelectedTracks.length === 0) {
+        errEl.textContent = "Select at least one track for the heatmap.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const label =
+        document.getElementById("hm-label").value.trim() ||
+        `Heatmap (${state.hmSelectedTracks.length} tracks)`;
+      const colormap = document.getElementById("hm-colormap").value;
+      const transform = document.getElementById("hm-transform").value;
+      const scaleMode = document.getElementById("hm-scale").value;
+      const bsVal = document.getElementById("hm-binsize").value;
+      const binsize = bsVal === "auto" ? "auto" : parseInt(bsVal, 10);
+      const func = document.getElementById("hm-func").value;
+
+      const existing = state.hmEditTrackId
+        ? state.tracks.find((t) => t.id === state.hmEditTrackId && t.kind === "heatmap")
+        : null;
+      if (existing) {
+        existing.tracks = [...state.hmSelectedTracks];
+        existing.label = label;
+        existing.description = `${existing.tracks.length} tracks stacked as heatmap`;
+        existing.colormap = colormap;
+        existing.transform = transform;
+        existing.scaleMode = scaleMode;
+        existing.binsize = binsize;
+        existing.func = func;
+        renderTrackList();
+        scheduleFetch(0);
+        setStatus(`Updated heatmap "${label}" (${existing.tracks.length} tracks)`);
+      } else {
+        addHeatmapTrack(state.hmSelectedTracks, {
+          label,
+          colormap,
+          transform,
+          scaleMode,
+          binsize,
+          func,
+        });
+        setStatus(`Added heatmap "${label}" (${state.hmSelectedTracks.length} tracks)`);
+      }
+      state.hmEditTrackId = null;
+      closeModal();
     });
 
     // Redesigned Virtual Track Builder events
@@ -3451,20 +4541,98 @@
 
     window.addEventListener("resize", () => redrawAll());
 
+    window.addEventListener("hashchange", async () => {
+      if (!state.meta) return;
+      const parsed = await parseHashState();
+      if (parsed.session) {
+        if (parsed.locus) parsed.session.locus = parsed.locus;
+        await applySession(parsed.session, { restoreLocus: !!parsed.locus });
+      } else if (parsed.locus) {
+        navigateTo(parsed.locus.chrom, parsed.locus.start, parsed.locus.end, { pushHistory: true, immediate: true });
+      }
+    });
+
     // Ruler & Sequence interactions
     attachCanvasInteractions(el.canvasRuler.parentElement, null);
     attachCanvasInteractions(el.canvasSequence.parentElement, null);
     setupIdeogramInteraction();
   }
 
-  /* Parse #chr1:1000-2000 hash */
-  function parseHashLocus() {
-    const h = window.location.hash.replace(/^#/, "").trim();
-    const m = h.match(/^([^:]+):(\d+)-(\d+)$/);
-    if (!m) return null;
-    const chrom = m[1];
-    if (!state.chromSizes[chrom]) return null;
-    return { chrom, start: parseInt(m[2], 10), end: parseInt(m[3], 10) };
+  function resolveChromName(chrom) {
+    if (!chrom) return null;
+    if (state.chromSizes[chrom]) return chrom;
+    const altAdd = `chr${chrom}`;
+    if (state.chromSizes[altAdd]) return altAdd;
+    if (/^chr/i.test(chrom)) {
+      const stripped = chrom.slice(3);
+      if (state.chromSizes[stripped]) return stripped;
+    }
+    const low = String(chrom).toLowerCase();
+    for (const k of Object.keys(state.chromSizes)) {
+      if (k.toLowerCase() === low) return k;
+    }
+    return null;
+  }
+
+  /* Parse #chr1:1000-2000, #chr1:1000-2000&v=..., or #chr1:1000-2000&tracks=a,b */
+  async function parseHashState() {
+    const raw = window.location.hash.replace(/^#/, "").trim();
+    if (!raw) return { locus: null, session: null };
+
+    const parts = raw.split("&");
+    let locus = null;
+    const params = {};
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const eq = part.indexOf("=");
+      if (eq === -1) {
+        if (i === 0) params.loc = decodeURIComponent(part);
+      } else {
+        const k = decodeURIComponent(part.slice(0, eq));
+        const v = decodeURIComponent(part.slice(eq + 1));
+        params[k] = v;
+      }
+    }
+
+    if (params.loc) {
+      const m = params.loc.match(/^([^:]+):([\d,]+)-([\d,]+)$/);
+      if (m) {
+        const chrom = resolveChromName(m[1]);
+        if (chrom) {
+          locus = {
+            chrom,
+            start: parseInt(m[2].replace(/,/g, ""), 10),
+            end: parseInt(m[3].replace(/,/g, ""), 10),
+          };
+        }
+      }
+    }
+
+    let session = null;
+    if (params.v) {
+      session = await decodeShareState(params.v);
+    } else if (params.tracks) {
+      const names = params.tracks
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const tracks = [];
+      if (state.meta?.has_genes && params.genes !== "0") {
+        tracks.push({ kind: "genes", label: "Gene Models", height: 78, collapseIsoforms: true, color: "#60a5fa" });
+      }
+      for (const n of names) {
+        if (state.trackMap[n]) {
+          tracks.push({ kind: "track", track: n });
+        } else if ((state.meta?.intervals || []).includes(n)) {
+          tracks.push({ kind: "interval", intervalName: n });
+        }
+      }
+      if (tracks.length > 0) {
+        session = { version: 1, tracks, vtracks: [], customPssms: [] };
+      }
+    }
+
+    return { locus, session };
   }
 
   /* Bootstrap */
@@ -3479,6 +4647,7 @@
       state.chromSizes = Object.fromEntries(meta.chromosomes.map((c) => [c.chrom, c.size]));
       state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
       state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
+      state.fullTrackTree = null;
 
       el.genomeBadge.textContent = meta.genome;
       el.dbPathLabel.textContent = meta.db_path;
@@ -3490,34 +4659,50 @@
 
       loadBookmarks();
 
-      // Set initial locus (URL hash > saved session > suggested gene locus)
-      const hashLoc = parseHashLocus();
+      // Precedence: Shareable URL state > CLI --config YAML > localStorage autosave > defaults
+      const hashState = await parseHashState();
+      const cliSession = meta.initial_session || null;
       let savedSession = null;
       try {
         const raw = localStorage.getItem(sessionStorageKey());
         if (raw) savedSession = JSON.parse(raw);
       } catch (_) {}
 
-      const initial = hashLoc || (savedSession?.locus && state.chromSizes[savedSession.locus.chrom] ? savedSession.locus : null) || meta.default_locus || {
+      const chosenSession = hashState.session || cliSession || (savedSession && Array.isArray(savedSession.tracks) && savedSession.tracks.length > 0 ? savedSession : null);
+
+      const sessionLocus = chosenSession?.locus && resolveChromName(chosenSession.locus.chrom)
+        ? {
+            chrom: resolveChromName(chosenSession.locus.chrom),
+            start: chosenSession.locus.start,
+            end: chosenSession.locus.end,
+          }
+        : null;
+
+      const initial = hashState.locus || sessionLocus || meta.default_locus || {
         chrom: meta.chromosomes[0].chrom,
         start: 0,
         end: Math.min(50000, meta.chromosomes[0].size),
       };
-      state.chrom = initial.chrom;
-      state.start = initial.start;
-      state.end = initial.end;
-      state.history = [{ ...initial }];
+      const clampedInit = clampRegion(initial.chrom, initial.start, initial.end);
+      state.chrom = clampedInit.chrom;
+      state.start = clampedInit.start;
+      state.end = clampedInit.end;
+      state.history = [{ ...clampedInit }];
       state.historyIdx = 0;
 
-      if (savedSession && Array.isArray(savedSession.tracks) && savedSession.tracks.length > 0) {
-        await applySession(savedSession, { restoreLocus: false });
+      if (chosenSession) {
+        await applySession(chosenSession, { restoreLocus: false });
         fetchCytobands(state.chrom);
+        if (cliSession && !hashState.session && (meta.initial_warnings || []).length > 0) {
+          console.warn("CLI YAML config warnings:", meta.initial_warnings);
+        }
       } else {
         loadDefaultStarterTracks();
         state.sessionReady = true;
         renderSidebar();
         renderTrackList();
         syncTopbar();
+        scheduleUrlStateSync();
         fetchCytobands(state.chrom);
         scheduleFetch(0);
       }

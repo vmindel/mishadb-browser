@@ -59,14 +59,20 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ---
 
-## 5. Sessions & Export
+## 5. Multi-Track Heatmaps, Shareable URLs & `misha.browser` YAML
 
-- **Auto-save**: Active tracks, colors, heights, bin sizes, Group Autoscale groups, fixed Y bounds, session virtual tracks, and custom PSSMs are automatically saved in `localStorage` per DB path.
-- **Presets & JSON**: Use **Sessions ▾** to save named presets or export/import a portable `.json` session file (importing automatically re-registers saved custom PSSMs and virtual tracks).
+- **Multi-Track Heatmaps**: Hover any sidebar folder (`2–200` tracks) and click **`+ hm`**, or click **`+ New Multi-Track Heatmap`** to pick tracks by substring or `/regex/`. All rows in a heatmap are extracted in one batched `pm.gextract(...)` pass sharing a single coordinate array. Configure colormap (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), scaling (`0–98th %ile`, `min–max`, `per-row`, or `fixed`), and `log2` / per-row `z-score` transforms in the track `⚙` popover. `Alt+Click` any heatmap row to pop it out as a full wiggle track below.
+- **Shareable URLs**: The URL hash automatically keeps `#chrom:start-end&v=<compressed-view>` in sync with your active tracks, virtual tracks, and display settings (and also accepts simple hand-written `#chr1:1000-2000&tracks=trackA,trackB` links). Click **Share** (or **Export ▾ → Copy shareable view link**) to copy a link that restores the exact view.
+- **`tanaylab/misha.browser` YAML Interop**:
+  - **Export**: Use **Export ▾ → Export `misha.browser` YAML** (or **Copy `misha.browser` YAML**) to generate a valid [`misha.browser`](https://github.com/tanaylab/misha.browser) config (`profiles`, `start.coords`, `plot`, `vtracks`, `panels`, `colors`, `transforms`, `hlines`) for rendering publication figures with `ggplot2`.
+  - **Import**: Load existing YAML configs via **Sessions ▾ → Import `misha.browser` YAML...** or start the browser directly with `misha-browser --config path/to/config.yaml [--profile local|server]`.
+- **Auto-save & JSON Presets**: Active views are automatically saved in `localStorage` per DB path. Use **Sessions ▾** to save named presets or export/import a portable `.json` session file.
 - **Export ▾**:
+  - **Copy shareable view link**
   - **Copy locus coordinates**
   - **Copy DNA sequence (FASTA)** (up to `50 kb`)
   - **Copy `pymisha` Python snippet** reproducing the current locus, virtual tracks, and unified `gextract` call(s)
+  - **Export / Copy `misha.browser` YAML**
   - **Download viewport PNG** (high-DPI composite image)
 
 ---
@@ -77,7 +83,9 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 |---|---|
 | `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, PSSMs |
 | `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
-| `POST /api/signals` | Batched signal extraction for `track`, `expr`, and `pwm` tracks |
+| `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, and `heatmap` tracks |
+| `POST /api/config/export-yaml` | Export current browser session as a `tanaylab/misha.browser` YAML config |
+| `POST /api/config/import-yaml` | Parse a `tanaylab/misha.browser` YAML config into a browser session |
 | `GET /api/sequence` | Reference DNA sequence (`≤ 50 kb`) |
 | `GET /api/cytobands` | Chromosome ideogram cytobands |
 | `GET /api/genes` | Composite gene models grouped from `exons` |

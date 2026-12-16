@@ -126,6 +126,169 @@ window.MishaRenderer = (function () {
     return Math.sign(v) * Math.log2(Math.abs(v) + 1);
   }
 
+  /* Apply signal transforms in order: rolling smooth -> log2(|x|+1) -> zscore */
+  function computeTransformedValues(rawValues, trackCfg) {
+    const n = rawValues ? rawValues.length : 0;
+    if (n === 0) return [];
+    const smoothW = Math.max(0, Math.floor(Number(trackCfg?.smoothWindow) || 0));
+    const logScale = !!trackCfg?.logScale;
+    const zscore = !!trackCfg?.zscore;
+
+    let vals;
+    if (smoothW > 1) {
+      // O(N) prefix-sum centered rolling mean ignoring null/NaN
+      const prefSum = new Float64Array(n + 1);
+      const prefCnt = new Int32Array(n + 1);
+      for (let i = 0; i < n; i++) {
+        const v = rawValues[i];
+        if (v !== null && v !== undefined && Number.isFinite(v)) {
+          prefSum[i + 1] = prefSum[i] + v;
+          prefCnt[i + 1] = prefCnt[i] + 1;
+        } else {
+          prefSum[i + 1] = prefSum[i];
+          prefCnt[i + 1] = prefCnt[i];
+        }
+      }
+      const halfL = Math.floor((smoothW - 1) / 2);
+      const halfR = smoothW - 1 - halfL;
+      vals = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const v = rawValues[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) {
+          vals[i] = null;
+          continue;
+        }
+        const a = Math.max(0, i - halfL);
+        const b = Math.min(n - 1, i + halfR);
+        const cnt = prefCnt[b + 1] - prefCnt[a];
+        vals[i] = cnt > 0 ? (prefSum[b + 1] - prefSum[a]) / cnt : null;
+      }
+    } else {
+      vals = rawValues;
+    }
+
+    if (logScale) {
+      const out = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        out[i] = v === null || v === undefined || !Number.isFinite(v)
+          ? null
+          : Math.sign(v) * Math.log2(Math.abs(v) + 1);
+      }
+      vals = out;
+    }
+
+    if (zscore) {
+      let sum = 0;
+      let cnt = 0;
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        if (v !== null && v !== undefined && Number.isFinite(v)) {
+          sum += v;
+          cnt++;
+        }
+      }
+      if (cnt > 1) {
+        const mean = sum / cnt;
+        let sq = 0;
+        for (let i = 0; i < n; i++) {
+          const v = vals[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            const d = v - mean;
+            sq += d * d;
+          }
+        }
+        const sd = Math.sqrt(sq / cnt);
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const v = vals[i];
+          if (v === null || v === undefined || !Number.isFinite(v)) out[i] = null;
+          else out[i] = sd > 1e-12 ? (v - mean) / sd : 0;
+        }
+        vals = out;
+      }
+    }
+
+    return vals;
+  }
+
+  /* Colormap LUTs (256 * 3 RGB bytes) */
+  const COLORMAP_STOPS = {
+    viridis: [
+      [0.0, [68, 1, 84]],
+      [0.25, [59, 82, 139]],
+      [0.5, [33, 145, 140]],
+      [0.75, [94, 201, 98]],
+      [1.0, [253, 231, 37]],
+    ],
+    magma: [
+      [0.0, [0, 0, 4]],
+      [0.25, [81, 18, 124]],
+      [0.5, [183, 55, 121]],
+      [0.75, [252, 137, 97]],
+      [1.0, [252, 253, 191]],
+    ],
+    inferno: [
+      [0.0, [0, 0, 4]],
+      [0.25, [87, 16, 110]],
+      [0.5, [188, 55, 84]],
+      [0.75, [249, 142, 9]],
+      [1.0, [252, 255, 164]],
+    ],
+    whiteRed: [
+      [0.0, [248, 250, 252]],
+      [0.3, [254, 217, 118]],
+      [0.65, [240, 59, 32]],
+      [1.0, [128, 0, 38]],
+    ],
+    blues: [
+      [0.0, [247, 251, 255]],
+      [0.33, [158, 202, 225]],
+      [0.67, [49, 130, 189]],
+      [1.0, [8, 48, 107]],
+    ],
+    rdbu: [
+      [0.0, [33, 102, 172]],
+      [0.25, [146, 197, 222]],
+      [0.5, [247, 247, 247]],
+      [0.75, [244, 165, 130]],
+      [1.0, [178, 24, 43]],
+    ],
+  };
+
+  const COLORMAP_LUTS = {};
+  function getColormapLut(name) {
+    const key = COLORMAP_STOPS[name] ? name : "viridis";
+    if (COLORMAP_LUTS[key]) return COLORMAP_LUTS[key];
+    const stops = COLORMAP_STOPS[key];
+    const lut = new Uint8Array(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      let s0 = stops[0];
+      let s1 = stops[stops.length - 1];
+      for (let k = 0; k < stops.length - 1; k++) {
+        if (t >= stops[k][0] && t <= stops[k + 1][0]) {
+          s0 = stops[k];
+          s1 = stops[k + 1];
+          break;
+        }
+      }
+      const f = s1[0] > s0[0] ? (t - s0[0]) / (s1[0] - s0[0]) : 0;
+      lut[i * 3] = Math.round(s0[1][0] + f * (s1[1][0] - s0[1][0]));
+      lut[i * 3 + 1] = Math.round(s0[1][1] + f * (s1[1][1] - s0[1][1]));
+      lut[i * 3 + 2] = Math.round(s0[1][2] + f * (s1[1][2] - s0[1][2]));
+    }
+    COLORMAP_LUTS[key] = lut;
+    return lut;
+  }
+
+  function hexToRgb(hex) {
+    const m = String(hex || "").match(/^#([0-9a-f]{6})$/i);
+    if (!m) return [13, 18, 26];
+    const n = parseInt(m[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
   function drawOverlay(ctx, w, h, pal, hoverX, selection) {
     if (selection && Math.abs(selection.x1 - selection.x0) > 2) {
       const sx = Math.min(selection.x0, selection.x1);
@@ -311,13 +474,12 @@ window.MishaRenderer = (function () {
   /* 4. Signal Track */
   function computeSignalBounds(trackCfg, trackData) {
     if (!trackData || trackData.error) return { min: 0, max: 1 };
-    const logScale = !!trackCfg.logScale;
-    const vals = trackData.values || [];
+    const vals = computeTransformedValues(trackData.values || [], trackCfg);
     let lo = Infinity;
     let hi = -Infinity;
     for (let i = 0; i < vals.length; i++) {
-      const tv = transformValue(vals[i], logScale);
-      if (tv === null) continue;
+      const tv = vals[i];
+      if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
       if (tv < lo) lo = tv;
       if (tv > hi) hi = tv;
     }
@@ -375,10 +537,12 @@ window.MishaRenderer = (function () {
 
     const starts = trackData.starts || [];
     const ends = trackData.ends || [];
-    const values = trackData.values || [];
+    const values = computeTransformedValues(trackData.values || [], trackCfg);
     const n = values.length;
     const span = Math.max(1, end - start);
     const logScale = !!trackCfg.logScale;
+    const smoothW = Math.max(0, Math.floor(Number(trackCfg.smoothWindow) || 0));
+    const zscore = !!trackCfg.zscore;
     const style = trackCfg.style || "bar";
     const posColor = trackCfg.color || "#38bdf8";
     const negColor = pal.negSignal;
@@ -396,8 +560,8 @@ window.MishaRenderer = (function () {
         colMin.fill(Infinity);
 
         for (let i = 0; i < n; i++) {
-          const tv = transformValue(values[i], logScale);
-          if (tv === null) continue;
+          const tv = values[i];
+          if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
           const x0 = Math.floor(((starts[i] - start) / span) * w);
           const x1 = Math.floor(((ends[i] - start) / span) * w);
           const pxStart = Math.max(0, Math.min(w - 1, x0));
@@ -453,8 +617,8 @@ window.MishaRenderer = (function () {
         }
       } else if (style === "bar") {
         for (let i = 0; i < n; i++) {
-          const tv = transformValue(values[i], logScale);
-          if (tv === null) continue;
+          const tv = values[i];
+          if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
           const x0 = ((starts[i] - start) / span) * w;
           const x1 = ((ends[i] - start) / span) * w;
           const bw = Math.max(1.2, x1 - x0 - (x1 - x0 > 3 ? 0.4 : 0));
@@ -495,8 +659,8 @@ window.MishaRenderer = (function () {
         };
 
         for (let i = 0; i < n; i++) {
-          const tv = transformValue(values[i], logScale);
-          if (tv === null) {
+          const tv = values[i];
+          if (tv === null || tv === undefined || !Number.isFinite(tv)) {
             flushSeg();
             continue;
           }
@@ -513,8 +677,8 @@ window.MishaRenderer = (function () {
         ctx.beginPath();
         let penDown = false;
         for (let i = 0; i < n; i++) {
-          const tv = transformValue(values[i], logScale);
-          if (tv === null) {
+          const tv = values[i];
+          if (tv === null || tv === undefined || !Number.isFinite(tv)) {
             penDown = false;
             continue;
           }
@@ -531,8 +695,8 @@ window.MishaRenderer = (function () {
         ctx.stroke();
       } else if (style === "points") {
         for (let i = 0; i < n; i++) {
-          const tv = transformValue(values[i], logScale);
-          if (tv === null) continue;
+          const tv = values[i];
+          if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
           const mid = (starts[i] + ends[i]) / 2;
           const x = ((mid - start) / span) * w;
           const y = Math.max(padTop, Math.min(padTop + plotH, toY(tv)));
@@ -544,8 +708,70 @@ window.MishaRenderer = (function () {
       }
     }
 
+    // Horizontal reference lines (misha.browser hlines)
+    const hlines = trackCfg.hlines;
+    if (Array.isArray(hlines) && hlines.length > 0) {
+      let finiteSorted = null;
+      const getFinite = () => {
+        if (finiteSorted !== null) return finiteSorted;
+        const arr = [];
+        for (let i = 0; i < n; i++) {
+          const v = values[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) arr.push(v);
+        }
+        arr.sort((a, b) => a - b);
+        finiteSorted = arr;
+        return arr;
+      };
+      ctx.save();
+      ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, monospace';
+      for (const hl of hlines) {
+        let yVal = null;
+        if (hl.y !== undefined && hl.y !== null && Number.isFinite(Number(hl.y))) {
+          yVal = Number(hl.y);
+        } else if (hl.stat) {
+          const fin = getFinite();
+          if (fin.length > 0) {
+            if (hl.stat === "mean") {
+              yVal = fin.reduce((a, b) => a + b, 0) / fin.length;
+            } else if (hl.stat === "median") {
+              yVal = fin[Math.floor(fin.length / 2)];
+            } else if (hl.stat === "quantile" || hl.stat === "quantile_global") {
+              const q = Math.max(0, Math.min(1, Number(hl.q ?? 0.95)));
+              yVal = fin[Math.min(fin.length - 1, Math.floor(q * (fin.length - 1)))];
+            }
+          }
+        }
+        if (yVal === null || yVal < yMin || yVal > yMax) continue;
+        const py = Math.round(toY(yVal)) + 0.5;
+        ctx.strokeStyle = hl.color || pal.textMuted;
+        ctx.lineWidth = 1.1;
+        const lt = hl.linetype || "dashed";
+        ctx.setLineDash(lt === "solid" ? [] : lt === "dotted" ? [2, 3] : [5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, py);
+        ctx.lineTo(w, py);
+        ctx.stroke();
+
+        const lbl = hl.label ? `${hl.label} (${formatVal(yVal)})` : formatVal(yVal);
+        const lw = ctx.measureText(lbl).width;
+        const ly = Math.max(2, Math.min(h - 14, py - 12));
+        ctx.setLineDash([]);
+        ctx.fillStyle = theme === "light" ? "rgba(255,255,255,0.84)" : "rgba(13,18,26,0.82)";
+        ctx.fillRect(w - lw - 10, ly, lw + 6, 12);
+        ctx.fillStyle = hl.color || pal.textMuted;
+        ctx.textBaseline = "top";
+        ctx.fillText(lbl, w - lw - 7, ly + 1);
+      }
+      ctx.restore();
+    }
+
     // Y-axis range label (top-left of canvas, classic IGV)
-    const scaleStr = `[${formatVal(yMin)} – ${formatVal(yMax)}]${logScale ? " log2" : ""}`;
+    const tags = [];
+    if (smoothW > 1) tags.push(`sm${smoothW}`);
+    if (logScale) tags.push("log2");
+    if (zscore) tags.push("z");
+    const scaleStr = `[${formatVal(yMin)} – ${formatVal(yMax)}]${tags.length ? " " + tags.join(" ") : ""}`;
     ctx.font = '10px ui-monospace, "SF Mono", Menlo, monospace';
     const tw = ctx.measureText(scaleStr).width;
     ctx.fillStyle = theme === "light" ? "rgba(255,255,255,0.82)" : "rgba(13,18,26,0.78)";
@@ -723,7 +949,7 @@ window.MishaRenderer = (function () {
 
     const items = ivData.items || [];
     const showLabels = items.length <= 160;
-    const labelOf = (it) => it.geneName || it.name || it.class || it.accession || "";
+    const labelOf = (it) => it.geneName || it.geneSymbol || it.name || it.kgID || it.class || it.accession || "";
     const { placed } = packLanes(items, start, span, w, showLabels ? labelOf : null);
 
     const laneH = showLabels ? 20 : 12;
@@ -987,17 +1213,371 @@ window.MishaRenderer = (function () {
     ctx.textAlign = "left";
   }
 
+  /* 9. Multi-Track Heatmap Row */
+  const HM_PAD_TOP = 3;
+  const HM_PAD_BOT = 3;
+
+  function transformHeatmapRows(rows, mode) {
+    const nRows = rows.length;
+    if (mode !== "log2" && mode !== "zscore") return rows;
+    const out = new Array(nRows);
+    for (let r = 0; r < nRows; r++) {
+      const src = rows[r] || [];
+      const n = src.length;
+      if (mode === "log2") {
+        const dst = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const v = src[i];
+          dst[i] = v === null || v === undefined || !Number.isFinite(v)
+            ? null
+            : Math.sign(v) * Math.log2(Math.abs(v) + 1);
+        }
+        out[r] = dst;
+      } else {
+        // Per-row z-score across viewport
+        let sum = 0;
+        let cnt = 0;
+        for (let i = 0; i < n; i++) {
+          const v = src[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            sum += v;
+            cnt++;
+          }
+        }
+        const mean = cnt > 0 ? sum / cnt : 0;
+        let sq = 0;
+        for (let i = 0; i < n; i++) {
+          const v = src[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            const d = v - mean;
+            sq += d * d;
+          }
+        }
+        const sd = cnt > 1 ? Math.sqrt(sq / cnt) : 0;
+        const dst = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const v = src[i];
+          if (v === null || v === undefined || !Number.isFinite(v)) dst[i] = null;
+          else dst[i] = sd > 1e-12 ? (v - mean) / sd : 0;
+        }
+        out[r] = dst;
+      }
+    }
+    return out;
+  }
+
+  function drawHeatmapTrack(canvas, start, end, trackCfg, trackData, theme, hoverX, hoverY, selection) {
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pal = getThemePalette(theme);
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!trackData) {
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    if (trackData.error) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = '11.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.fillText("Error: " + trackData.error, 10, h / 2);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    const rawRows = trackData.rows || [];
+    const rowNames = trackData.row_names || trackData.row_tracks || [];
+    const starts = trackData.starts || [];
+    const ends = trackData.ends || [];
+    const nRows = rawRows.length;
+    const nBins = starts.length;
+
+    if (nRows === 0 || nBins === 0) {
+      ctx.fillStyle = pal.textMuted;
+      ctx.font = '11px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.fillText(nRows === 0 ? "No tracks in heatmap" : "No bins in viewport", 10, h / 2);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    const transform = trackCfg.transform || "none";
+    const rows = transformHeatmapRows(rawRows, transform);
+    const scaleMode = trackCfg.scaleMode || "p98";
+    const cmapName = trackCfg.colormap || (transform === "zscore" ? "rdbu" : theme === "light" ? "whiteRed" : "viridis");
+    const lut = getColormapLut(cmapName);
+    const isDiverging = cmapName === "rdbu" || transform === "zscore";
+
+    // Compute bounds (global or per-row)
+    let globalLo = 0;
+    let globalHi = 1;
+    let rowBounds = null;
+
+    if (scaleMode === "fixed") {
+      globalLo = Number.isFinite(Number(trackCfg.yMin)) ? Number(trackCfg.yMin) : 0;
+      globalHi = Number.isFinite(Number(trackCfg.yMax)) ? Number(trackCfg.yMax) : 10;
+      if (globalHi <= globalLo) globalHi = globalLo + 1;
+    } else if (scaleMode === "row") {
+      rowBounds = new Array(nRows);
+      for (let r = 0; r < nRows; r++) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        const row = rows[r];
+        for (let i = 0; i < row.length; i++) {
+          const v = row[i];
+          if (v === null || v === undefined || !Number.isFinite(v)) continue;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        if (!Number.isFinite(lo)) {
+          lo = 0;
+          hi = 1;
+        } else if (isDiverging) {
+          const m = Math.max(Math.abs(lo), Math.abs(hi), 1e-6);
+          lo = -m;
+          hi = m;
+        } else {
+          if (lo > 0) lo = 0;
+          if (hi <= lo) hi = lo + 1;
+        }
+        rowBounds[r] = [lo, hi];
+      }
+    } else {
+      // "p98" (robust) or "auto" (min-max)
+      const all = [];
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let r = 0; r < nRows; r++) {
+        const row = rows[r];
+        for (let i = 0; i < row.length; i++) {
+          const v = row[i];
+          if (v === null || v === undefined || !Number.isFinite(v)) continue;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+          if (scaleMode === "p98") all.push(v);
+        }
+      }
+      if (!Number.isFinite(lo)) {
+        globalLo = 0;
+        globalHi = 1;
+      } else if (scaleMode === "p98" && all.length >= 10) {
+        all.sort((a, b) => a - b);
+        const p02 = all[Math.floor(all.length * 0.02)];
+        const p98 = all[Math.min(all.length - 1, Math.floor(all.length * 0.98))];
+        if (isDiverging) {
+          const m = Math.max(Math.abs(p02), Math.abs(p98), 1e-6);
+          globalLo = -m;
+          globalHi = m;
+        } else {
+          globalLo = p02 > 0 ? 0 : p02;
+          globalHi = p98 > globalLo ? p98 : (hi > globalLo ? hi : globalLo + 1);
+        }
+      } else {
+        if (isDiverging) {
+          const m = Math.max(Math.abs(lo), Math.abs(hi), 1e-6);
+          globalLo = -m;
+          globalHi = m;
+        } else {
+          globalLo = lo > 0 ? 0 : lo;
+          globalHi = hi > globalLo ? hi : globalLo + 1;
+        }
+      }
+    }
+
+    const padTop = HM_PAD_TOP;
+    const padBot = HM_PAD_BOT;
+    const plotH = Math.max(10, h - padTop - padBot);
+    const span = Math.max(1, end - start);
+    const imgW = Math.max(1, Math.floor(w));
+
+    // Precompute pixel-x span for each bin once across all rows
+    const binX0 = new Int32Array(nBins);
+    const binX1 = new Int32Array(nBins);
+    for (let i = 0; i < nBins; i++) {
+      const a = Math.floor(((starts[i] - start) / span) * imgW);
+      const b = Math.ceil(((ends[i] - start) / span) * imgW);
+      binX0[i] = Math.max(0, Math.min(imgW - 1, a));
+      binX1[i] = Math.max(binX0[i] + 1, Math.min(imgW, b));
+    }
+
+    // Rasterize (imgW x nRows) into ImageData and blit crisp scaled onto main canvas
+    const off = document.createElement("canvas");
+    off.width = imgW;
+    off.height = nRows;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(imgW, nRows);
+    const data = img.data;
+    const [bgR, bgG, bgB] = hexToRgb(pal.bg);
+    const colVal = new Float64Array(imgW);
+    const colHas = new Uint8Array(imgW);
+
+    for (let r = 0; r < nRows; r++) {
+      const row = rows[r];
+      const lo = rowBounds ? rowBounds[r][0] : globalLo;
+      const hi = rowBounds ? rowBounds[r][1] : globalHi;
+      const invRange = 1 / Math.max(1e-12, hi - lo);
+      colHas.fill(0);
+
+      for (let i = 0; i < nBins; i++) {
+        const v = row[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        const x0 = binX0[i];
+        const x1 = binX1[i];
+        for (let px = x0; px < x1; px++) {
+          if (!colHas[px] || (isDiverging ? Math.abs(v) > Math.abs(colVal[px]) : v > colVal[px])) {
+            colVal[px] = v;
+            colHas[px] = 1;
+          }
+        }
+      }
+
+      const rowOff = r * imgW * 4;
+      for (let px = 0; px < imgW; px++) {
+        const p = rowOff + px * 4;
+        if (!colHas[px]) {
+          data[p] = bgR;
+          data[p + 1] = bgG;
+          data[p + 2] = bgB;
+          data[p + 3] = 255;
+        } else {
+          const norm = Math.max(0, Math.min(1, (colVal[px] - lo) * invRange));
+          const li = Math.round(norm * 255) * 3;
+          data[p] = lut[li];
+          data[p + 1] = lut[li + 1];
+          data[p + 2] = lut[li + 2];
+          data[p + 3] = 255;
+        }
+      }
+    }
+    octx.putImageData(img, 0, 0);
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, 0, 0, imgW, nRows, 0, padTop, w, plotH);
+    ctx.restore();
+
+    const rowH = plotH / nRows;
+
+    // Subtle row dividers when rows are tall enough
+    if (rowH >= 10) {
+      ctx.strokeStyle = theme === "light" ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.07)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let r = 1; r < nRows; r++) {
+        const y = Math.round(padTop + r * rowH) + 0.5;
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+    }
+
+    // Highlight hovered row subtly
+    if (hoverY !== null && hoverY >= padTop && hoverY <= padTop + plotH) {
+      const hr = Math.min(nRows - 1, Math.max(0, Math.floor((hoverY - padTop) / rowH)));
+      const ry = padTop + hr * rowH;
+      ctx.strokeStyle = theme === "light" ? "rgba(15,23,42,0.7)" : "rgba(255,255,255,0.75)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, ry + 0.5, w - 1, Math.max(1, rowH - 1));
+    }
+
+    // Compact row labels along left edge when enabled and legible
+    const showLabels = trackCfg.showLabels !== false && rowH >= 9.5;
+    if (showLabels) {
+      const fontSize = Math.min(10.5, Math.max(8, Math.floor(rowH - 2)));
+      ctx.font = `600 ${fontSize}px ui-monospace, "SF Mono", Menlo, monospace`;
+      ctx.textBaseline = "middle";
+      const bgFill = theme === "light" ? "rgba(255,255,255,0.76)" : "rgba(13,18,26,0.72)";
+      for (let r = 0; r < nRows; r++) {
+        const lbl = String(rowNames[r] || "");
+        const shortLbl = lbl.length > 26 ? lbl.slice(0, 25) + "\u2026" : lbl;
+        const lw = ctx.measureText(shortLbl).width;
+        const ry = padTop + r * rowH;
+        ctx.fillStyle = bgFill;
+        ctx.fillRect(2, ry + 1, lw + 6, Math.max(8, rowH - 2));
+        ctx.fillStyle = pal.text;
+        ctx.fillText(shortLbl, 5, ry + rowH / 2);
+      }
+    }
+
+    // Colorbar legend pill in top-right corner
+    const barW = 54;
+    const barH = 7;
+    const tag = transform !== "none" ? ` ${transform}` : "";
+    const scaleTxt = scaleMode === "row"
+      ? `per-row${tag}`
+      : `[${formatVal(globalLo)}–${formatVal(globalHi)}]${tag}`;
+    ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, monospace';
+    const tw = ctx.measureText(scaleTxt).width;
+    const pillW = barW + tw + 16;
+    const px0 = Math.max(4, w - pillW - 5);
+    const py0 = 3;
+    ctx.fillStyle = theme === "light" ? "rgba(255,255,255,0.86)" : "rgba(13,18,26,0.82)";
+    ctx.fillRect(px0, py0, pillW, 15);
+    // Gradient bar
+    for (let gx = 0; gx < barW; gx++) {
+      const li = Math.round((gx / Math.max(1, barW - 1)) * 255) * 3;
+      ctx.fillStyle = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
+      ctx.fillRect(px0 + 5 + gx, py0 + 4, 1, barH);
+    }
+    ctx.fillStyle = pal.textMuted;
+    ctx.textBaseline = "top";
+    ctx.fillText(scaleTxt, px0 + 10 + barW, py0 + 3);
+
+    drawOverlay(ctx, w, h, pal, hoverX, selection);
+  }
+
+  function hitTestHeatmap(trackData, coord, y, canvasH) {
+    if (!trackData || !trackData.starts || trackData.starts.length === 0) return null;
+    const rows = trackData.rows || [];
+    const nRows = rows.length;
+    if (nRows === 0) return null;
+    const plotH = Math.max(10, canvasH - HM_PAD_TOP - HM_PAD_BOT);
+    if (y < HM_PAD_TOP || y > HM_PAD_TOP + plotH) return null;
+    const rowIdx = Math.min(nRows - 1, Math.max(0, Math.floor(((y - HM_PAD_TOP) / plotH) * nRows)));
+
+    const starts = trackData.starts;
+    const ends = trackData.ends;
+    let lo = 0;
+    let hi = starts.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] <= coord) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (ans < 0 || coord > ends[ans]) return null;
+    const rowNames = trackData.row_names || trackData.row_tracks || [];
+    const rowTracks = trackData.row_tracks || rowNames;
+    return {
+      rowIndex: rowIdx,
+      nRows,
+      rowName: rowNames[rowIdx] || `row_${rowIdx + 1}`,
+      trackName: rowTracks[rowIdx] || "",
+      start: starts[ans],
+      end: ends[ans],
+      value: rows[rowIdx]?.[ans] ?? null,
+    };
+  }
+
   return {
     formatBp,
     formatCoord,
     formatVal,
     transformValue,
+    computeTransformedValues,
     computeSignalBounds,
     drawIdeogram,
     drawRuler,
     drawSequence,
     drawSignalTrack,
     hitTestSignal,
+    drawHeatmapTrack,
+    hitTestHeatmap,
     drawGeneTrack,
     drawIntervalTrack,
     drawPssmHitsTrack,
