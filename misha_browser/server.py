@@ -399,7 +399,7 @@ def create_app(
         # index.html with a stale cached app.js / renderer.js / styles.css.
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         for asset in ("styles.css", "renderer.js", "app.js"):
-            html = html.replace(f"/static/{asset}", f"/static/{asset}?v={_asset_version(asset)}")
+            html = html.replace(f"static/{asset}", f"static/{asset}?v={_asset_version(asset)}")
         return HTMLResponse(
             content=html,
             headers={"Cache-Control": "no-store"},
