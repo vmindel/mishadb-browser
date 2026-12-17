@@ -1,0 +1,766 @@
+"""End-to-end tests for live ML model virtual tracks and in-silico sequence edits.
+
+Tests real ``pymisha >= 0.31`` model virtual tracks (``gvtrack_create(..., head=..., edits=...)``)
+using a deterministic pure-NumPy sequence model (no PyTorch checkpoint download required), plus
+``CutHeadV4`` head introspection, directory discovery, security guards, CLI parsing, and YAML export.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pymisha as pm
+
+from misha_browser.cli import parse_args
+from misha_browser.models import (
+    _patch_cuthead_v080_runner,
+    inspect_cuthead_heads,
+    load_model_from_python_spec,
+    parse_cli_alias_path,
+)
+from misha_browser.server import create_app
+from misha_browser.yaml_interop import export_misha_browser_yaml
+
+
+class ToySeqModel:
+    """Pure-NumPy model conforming to pymisha >= 0.31's sequence model protocol.
+
+    Takes 128 bp windows (codes 0..3 = A,C,G,T; 4 = N) and predicts the central 64 bp
+    in 4 bins of 16 bp for three heads: ``gc`` (GC fraction), ``at`` (AT fraction),
+    and ``mean_gc`` (scalar one-value-per-window broadcast).
+    """
+
+    def __init__(self, cache_key: str | None = "toy_seq_v1"):
+        self.seq_len = 128
+        self.bin_size = 16
+        self.out_window = 4
+        self.stride = 64
+        self.batch_size = 16
+        self.track_names = ["gc", "at", "mean_gc"]
+        self.cache_key = cache_key
+        self.rc_average = False
+        self.device = "cpu"
+        self.n_forward_passes = 0
+        self.n_windows_scored = 0
+        self.last_heads: list[str] | None = None
+
+    def reset_stats(self) -> None:
+        self.n_forward_passes = 0
+        self.n_windows_scored = 0
+
+    def score(self, codes: np.ndarray, heads: list[str] | None = None) -> dict[str, np.ndarray]:
+        arr = np.asarray(codes)
+        n = arr.shape[0]
+        # Ignore pymisha's single-window all-N geometry probe in user-facing stats
+        is_probe = n == 1 and bool(np.all(arr == 4))
+        if not is_probe:
+            self.n_forward_passes += 1
+            self.n_windows_scored += n
+        want = list(self.track_names) if heads is None else list(heads)
+        self.last_heads = want
+
+        mid = arr[:, 32:96].reshape(n, 4, 16)
+        out: dict[str, np.ndarray] = {}
+        if "gc" in want:
+            out["gc"] = ((mid == 1) | (mid == 2)).mean(axis=2).astype(np.float32)
+        if "at" in want:
+            out["at"] = ((mid == 0) | (mid == 3)).mean(axis=2).astype(np.float32)
+        if "mean_gc" in want:
+            out["mean_gc"] = ((mid == 1) | (mid == 2)).mean(axis=(1, 2)).astype(np.float32)
+        return out
+
+
+def _build_ml_db(db_dir: Path) -> Path:
+    """Create a real synthetic pymisha DB with varied GC content along chr1."""
+    (db_dir / "tracks").mkdir(parents=True, exist_ok=True)
+    (db_dir / "seq").mkdir(parents=True, exist_ok=True)
+    (db_dir / "chrom_sizes.txt").write_text("chr1\t4096\n", encoding="utf-8")
+
+    # Region 0..1024: pure AT; 1024..2048: pure GC; 2048..4096: ACGT alternating (50% GC)
+    seq_bytes = (b"AT" * 512) + (b"GC" * 512) + (b"ACGT" * 512)
+    assert len(seq_bytes) == 4096
+    (db_dir / "seq" / "chr1.seq").write_bytes(seq_bytes)
+    (db_dir / "genome_info.yaml").write_text("name: ml_test\n", encoding="utf-8")
+
+    pm.CONFIG["multitasking"] = False
+    pm.gsetroot(str(db_dir))
+
+    starts = np.arange(0, 4096, 64, dtype=np.int64)
+    ivs = pd.DataFrame({"chrom": ["chr1"] * len(starts), "start": starts, "end": starts + 64})
+    vals = np.linspace(0.0, 10.0, len(starts), dtype=np.float64)
+    pm.gtrack_create_dense("obs.signal", "Observed dense signal", ivs, vals, 64, 0.0)
+    return db_dir
+
+
+async def _req(
+    app: Any,
+    method: str,
+    path: str,
+    *,
+    body_json: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    raw_body = json.dumps(body_json).encode("utf-8") if body_json is not None else b""
+    headers = [(b"host", b"127.0.0.1")]
+    if body_json is not None:
+        headers.append((b"content-type", b"application/json"))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8765),
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status = 500
+    chunks: list[bytes] = []
+
+    async def send(msg):
+        nonlocal status
+        if msg["type"] == "http.response.start":
+            status = msg["status"]
+        elif msg["type"] == "http.response.body":
+            chunks.append(msg.get("body", b""))
+
+    await app(scope, receive, send)
+    raw = b"".join(chunks)
+    return status, json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def test_model_vtracks_signals_caching_and_heatmaps(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_cache_test_1")
+    app = create_app(db_dir, initial_models={"toy": model})
+    try:
+        pm.gvtrack_cache_clear()
+
+        # 1. /api/meta advertises ML capabilities and the loaded model
+        st, meta = asyncio.run(_req(app, "GET", "/api/meta"))
+        assert st == 200
+        assert meta["ml"]["supports_model_vtracks"] is True
+        assert len(meta["models"]) == 1
+        assert meta["models"][0]["alias"] == "toy"
+        assert [h["name"] for h in meta["models"][0]["heads"]] == ["gc", "at", "mean_gc"]
+
+        # 2. Register gc and at heads as pymisha virtual tracks
+        st, reg = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"heads": ["gc", "at"], "func": "avg"})
+        )
+        assert st == 200
+        assert [c["name"] for c in reg["created"]] == ["toy_gc", "toy_at"]
+
+        # 3. Query model tracks + live expression + heatmap in ONE /api/signals call
+        # Span 960..1152 crosses the AT (0..1024) -> GC (1024..2048) boundary!
+        st, sig = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 960,
+                    "end": 1152,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "m_gc", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16},
+                        {"id": "m_at", "kind": "model", "model_alias": "toy", "head": "at", "binsize": 16},
+                        {"id": "e_diff", "kind": "expr", "expr": "toy_gc - toy_at", "binsize": 16},
+                        {"id": "hm_ml", "kind": "heatmap", "tracks": ["toy_gc", "toy_at"], "binsize": 16},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        by_id = {t["id"]: t for t in sig["tracks"]}
+
+        # Verify exact sequence predictions across AT -> GC transition
+        gc_vals = by_id["m_gc"]["values"]
+        at_vals = by_id["m_at"]["values"]
+        diff_vals = by_id["e_diff"]["values"]
+        assert len(gc_vals) == 12  # (1152 - 960) / 16
+        # First 4 bins [960..1024) are pure AT => gc=0, at=1, diff=-1
+        assert gc_vals[:4] == [0.0, 0.0, 0.0, 0.0]
+        assert at_vals[:4] == [1.0, 1.0, 1.0, 1.0]
+        assert diff_vals[:4] == [-1.0, -1.0, -1.0, -1.0]
+        # Remaining 8 bins [1024..1152) are pure GC => gc=1, at=0, diff=+1
+        assert gc_vals[4:] == [1.0] * 8
+        assert at_vals[4:] == [0.0] * 8
+        assert diff_vals[4:] == [1.0] * 8
+
+        # Heatmap contains both rows cleanly
+        assert by_id["hm_ml"]["mode"] == "heatmap"
+        assert by_id["hm_ml"]["row_tracks"] == ["toy_gc", "toy_at"]
+        assert by_id["hm_ml"]["rows"][0] == gc_vals
+        assert by_id["hm_ml"]["rows"][1] == at_vals
+
+        # Shared forward pass: all 4 tracks used ONE single forward pass!
+        passes_first = model.n_forward_passes
+        assert passes_first == 1
+        assert sig["model_stats"]["toy"]["n_forward_passes"] == 1
+
+        # 4. Re-querying the same region hits pymisha's cache_key cache => ZERO new forward passes!
+        st, sig2 = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 976,
+                    "end": 1136,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "m_gc", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        assert model.n_forward_passes == passes_first
+
+        # 5. Clearing cache forces a fresh forward pass
+        st, clr = asyncio.run(
+            _req(app, "POST", "/api/models/cache/clear", body_json={"reset_stats": True})
+        )
+        assert st == 200
+        assert clr["cleared"] is True
+        assert model.n_forward_passes == 0
+        st, _ = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 976,
+                    "end": 1136,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "m_gc", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        assert model.n_forward_passes == 1
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_window_budget_guard_prevents_large_inference(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_budget_test")
+    app = create_app(db_dir, initial_models={"toy": model}, max_model_windows=3)
+    try:
+        pm.gvtrack_cache_clear()
+        st, _ = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg"})
+        )
+        assert st == 200
+
+        # Span 0..2000 with out_span=64, stride=64 needs ~33 windows (> max_model_windows=3)
+        st, sig = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 0,
+                    "end": 2000,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "disk", "kind": "track", "track": "obs.signal", "binsize": 64},
+                        {"id": "m1", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16},
+                        {"id": "e1", "kind": "expr", "expr": "toy_gc * 2", "binsize": 16},
+                        {"id": "h1", "kind": "heatmap", "tracks": ["toy_gc", "obs.signal"], "binsize": 64},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        by_id = {t["id"]: t for t in sig["tracks"]}
+        # Disk track succeeds normally
+        assert by_id["disk"]["mode"] == "binned"
+        # All three model-dependent tracks return zoom_in without running inference
+        for tid in ("m1", "e1", "h1"):
+            assert by_id[tid]["mode"] == "zoom_in"
+            assert by_id[tid]["zoom_required"] is True
+            assert by_id[tid]["needed_windows"] > 3
+            assert by_id[tid]["max_windows"] == 3
+        assert model.n_forward_passes == 0
+
+        # Raising the window limit via /api/models/settings allows the query
+        st, upd = asyncio.run(_req(app, "POST", "/api/models/settings", body_json={"max_model_windows": 64}))
+        assert st == 200
+        assert upd["max_model_windows"] == 64
+        st, sig2 = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 0,
+                    "end": 2000,
+                    "width_px": 1000,
+                    "tracks": [{"id": "m1", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 64}],
+                },
+            )
+        )
+        assert st == 200
+        assert sig2["tracks"][0]["mode"] == "binned"
+        assert model.n_forward_passes >= 1
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_in_silico_sequence_edits_end_to_end(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_edit_test")
+    app = create_app(db_dir, initial_models={"toy": model})
+    try:
+        pm.gvtrack_cache_clear()
+        # 1. Implant pure AAAA over a pure-GC bin [1088, 1104) (16 bp)
+        st, ed_res = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/edits",
+                body_json={
+                    "name": "ko_gc_bin",
+                    "anchor": "center",
+                    "ops": [{"op": "implant", "chrom": "chr1", "start": 1088, "end": 1104, "seq": "A" * 16}],
+                },
+            )
+        )
+        assert st == 200
+        ed_id = ed_res["edit"]["id"]
+        assert ed_res["edit"]["ops"][0]["ref_seq"] == "GC" * 8
+        assert ed_res["edit"]["ops"][0]["alt_seq"] == "A" * 16
+
+        # Register WT and KO vtracks
+        st, wt_reg = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg"})
+        )
+        assert st == 200
+        st, ko_reg = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg", "edit_id": ed_id})
+        )
+        assert st == 200
+        wt_name = wt_reg["created"][0]["name"]
+        ko_name = ko_reg["created"][0]["name"]
+
+        # Extract WT, KO, and Delta in one batched pass
+        st, sig = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1024,
+                    "end": 1152,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "wt", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16},
+                        {"id": "ko", "kind": "model", "model_alias": "toy", "head": "gc", "edit_id": ed_id, "binsize": 16},
+                        {"id": "delta", "kind": "expr", "expr": f"{ko_name} - {wt_name}", "binsize": 16},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        by_id = {t["id"]: t for t in sig["tracks"]}
+        # 8 bins across [1024..1152): bin index 4 is [1088..1104)
+        assert by_id["wt"]["values"] == [1.0] * 8
+        expected_ko = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]
+        expected_delta = [0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]
+        assert by_id["ko"]["values"] == expected_ko
+        assert by_id["delta"]["values"] == expected_delta
+
+        # 2. Test shuffle (no torch needed!), delete, insert, and revcomp creation
+        for op_payload in (
+            {"op": "shuffle", "chrom": "chr1", "start": 2048, "end": 2080, "k": 2, "seed": 7},
+            {"op": "delete", "chrom": "chr1", "start": 2100, "end": 2116},
+            {"op": "insert", "chrom": "chr1", "start": 2150, "seq": "GGGGCCCC"},
+            {"op": "revcomp", "chrom": "chr1", "start": 2200, "end": 2220},
+        ):
+            st, r = asyncio.run(
+                _req(app, "POST", "/api/edits", body_json={"name": op_payload["op"], "anchor": "center", "ops": [op_payload]})
+            )
+            assert st == 200, f"Edit {op_payload['op']} failed: {r}"
+
+        # 3. Overlapping edits are rejected cleanly
+        st, _ = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/edits",
+                body_json={
+                    "name": "bad_overlap",
+                    "ops": [
+                        {"op": "delete", "chrom": "chr1", "start": 100, "end": 120},
+                        {"op": "delete", "chrom": "chr1", "start": 110, "end": 130},
+                    ],
+                },
+            )
+        )
+        assert st == 400
+
+        # 4. Deleting an edit also removes its edited model vtracks
+        st, del_res = asyncio.run(_req(app, "DELETE", f"/api/edits/{ed_id}"))
+        assert st == 200
+        assert all(v["edit_id"] != ed_id for v in del_res["model_vtracks"])
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_model_update_unload_and_worker_isolation(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_update_test")
+    app = create_app(db_dir, initial_models={"toy": model})
+    try:
+        st, _ = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg"})
+        )
+        assert st == 200
+
+        # PATCH stride works; invalid stride is rejected
+        st, upd = asyncio.run(_req(app, "PATCH", "/api/models/toy", body_json={"stride": 32, "batch_size": 8}))
+        assert st == 200
+        assert upd["model"]["stride"] == 32
+        assert upd["model"]["batch_size"] == 8
+
+        st, _ = asyncio.run(_req(app, "PATCH", "/api/models/toy", body_json={"stride": 17}))
+        assert st == 400
+
+        # Whole-genome quantile/screen on model vtrack is rejected cleanly
+        st, _ = asyncio.run(
+            _req(app, "POST", "/api/quantile", body_json={"expr": "toy_gc", "percentile": 0.9, "chrom": None})
+        )
+        assert st == 400
+        st, _ = asyncio.run(
+            _req(app, "POST", "/api/screen", body_json={"expr": "toy_gc > 0.5", "chrom": None, "iterator": 16})
+        )
+        assert st == 400
+
+        # Bounded single-chrom quantile on model vtrack runs in-process and succeeds
+        st, q_res = asyncio.run(
+            _req(app, "POST", "/api/quantile", body_json={"expr": "toy_gc", "percentile": 0.9, "chrom": "chr1", "iterator": 64})
+        )
+        assert st == 200
+        assert q_res["value"] is not None and q_res["value"] >= 0.5
+
+        # Regular DB track gscreen in spawned worker process is completely unaffected by loaded ML models
+        st, scr = asyncio.run(
+            _req(app, "POST", "/api/screen", body_json={"expr": "obs.signal > 8.0", "chrom": "chr1", "iterator": 64})
+        )
+        assert st == 200
+        assert scr["total"] > 0
+
+        # Unload model cleanly removes vtracks
+        st, unl = asyncio.run(_req(app, "DELETE", "/api/models/toy"))
+        assert st == 200
+        assert unl["models"] == []
+        assert unl["model_vtracks"] == []
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_discover_security_cli_loader_and_yaml_export(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+
+    # Build a fake run-root directory with 2 CutHeadV4 runs + 1 Cherimoya .torch file
+    models_root = tmp_path / "models_root"
+    (models_root / "AR_WT" / "model").mkdir(parents=True)
+    (models_root / "AR_WT" / "model" / "AR_WT.best.pt").write_bytes(b"fake")
+    (models_root / "AR_DBD" / "model").mkdir(parents=True)
+    (models_root / "AR_DBD" / "model" / "best.pt").write_bytes(b"fake")
+    (models_root / "klf5_pooled.torch").write_bytes(b"fake")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    # 1. Discovery within models_root works; outside models_root returns 403
+    app_scoped = create_app(db_dir, allow_runtime_model_load=True, models_root=models_root)
+    try:
+        st, disc = asyncio.run(_req(app_scoped, "POST", "/api/models/discover", body_json={"path": str(models_root)}))
+        assert st == 200
+        assert [r["name"] for r in disc["cuthead_runs"]] == ["AR_DBD", "AR_WT"]
+        assert [c["name"] for c in disc["cherimoya_checkpoints"]] == ["klf5_pooled"]
+
+        st, _ = asyncio.run(_req(app_scoped, "POST", "/api/models/discover", body_json={"path": str(outside_dir)}))
+        assert st == 403
+    finally:
+        app_scoped.state.engine.shutdown()
+
+    # 2. Non-loopback default (allow_runtime_model_load=False) blocks runtime loads with 403
+    app_locked = create_app(db_dir, allow_runtime_model_load=False)
+    try:
+        st, _ = asyncio.run(
+            _req(app_locked, "POST", "/api/models/load", body_json={"adapter": "cuthead", "path": str(models_root)})
+        )
+        assert st == 403
+    finally:
+        app_locked.state.engine.shutdown()
+
+    # 3. CLI parsing & Python factory loader
+    ns = parse_args([
+        "--db", str(db_dir),
+        "--cuthead", "wt=/tmp/wt.best.pt",
+        "--cuthead-runs", "/tmp/ladder",
+        "--cherimoya", "ch=/tmp/ch.torch",
+        "--device", "mps",
+        "--amp", "none",
+        "--model-batch-size", "16",
+        "--model-max-windows", "64",
+        "--no-rc-average",
+    ])
+    assert ns.cuthead == ["wt=/tmp/wt.best.pt"]
+    assert ns.cuthead_runs == ["/tmp/ladder"]
+    assert ns.cherimoya == ["ch=/tmp/ch.torch"]
+    assert ns.device == "mps"
+    assert ns.model_batch_size == 16
+    assert ns.model_max_windows == 64
+    assert ns.no_rc_average is True
+    assert parse_cli_alias_path("wt=/a/b/wt.best.pt") == ("wt", "/a/b/wt.best.pt")
+    assert parse_cli_alias_path("/a/b/wt.best.pt") == (None, "/a/b/wt.best.pt")
+
+    loader_py = tmp_path / "my_loader.py"
+    loader_py.write_text(
+        "import numpy as np\n"
+        "class M:\n"
+        "    seq_len, bin_size, track_names = 64, 16, ['h0']\n"
+        "    def score(self, codes):\n"
+        "        return np.zeros((len(codes), 2, 1), dtype=np.float32)\n"
+        "def make():\n"
+        "    return M()\n",
+        encoding="utf-8",
+    )
+    alias, loaded_obj = load_model_from_python_spec(f"custom_m={loader_py}:make")
+    assert alias == "custom_m"
+    assert loaded_obj.seq_len == 64
+
+    # 4. Static CutHeadV4 head introspection (multiscale + bank + legacy batch bias_center)
+    fake_runner = SimpleNamespace(
+        _has_bank=True,
+        _K=4,
+        _is_multiscale=True,
+        _has_pillar_strand=True,
+        _requires_bias_center=True,
+    )
+    heads = inspect_cuthead_heads(fake_runner)
+    head_map = {h["name"]: h for h in heads}
+    assert head_map["G_tether_tilde"]["dna_only"] is True
+    assert head_map["G_tether_tilde"]["disabled_reason"] is None
+    assert head_map["G"]["dna_only"] is False
+    assert head_map["occ_dna:3"]["group"] == "bank"
+    assert head_map["log_beta_L"]["disabled_reason"] is not None
+    assert head_map["log_beta_L_raw"]["disabled_reason"] is None
+
+    # 5. YAML export cleanly omits live model tracks with an explanatory comment
+    yaml_out = export_misha_browser_yaml(
+        {
+            "locus": {"chrom": "chr1", "start": 0, "end": 1000},
+            "tracks": [
+                {"kind": "track", "track": "obs.signal", "label": "obs"},
+                {"kind": "model", "modelAlias": "toy", "head": "gc", "label": "toy:gc"},
+            ],
+            "vtracks": [],
+        },
+        db_path=str(db_dir),
+        genome="ml_test",
+    )
+    assert "live ML model virtual track(s) were omitted" in yaml_out
+    assert "obs.signal" in yaml_out
+
+
+def test_index_html_and_reload_preserve_models(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_reload_test")
+    app = create_app(db_dir, initial_models={"toy": model})
+    try:
+        async def _get_text(path: str) -> tuple[int, str]:
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": [(b"host", b"127.0.0.1")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8765),
+            }
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.disconnect"}
+
+            status = 500
+            chunks: list[bytes] = []
+
+            async def send(msg):
+                nonlocal status
+                if msg["type"] == "http.response.start":
+                    status = msg["status"]
+                elif msg["type"] == "http.response.body":
+                    chunks.append(msg.get("body", b""))
+
+            await app(scope, receive, send)
+            return status, b"".join(chunks).decode("utf-8")
+
+        st, html = asyncio.run(_get_text("/"))
+        assert st == 200
+        assert "btn-open-model" in html
+        assert "panel-models" in html
+        assert "model-modal" in html
+        assert "/static/app.js?v=" in html
+        assert "/static/renderer.js?v=" in html
+        assert "/static/styles.css?v=" in html
+
+        # Register a model vtrack, reload DB, and confirm model + vtrack still score cleanly
+        st, reg = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg"})
+        )
+        assert st == 200
+        st, rel = asyncio.run(_req(app, "POST", "/api/reload"))
+        assert st == 200
+        assert any(m["alias"] == "toy" for m in rel["models"])
+        assert len(rel["model_vtracks"]) == 1
+
+        st, sig = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1024,
+                    "end": 1152,
+                    "width_px": 1000,
+                    "tracks": [{"id": "m1", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16}],
+                },
+            )
+        )
+        assert st == 200
+        assert sig["tracks"][0]["values"] == [1.0] * 8
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_temp_model_vtracks_cleanup_rc_cache_stride_and_v080_clone(tmp_path: Path):
+    import copy
+    from dataclasses import dataclass
+
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = ToySeqModel(cache_key="toy_cleanup_rc_test")
+    app = create_app(db_dir, initial_models={"toy": model})
+    try:
+        pm.gvtrack_cache_clear()
+        st, _ = asyncio.run(
+            _req(app, "POST", "/api/models/toy/vtracks", body_json={"head": "gc", "func": "avg"})
+        )
+        assert st == 200
+
+        # 1. Non-default func/shift creates temp _mb_q_* model vtrack, which must be cleaned up immediately.
+        #    Invalid stride returns per-track error without failing sibling tracks.
+        st, sig = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1024,
+                    "end": 1152,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "m_tmp", "kind": "model", "model_alias": "toy", "head": "gc", "func": "max", "sshift": -16, "binsize": 16},
+                        {"id": "m_bad_stride", "kind": "model", "model_alias": "toy", "head": "gc", "stride": 17, "binsize": 16},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        by_id = {t["id"]: t for t in sig["tracks"]}
+        assert by_id["m_tmp"]["mode"] == "binned"
+        assert "error" in by_id["m_bad_stride"] and "stride=17" in by_id["m_bad_stride"]["error"]
+        assert not any(v.startswith("_mb_q_") for v in pm.gvtrack_ls())
+
+        # 2. Toggling rc_average clears pymisha's session cache so predictions re-run.
+        passes_before = model.n_forward_passes
+        st, _ = asyncio.run(_req(app, "PATCH", "/api/models/toy", body_json={"rc_average": True}))
+        assert st == 200
+        st, _ = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/signals",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1024,
+                    "end": 1152,
+                    "width_px": 1000,
+                    "tracks": [{"id": "m1", "kind": "model", "model_alias": "toy", "head": "gc", "binsize": 16}],
+                },
+            )
+        )
+        assert st == 200
+        assert model.n_forward_passes > passes_before
+    finally:
+        app.state.engine.shutdown()
+
+    # 3. _patch_cuthead_v080_runner stays bound to the cloned instance even when _with_cond uses copy.copy()
+    @dataclass
+    class _FakeBase:
+        O: np.ndarray
+        P_nuc: np.ndarray
+        h_nuc: np.ndarray
+
+    class _FakeV080Runner:
+        def __init__(self, cond: int = 0):
+            self.cond = cond
+
+        def _forward_from_base(self, x_t, base, heads):
+            return {"O": base.O, "cond_seen": self.cond}
+
+        def _with_cond(self, new_cond: int):
+            cloned = copy.copy(self)
+            cloned.cond = new_cond
+            return cloned
+
+    r0 = _patch_cuthead_v080_runner(_FakeV080Runner(cond=0))
+    r1 = r0._with_cond(1)
+    # 3D (B=1, n_cond=2, L=4): cond 0 has 1.0, cond 1 has 2.0
+    o3d = np.stack([np.full((1, 4), 1.0), np.full((1, 4), 2.0)], axis=1)
+    base = _FakeBase(O=o3d, P_nuc=o3d * 0.5, h_nuc=o3d * 0.25)
+    out0 = r0._forward_from_base(None, base, ["O"])
+    out1 = r1._forward_from_base(None, base, ["O"])
+    assert out0["cond_seen"] == 0 and np.all(out0["O"] == 1.0)
+    assert out1["cond_seen"] == 1 and np.all(out1["O"] == 2.0)

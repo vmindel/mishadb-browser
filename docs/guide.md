@@ -77,13 +77,61 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ---
 
-## 6. REST API Overview
+## 6. Live ML Model Virtual Tracks & In-Silico Perturbations
+
+With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), the **Models** sidebar tab turns trained PyTorch sequence models into live virtual tracks:
+
+- **Supported loaders**:
+  - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs`. Exposes grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
+  - **`Cherimoya`** (`--cherimoya [alias=]PATH`): `.torch` checkpoints (`profile_counts`, `profile_prob`, `profile`, `count`) loaded via safe `weights_only=True` by default (`--allow-unsafe-pickle` for trusted legacy `0.2.0` checkpoints).
+  - **Custom models** (`--model-loader [alias=]file.py:factory`): CLI-only hook accepting any object implementing `pymisha`'s model protocol (`seq_len`, `bin_size`, `track_names`, `score(codes)`).
+- **Performance & responsiveness safeguards**:
+  - **Session caching**: `ModelRunner.cache_key` caches scored windows on `pymisha`'s chromosome-origin grid, so panning within cached tiles and zooming in/out requires zero re-inference (`Clear cache` calls `pm.gvtrack_cache_clear()`).
+  - **Shared forward passes**: Plotting multiple heads from one checkpoint (or comparing a shared head across constructs in a heatmap) runs one forward pass per window.
+  - **Decoupled fetching**: Fast C++ disk tracks render immediately while live ML tracks run in a debounced, separately-cancellable fetch (`X-View-Client: <id>:ml`).
+  - **Window budget guard**: Viewports needing more than `--model-max-windows` (default `128`, editable live in the Models tab) display a clickable *"Zoom in to run live model"* banner instead of stalling the server.
+  - **CUDA batch sizing**: Defaults to `--model-batch-size 32` so `CutHeadV4Runner` / `CherimoyaRunner` (`pad_batch=True` on CUDA) keeps single-shape Triton compilation without padding small viewports to 128 windows.
+- **Interactive In-Silico Perturbations (`edits=`)**:
+  - Click **+ Perturb** (or **`Alt+Click` any motif hit** in a Motif Hits track) to create a `shuffle` (deterministic k-mer-preserving via `pm.gseq_shuffle`), `delete`, `implant`, `insert`, or `revcomp` edit.
+  - Automatically registers paired WT and Edited model vtracks (`pm.gvtrack_create(..., edits=..., anchor=...)`), plots them group-autoscaled together alongside a live `edited - wt` **Delta** track, and highlights the edited coordinates across the ruler and tracks.
+
+---
+
+## 7. 2D Fragment Cut-End & V-Plot Tracks (`pyvplot`)
+
+When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you can plot 2D paired-end fragment cut-end and V-plot tracks directly from `.frags.npz` `FragmentStore` files alongside your Misha DB tracks:
+
+- **Loading**: Pass `--frags [alias=]path.frags.npz` or `--frags-dir DIR` on startup, or click **`+ 2D Frags`** in the top bar / Tracks sidebar to scan a directory and load stores at runtime.
+- **Independent lock & zero DB changes**: Fragment queries run under a dedicated `_frag_lock` via `np.searchsorted` on sorted `int32` coordinate arrays, so they never block `pymisha` C++ queries and require no Misha DB writes. Chromosome names are matched across exact, case-insensitive, and `chr`-prefixed/stripped aliases.
+- **Visual modes**:
+  - **Cut ends (`L/R cuts`, `Left only`, `Right only`)**: Left cut-ends (`start`) in red, right cut-ends (`end`) in blue, Y-axis = fragment length (`20–300 bp` default; presets `20–150`, `20–300`, `20–500` in the track `⚙` popover).
+  - **Midpoints**: Fragment midpoints vs. fragment length.
+  - **Auto / Dots / Density**: Exact count-weighted scatter dots (`1 - (1 - α)^c` with multi-count pillars drawn on top) when zoomed in; automatically switches to a dual-channel 2D density grid on wide viewports (`> 50 kb`, or saturated scatter windows `> 12 kb`).
+- **Snippet & Shareable URLs**: **Copy `pymisha` Python snippet** emits `pv.FragmentStore.load(...).locus_vplot(...)` lines for active 2D fragment tracks, and **Share** URLs preserve fragment track settings (`fragAlias`, `feature`, length range, render mode, dot size/opacity).
+
+---
+
+## 8. REST API Overview
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, PSSMs |
+| `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, ML models/edits, 2D fragment stores, PSSMs |
 | `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
-| `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, and `heatmap` tracks |
+| `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, `heatmap`, and `model` tracks |
+| `GET /api/models` | List ML capabilities, loaded models, model vtracks, and active sequence edits |
+| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs and `Cherimoya` `.torch` files |
+| `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, or `Cherimoya` checkpoint |
+| `PATCH /api/models/{alias}` | Update `stride`, `rc_average`, `batch_size`, `cond`, or `track_idx` without reloading weights |
+| `DELETE /api/models/{alias}` | Unload model and remove its registered virtual tracks |
+| `POST /api/models/{alias}/vtracks` | Register one or more heads (optionally with `edit_id`) as `pymisha` virtual tracks |
+| `POST /api/models/cache/clear` | Clear `pymisha`'s session cache (`pm.gvtrack_cache_clear()`) |
+| `POST /api/models/settings` | Update live `max_model_windows` viewport limit |
+| `GET/POST/DELETE /api/edits` | List, create/update, or delete in-silico sequence edit sets |
+| `GET /api/fragments` | List `pyvplot` capabilities and loaded 2D fragment stores |
+| `POST /api/fragments/discover` | Scan a directory for `.frags.npz` fragment stores |
+| `POST /api/fragments/load` | Load one or more `.frags.npz` fragment stores |
+| `DELETE /api/fragments/{alias}` | Unload a 2D fragment store from memory |
+| `POST /api/fragments/query` | Query one or more 2D fragment tracks (scatter or 2D density grid) for the viewport |
 | `POST /api/config/export-yaml` | Export current browser session as a `tanaylab/misha.browser` YAML config |
 | `POST /api/config/import-yaml` | Parse a `tanaylab/misha.browser` YAML config into a browser session |
 | `GET /api/sequence` | Reference DNA sequence (`≤ 50 kb`) |
@@ -99,7 +147,7 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ---
 
-## 7. Design Notes (pymisha Safety & Responsiveness)
+## 9. Design Notes (pymisha Safety & Responsiveness)
 
 - `pm.CONFIG["multitasking"] = False` is set inside the web server and all interactive `pymisha` calls are serialized via an `RLock` to prevent fork deadlocks and global state races.
 - **Slow jobs run in a worker process.** `gscreen` and `gquantiles` (which can scan a whole genome for minutes) run in a single spawned worker process with its own `gsetroot` and a synced copy of the session's virtual tracks, so panning and zooming stay responsive meanwhile. If the worker cannot be started, they run in-process as a fallback.

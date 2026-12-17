@@ -11,6 +11,12 @@ from pathlib import Path
 
 import uvicorn
 
+from .models import (
+    DEFAULT_MAX_MODEL_WINDOWS,
+    DEFAULT_MODEL_BATCH_SIZE,
+    load_model_from_python_spec,
+    parse_cli_alias_path,
+)
 from .server import DEFAULT_ALLOWED_HOSTS, create_app
 from .yaml_interop import resolve_yaml_misha_root
 
@@ -70,6 +76,112 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not automatically open the browser tab",
     )
+    ml_grp = parser.add_argument_group("ML model virtual tracks (pymisha >= 0.31 + pymisha_nn)")
+    ml_grp.add_argument(
+        "--cuthead",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]PATH",
+        help="Load a CutHeadV4 .best.pt checkpoint or run directory (repeatable)",
+    )
+    ml_grp.add_argument(
+        "--cuthead-runs",
+        action="append",
+        default=[],
+        metavar="RUN_ROOT_DIR",
+        help="Discover and load all CutHeadV4 run subdirectories under a parent directory (repeatable)",
+    )
+    ml_grp.add_argument(
+        "--cherimoya",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]PATH",
+        help="Load a Cherimoya .torch checkpoint (repeatable)",
+    )
+    ml_grp.add_argument(
+        "--model-loader",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]FILE_OR_MOD:FN",
+        help="Load a custom pymisha model / ModelRunner via Python factory (CLI-only, repeatable)",
+    )
+    ml_grp.add_argument(
+        "--pymisha-nn-dir",
+        default=None,
+        metavar="DIR",
+        help="Path to a local pymisha_nn checkout if not pip-installed",
+    )
+    ml_grp.add_argument(
+        "--cuthead-dir",
+        default=None,
+        metavar="DIR",
+        help="Path to the vplot2d directory containing cuthead_v4.py",
+    )
+    ml_grp.add_argument(
+        "--models-root",
+        default=None,
+        metavar="DIR",
+        help="Allowlisted root directory for runtime checkpoint loading from the browser UI",
+    )
+    ml_grp.add_argument(
+        "--allow-model-load",
+        action="store_true",
+        help="Allow loading checkpoints from the browser UI even when binding to a non-loopback host",
+    )
+    ml_grp.add_argument(
+        "--allow-unsafe-pickle",
+        action="store_true",
+        help="Allow loading legacy pickled Cherimoya 0.2.0 .torch checkpoints",
+    )
+    ml_grp.add_argument(
+        "--device",
+        default="auto",
+        help="Torch device for ML models: auto (cuda -> mps -> cpu), cuda, mps, or cpu",
+    )
+    ml_grp.add_argument(
+        "--amp",
+        default="auto",
+        help="AMP precision on CUDA: auto (bf16/fp16), bf16, fp16, or none",
+    )
+    ml_grp.add_argument(
+        "--model-batch-size",
+        type=int,
+        default=DEFAULT_MODEL_BATCH_SIZE,
+        help=f"Batch size for live browser inference (default: {DEFAULT_MODEL_BATCH_SIZE})",
+    )
+    ml_grp.add_argument(
+        "--model-max-windows",
+        type=int,
+        default=DEFAULT_MAX_MODEL_WINDOWS,
+        help=f"Max model windows per viewport query before prompting to zoom in (default: {DEFAULT_MAX_MODEL_WINDOWS})",
+    )
+    ml_grp.add_argument(
+        "--no-rc-average",
+        action="store_true",
+        help="Disable reverse-complement averaging on CLI-loaded models",
+    )
+
+    frag_grp = parser.add_argument_group("2D fragment plots (pyvplot .frags.npz)")
+    frag_grp.add_argument(
+        "--frags",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]PATH",
+        help="Load a pyvplot FragmentStore .frags.npz file (repeatable)",
+    )
+    frag_grp.add_argument(
+        "--frags-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Discover and load all .frags.npz files in a directory (repeatable)",
+    )
+    frag_grp.add_argument(
+        "--frags-root",
+        default=None,
+        metavar="DIR",
+        help="Allowlisted root directory for loading .frags.npz files from the UI (defaults to --models-root)",
+    )
     return parser.parse_args(argv)
 
 
@@ -112,14 +224,77 @@ def main(argv: list[str] | None = None) -> None:
             if ":" in args.host and not args.host.startswith("["):
                 allowed_hosts.append(f"[{args.host}]")
 
+    is_loopback = args.host in LOOPBACK_HOSTS
+    allow_runtime_model_load = (
+        is_loopback
+        or bool(args.allow_model_load)
+        or bool(args.models_root)
+    )
+    allow_runtime_frag_load = (
+        is_loopback
+        or bool(args.allow_model_load)
+        or bool(args.frags_root)
+        or bool(args.models_root)
+    )
+
+    initial_model_specs: list[dict] = []
+    rc_avg = not bool(args.no_rc_average)
+    for raw_spec in args.cuthead:
+        alias, path_str = parse_cli_alias_path(raw_spec)
+        initial_model_specs.append(
+            {"adapter": "cuthead", "path": path_str, "alias": alias, "rc_average": rc_avg}
+        )
+    for run_root in args.cuthead_runs:
+        initial_model_specs.append(
+            {"adapter": "cuthead_runs", "path": run_root, "rc_average": rc_avg}
+        )
+    for raw_spec in args.cherimoya:
+        alias, path_str = parse_cli_alias_path(raw_spec)
+        initial_model_specs.append(
+            {"adapter": "cherimoya", "path": path_str, "alias": alias, "rc_average": rc_avg}
+        )
+
+    initial_models: dict = {}
+    for loader_spec in args.model_loader:
+        alias, obj = load_model_from_python_spec(loader_spec)
+        initial_models[alias or f"model_{len(initial_models) + 1}"] = obj
+
+    initial_frag_stores: list[tuple[str | None, str]] = []
+    for raw_spec in args.frags:
+        alias, path_str = parse_cli_alias_path(raw_spec)
+        initial_frag_stores.append((alias, path_str))
+    for fdir in args.frags_dir:
+        initial_frag_stores.append((None, fdir))
+
     print(f"Connecting to Misha DB: {db_path}")
     if config_path is not None:
         print(f"Loading misha.browser YAML config: {config_path}")
+    if initial_model_specs or initial_models:
+        print(
+            f"Loading {len(initial_model_specs) + len(initial_models)} ML model source(s) "
+            f"(device={args.device}, amp={args.amp}, batch_size={args.model_batch_size})..."
+        )
+    if initial_frag_stores:
+        print(f"Loading {len(initial_frag_stores)} 2D fragment store source(s)...")
     app = create_app(
         db_path=db_path,
         datasets=args.dataset,
         allowed_hosts=allowed_hosts,
         initial_config=config_path,
+        pymisha_nn_dir=args.pymisha_nn_dir,
+        cuthead_pkg_dir=args.cuthead_dir,
+        allow_runtime_model_load=allow_runtime_model_load,
+        allow_runtime_frag_load=allow_runtime_frag_load,
+        models_root=args.models_root,
+        max_model_windows=args.model_max_windows,
+        default_model_batch_size=args.model_batch_size,
+        default_model_device=args.device,
+        default_model_amp=args.amp,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
+        initial_models=initial_models or None,
+        initial_model_specs=initial_model_specs or None,
+        frags_root=args.frags_root,
+        initial_frag_stores=initial_frag_stores or None,
     )
     # A wildcard bind address is not a usable Host header; open the loopback URL instead.
     open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host

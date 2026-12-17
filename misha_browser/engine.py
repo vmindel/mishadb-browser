@@ -13,6 +13,7 @@ Follows pymisha-core and pymisha-anti-patterns conventions strictly:
 
 from __future__ import annotations
 
+import contextlib
 import math
 import multiprocessing as mp
 import re
@@ -29,6 +30,35 @@ import pymisha as pm
 import yaml
 
 from . import worker
+from .fragments import (
+    DEFAULT_MAX_LEN as DEFAULT_FRAG_MAX_LEN,
+    DEFAULT_MIN_LEN as DEFAULT_FRAG_MIN_LEN,
+    discover_fragment_files,
+    get_fragment_capabilities,
+    load_fragment_record,
+    query_fragment_window,
+    serialize_fragment_record,
+    validate_fragment_path,
+)
+from .models import (
+    DEFAULT_MAX_MODEL_WINDOWS,
+    DEFAULT_MODEL_BATCH_SIZE,
+    MODEL_VTRACK_FUNCS,
+    build_model_record,
+    build_sequence_edit,
+    default_model_vtrack_name,
+    discover_cuthead_directory,
+    estimate_model_windows,
+    get_ml_capabilities,
+    load_cherimoya_record,
+    load_cuthead_record,
+    max_span_for_windows,
+    pymisha_supports_models,
+    sanitize_alias,
+    serialize_model_record,
+    serialize_sequence_edit,
+    validate_checkpoint_path,
+)
 from .pssm import (
     calibrate_pssm,
     iupac_to_pssm,
@@ -153,7 +183,25 @@ def _strip_common_prefix(names: list[str]) -> list[str]:
 class MishaEngine:
     """Wraps a connected pymisha database with fast viewport queries and caching."""
 
-    def __init__(self, db_path: str | Path, datasets: list[str] | None = None):
+    def __init__(
+        self,
+        db_path: str | Path,
+        datasets: list[str] | None = None,
+        *,
+        pymisha_nn_dir: str | None = None,
+        cuthead_pkg_dir: str | None = None,
+        allow_runtime_model_load: bool = True,
+        allow_runtime_frag_load: bool | None = None,
+        models_root: str | Path | None = None,
+        max_model_windows: int = DEFAULT_MAX_MODEL_WINDOWS,
+        default_model_batch_size: int = DEFAULT_MODEL_BATCH_SIZE,
+        default_model_device: str = "auto",
+        default_model_amp: str | None = "auto",
+        allow_unsafe_pickle: bool = False,
+        initial_models: dict[str, Any] | None = None,
+        frags_root: str | Path | None = None,
+        initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
+    ):
         self.db_path = str(Path(db_path).expanduser().resolve())
         self.datasets = [str(Path(d).expanduser().resolve()) for d in (datasets or [])]
         self._lock = threading.RLock()
@@ -166,6 +214,37 @@ class MishaEngine:
         self._gene_index: list[dict[str, Any]] | None = None
         self._gene_index_lock = threading.Lock()
         self._user_vtracks: dict[str, dict[str, Any]] = {}
+
+        # ML model virtual tracks & in-silico sequence edits (pymisha >= 0.31.0)
+        self.pymisha_nn_dir = pymisha_nn_dir
+        self.cuthead_pkg_dir = cuthead_pkg_dir
+        self.allow_runtime_model_load = bool(allow_runtime_model_load)
+        self.models_root: Path | None = (
+            Path(models_root).expanduser().resolve() if models_root is not None else None
+        )
+        self.max_model_windows = max(1, int(max_model_windows))
+        self.default_model_batch_size = max(1, int(default_model_batch_size))
+        self.default_model_device = str(default_model_device or "auto")
+        self.default_model_amp = default_model_amp
+        self.allow_unsafe_pickle = bool(allow_unsafe_pickle)
+        self._models: dict[str, dict[str, Any]] = {}
+        self._model_vtracks: dict[str, dict[str, Any]] = {}
+        self._seq_edits: dict[str, dict[str, Any]] = {}
+        self._edit_seq_counter = 0
+
+        # 2D fragment stores (pyvplot.FragmentStore, .frags.npz)
+        self.allow_runtime_frag_load = (
+            self.allow_runtime_model_load
+            if allow_runtime_frag_load is None
+            else bool(allow_runtime_frag_load)
+        )
+        self.frags_root: Path | None = (
+            Path(frags_root).expanduser().resolve()
+            if frags_root is not None
+            else self.models_root
+        )
+        self._frag_lock = threading.RLock()
+        self._frag_stores: dict[str, dict[str, Any]] = {}
 
         # Latest viewport sequence number per browser client (stale-request skipping).
         self._view_lock = threading.Lock()
@@ -188,6 +267,14 @@ class MishaEngine:
         self._pssms: dict[str, dict[str, Any]] = {}
         self._pssms.update(load_builtin_pssms())
         self._pssms.update(load_db_pssms(Path(self.db_path)))
+
+        if initial_models:
+            for alias, obj in initial_models.items():
+                self.register_model_object(alias, obj)
+
+        if initial_frag_stores:
+            for alias, fpath in initial_frag_stores:
+                self.load_fragment_store(fpath, alias=alias, check_policy=False)
 
         self._start_gene_index_build()
 
@@ -458,6 +545,15 @@ class MishaEngine:
                     "label_field": self.gene_label_col,
                 },
                 "vtracks": list(self._user_vtracks.values()),
+                "model_vtracks": list(self._model_vtracks.values()),
+                "models": [
+                    serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
+                    for rec in self._models.values()
+                ],
+                "seq_edits": [serialize_sequence_edit(e) for e in self._seq_edits.values()],
+                "ml": self.get_ml_capabilities(),
+                "fragments": self.list_fragment_stores(),
+                "fragment_caps": self.get_fragment_capabilities(),
                 "pssms": [serialize_pssm(p) for p in self._pssms.values()],
                 "default_locus": self._suggest_default_locus(),
             }
@@ -545,6 +641,10 @@ class MishaEngine:
                 raise ValueError(
                     f"Name '{name}' collides with an existing track or interval set in the DB."
                 )
+            if name in self._model_vtracks:
+                raise ValueError(
+                    f"Name '{name}' is already used by an active ML model virtual track."
+                )
             kwargs: dict[str, Any] = {"func": func}
             if is_kmer:
                 kwargs["kmer"] = clean_kmer
@@ -580,7 +680,624 @@ class MishaEngine:
                     pass
                 del self._user_vtracks[name]
                 return True
+            if name in self._model_vtracks:
+                try:
+                    pm.gvtrack_rm(name)
+                except Exception:
+                    pass
+                del self._model_vtracks[name]
+                return True
             return False
+
+    # ------------------------------------------------------------------
+    # ML model virtual tracks & in-silico sequence edits (pymisha >= 0.31)
+    # ------------------------------------------------------------------
+
+    def get_ml_capabilities(self) -> dict[str, Any]:
+        return get_ml_capabilities(
+            pymisha_nn_dir=self.pymisha_nn_dir,
+            cuthead_pkg_dir=self.cuthead_pkg_dir,
+            allow_runtime_load=self.allow_runtime_model_load,
+            models_root=str(self.models_root) if self.models_root is not None else None,
+            max_model_windows=self.max_model_windows,
+            default_batch_size=self.default_model_batch_size,
+        )
+
+    def set_max_model_windows(self, max_windows: int) -> int:
+        n = max(1, min(4096, int(max_windows)))
+        with self._lock:
+            self.max_model_windows = n
+        return n
+
+    def list_models(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
+                for rec in self._models.values()
+            ]
+
+    def list_model_vtracks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._model_vtracks.values())
+
+    def list_seq_edits(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [serialize_sequence_edit(e) for e in self._seq_edits.values()]
+
+    def _clear_alias_vtracks_locked(self, alias: str) -> None:
+        for vt_name in [k for k, v in self._model_vtracks.items() if v.get("model_alias") == alias]:
+            try:
+                pm.gvtrack_rm(vt_name)
+            except Exception:
+                pass
+            del self._model_vtracks[vt_name]
+
+    def register_model_object(
+        self,
+        alias: str,
+        model_obj: Any,
+        *,
+        adapter: str = "custom",
+        path: str | None = None,
+        stride: int | None = None,
+    ) -> dict[str, Any]:
+        """Register an already-instantiated pymisha model object or ModelRunner."""
+        if not pymisha_supports_models():
+            raise RuntimeError(
+                f"Model virtual tracks require pymisha >= 0.31.0 (installed: {getattr(pm, '__version__', 'unknown')})."
+            )
+        rec = build_model_record(
+            alias=alias,
+            adapter=adapter,
+            runner=model_obj,
+            path=path,
+            stride=stride,
+        )
+        with self._lock:
+            self._clear_alias_vtracks_locked(rec["alias"])
+            self._models[rec["alias"]] = rec
+            return serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
+
+    def discover_models_in_dir(self, path: str, *, from_cli: bool = False) -> dict[str, Any]:
+        """Scan a directory for CutHeadV4 run subdirectories and Cherimoya `.torch` checkpoints."""
+        p = validate_checkpoint_path(
+            path,
+            allow_runtime_load=self.allow_runtime_model_load,
+            models_root=self.models_root,
+            from_cli=from_cli,
+        )
+        if not p.is_dir():
+            raise ValueError(f"Expected a directory to scan, got file: {p}")
+
+        cuthead_runs: dict[str, str] = {}
+        try:
+            cuthead_runs = discover_cuthead_directory(p, pymisha_nn_dir=self.pymisha_nn_dir)
+        except Exception:
+            # Pure filesystem fallback when pymisha_nn / torch isn't installed yet
+            for entry in sorted(p.iterdir()):
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                for cand in (
+                    entry / "model" / f"{entry.name}.best.pt",
+                    entry / "model" / "best.pt",
+                    entry / f"{entry.name}.best.pt",
+                    entry / "best.pt",
+                ):
+                    if cand.is_file():
+                        cuthead_runs[entry.name] = str(cand)
+                        break
+                else:
+                    mdir = entry / "model"
+                    if mdir.is_dir():
+                        pts = sorted(mdir.glob("*.best.pt"))
+                        if len(pts) == 1:
+                            cuthead_runs[entry.name] = str(pts[0])
+
+        cherimoya_files: dict[str, str] = {}
+        for f in sorted(p.glob("*.torch")):
+            if f.is_file():
+                cherimoya_files[f.stem] = str(f)
+        for sub in sorted(p.iterdir()):
+            if sub.is_dir() and not sub.name.startswith("."):
+                for f in sorted(sub.glob("*.torch")):
+                    if f.is_file() and f.stem not in cherimoya_files:
+                        cherimoya_files[f.stem] = str(f)
+
+        return {
+            "path": str(p),
+            "cuthead_runs": [
+                {"name": name, "alias": sanitize_alias(name), "path": ckpt}
+                for name, ckpt in cuthead_runs.items()
+            ],
+            "cherimoya_checkpoints": [
+                {"name": name, "alias": sanitize_alias(name), "path": ckpt}
+                for name, ckpt in cherimoya_files.items()
+            ],
+        }
+
+    def load_model(
+        self,
+        *,
+        adapter: str,
+        path: str,
+        alias: str | None = None,
+        cond: int | str = 0,
+        bias_center: str | float | None = None,
+        track_idx: int = 0,
+        group_idx: int | None = None,
+        in_window: int = 2114,
+        out_window: int = 1000,
+        rc_average: bool = True,
+        device: str | None = None,
+        amp_dtype: str | None = None,
+        batch_size: int | None = None,
+        stride: int | None = None,
+        names: list[str] | None = None,
+        allow_unsafe_pickle: bool | None = None,
+        from_cli: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Load one or more ML checkpoints (CutHeadV4, CutHeadV4 run directory, or Cherimoya)."""
+        if not pymisha_supports_models():
+            raise RuntimeError(
+                f"Model virtual tracks require pymisha >= 0.31.0 (installed: {getattr(pm, '__version__', 'unknown')})."
+            )
+        p = validate_checkpoint_path(
+            path,
+            allow_runtime_load=self.allow_runtime_model_load,
+            models_root=self.models_root,
+            from_cli=from_cli,
+        )
+        eff_dev = device or self.default_model_device
+        eff_amp = self.default_model_amp if amp_dtype is None else amp_dtype
+        eff_bs = int(batch_size) if batch_size is not None else self.default_model_batch_size
+        eff_unsafe = self.allow_unsafe_pickle if allow_unsafe_pickle is None else (
+            bool(allow_unsafe_pickle) if from_cli else (self.allow_unsafe_pickle and bool(allow_unsafe_pickle))
+        )
+
+        adapter_l = str(adapter or "cuthead").strip().lower()
+        loaded_records: list[dict[str, Any]] = []
+
+        if adapter_l == "cuthead_runs" or (
+            adapter_l == "cuthead"
+            and p.is_dir()
+            and not (p / "best.pt").is_file()
+            and not list(p.glob("*.best.pt"))
+            and not (p / "model").is_dir()
+        ):
+            runs = discover_cuthead_directory(p, pymisha_nn_dir=self.pymisha_nn_dir)
+            selected = list(runs.keys())
+            if names:
+                missing = [n for n in names if n not in runs]
+                if missing:
+                    raise ValueError(f"Requested run(s) not found in {p}: {missing}")
+                selected = list(names)
+            for run_name in selected:
+                rec = load_cuthead_record(
+                    runs[run_name],
+                    alias=sanitize_alias(run_name),
+                    cond=cond,
+                    bias_center=bias_center,
+                    rc_average=rc_average,
+                    device=eff_dev,
+                    amp_dtype=eff_amp,
+                    batch_size=eff_bs,
+                    stride=stride,
+                    pymisha_nn_dir=self.pymisha_nn_dir,
+                    cuthead_pkg_dir=self.cuthead_pkg_dir,
+                )
+                loaded_records.append(rec)
+        elif adapter_l == "cuthead":
+            rec = load_cuthead_record(
+                p,
+                alias=alias,
+                cond=cond,
+                bias_center=bias_center,
+                rc_average=rc_average,
+                device=eff_dev,
+                amp_dtype=eff_amp,
+                batch_size=eff_bs,
+                stride=stride,
+                pymisha_nn_dir=self.pymisha_nn_dir,
+                cuthead_pkg_dir=self.cuthead_pkg_dir,
+            )
+            loaded_records.append(rec)
+        elif adapter_l == "cherimoya":
+            rec = load_cherimoya_record(
+                p,
+                alias=alias,
+                in_window=in_window,
+                out_window=out_window,
+                track_idx=track_idx,
+                group_idx=group_idx,
+                rc_average=rc_average,
+                device=eff_dev,
+                amp_dtype=eff_amp,
+                batch_size=eff_bs,
+                stride=stride,
+                allow_unsafe_pickle=eff_unsafe,
+                pymisha_nn_dir=self.pymisha_nn_dir,
+            )
+            loaded_records.append(rec)
+        else:
+            raise ValueError(
+                f"Unsupported model adapter '{adapter}'. Supported: 'cuthead', 'cuthead_runs', 'cherimoya'."
+            )
+
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for rec in loaded_records:
+                self._clear_alias_vtracks_locked(rec["alias"])
+                self._models[rec["alias"]] = rec
+                out.append(serialize_model_record(rec, self._model_vtracks, self.max_model_windows))
+        return out
+
+    def _bind_model_vtrack_locked(
+        self,
+        vt_name: str,
+        rec: dict[str, Any],
+        head: str,
+        func: str,
+        stride: int | None,
+        edit_id: str | None,
+        anchor: str | None,
+        sshift: int,
+        eshift: int,
+    ) -> None:
+        """Bind a pymisha model virtual track under self._lock."""
+        runner = rec["runner"]
+        # pymisha_nn ModelRunner keeps track_names minimal so probing only touches registered heads.
+        if hasattr(runner, "track_names") and isinstance(runner.track_names, list):
+            if head not in runner.track_names:
+                runner.track_names.append(head)
+        elif head not in [str(h) for h in getattr(runner, "track_names", [])]:
+            raise ValueError(f"Head '{head}' is not in model '{rec['alias']}' track_names.")
+
+        eff_stride = int(stride) if stride is not None else int(rec["stride"])
+        vt_kwargs: dict[str, Any] = {
+            "func": func,
+            "head": head,
+            "stride": eff_stride,
+        }
+        if sshift:
+            vt_kwargs["sshift"] = int(sshift)
+        if eshift:
+            vt_kwargs["eshift"] = int(eshift)
+        if edit_id is not None:
+            edit_rec = self._seq_edits.get(edit_id)
+            if edit_rec is None:
+                raise ValueError(f"Unknown sequence edit '{edit_id}'.")
+            vt_kwargs["edits"] = edit_rec["_df"]
+            vt_kwargs["anchor"] = edit_rec["anchor"] if anchor is None else anchor
+
+        pm.gvtrack_create(vt_name, runner, **vt_kwargs)
+
+    def _reregister_alias_vtracks_locked(self, alias: str) -> None:
+        rec = self._models[alias]
+        for vt_name, spec in list(self._model_vtracks.items()):
+            if spec.get("model_alias") != alias:
+                continue
+            self._bind_model_vtrack_locked(
+                vt_name=vt_name,
+                rec=rec,
+                head=spec["head"],
+                func=spec["func"],
+                stride=spec.get("stride") or rec["stride"],
+                edit_id=spec.get("edit_id"),
+                anchor=spec.get("anchor"),
+                sshift=int(spec.get("sshift", 0)),
+                eshift=int(spec.get("eshift", 0)),
+            )
+
+    def update_model(
+        self,
+        alias: str,
+        *,
+        rc_average: bool | None = None,
+        stride: int | None = None,
+        batch_size: int | None = None,
+        cond: int | str | None = None,
+        track_idx: int | None = None,
+        group_idx: int | None = None,
+    ) -> dict[str, Any]:
+        """Update inference settings on a loaded model without reloading weights from disk."""
+        with self._lock:
+            rec = self._models.get(alias)
+            if rec is None:
+                raise ValueError(f"Model not found: {alias}")
+            runner = rec["runner"]
+
+            if cond is not None and rec["adapter"] == "cuthead" and hasattr(runner, "_with_cond"):
+                cnames = rec.get("cond_names") or []
+                if isinstance(cond, str) and cond in cnames:
+                    new_cond = cnames.index(cond)
+                else:
+                    new_cond = int(cond)
+                if new_cond != getattr(runner, "cond", 0):
+                    new_runner = runner._with_cond(new_cond)
+                    new_runner.track_names = list(getattr(runner, "track_names", []))
+                    runner = new_runner
+                    rec["runner"] = runner
+                    rec["cond"] = int(getattr(runner, "cond", new_cond))
+
+            if (track_idx is not None or group_idx is not None) and rec["adapter"] == "cherimoya" and hasattr(runner, "_with_channel"):
+                req_t = rec["track_idx"] if track_idx is None else int(track_idx)
+                req_g = rec.get("group_idx") if group_idx is None else int(group_idx)
+                new_runner = runner._with_channel(req_t, req_g)
+                new_runner.track_names = list(getattr(runner, "track_names", []))
+                runner = new_runner
+                rec["runner"] = runner
+                rec["track_idx"] = int(getattr(runner, "track_idx", req_t))
+                rec["group_idx"] = int(getattr(runner, "group_idx", req_g or 0))
+
+            rc_changed = False
+            if rc_average is not None:
+                rc_b = bool(rc_average)
+                rc_changed = rc_b != bool(rec.get("rc_average", False))
+                if hasattr(runner, "rc_average"):
+                    runner.rc_average = rc_b
+                rec["rc_average"] = rc_b
+
+            if batch_size is not None:
+                bs = max(1, min(1024, int(batch_size)))
+                if hasattr(runner, "batch_size"):
+                    runner.batch_size = bs
+                rec["batch_size"] = bs
+
+            if stride is not None:
+                st = int(stride)
+                if st <= 0 or st > rec["out_span"] or st % rec["bin_size"] != 0:
+                    raise ValueError(
+                        f"stride={st} must be a positive multiple of bin_size={rec['bin_size']} "
+                        f"and <= output span ({rec['out_span']} bp)."
+                    )
+                if hasattr(runner, "stride"):
+                    runner.stride = st
+                rec["stride"] = st
+                for spec in self._model_vtracks.values():
+                    if spec.get("model_alias") == alias and spec.get("stride") is not None:
+                        spec["stride"] = st
+
+            if rc_changed and hasattr(pm, "gvtrack_cache_clear"):
+                pm.gvtrack_cache_clear()
+            self._reregister_alias_vtracks_locked(alias)
+            return serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
+
+    def unload_model(self, alias: str) -> bool:
+        with self._lock:
+            rec = self._models.pop(alias, None)
+            if rec is None:
+                return False
+            self._clear_alias_vtracks_locked(alias)
+            if hasattr(pm, "gvtrack_cache_clear"):
+                pm.gvtrack_cache_clear()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif hasattr(torch, "mps") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+        return True
+
+    def clear_model_cache(self, reset_stats: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if hasattr(pm, "gvtrack_cache_clear"):
+                pm.gvtrack_cache_clear()
+            if reset_stats:
+                for rec in self._models.values():
+                    if hasattr(rec["runner"], "reset_stats"):
+                        rec["runner"].reset_stats()
+            return {"cleared": True, "models": self.list_models()}
+
+    def register_model_vtrack(
+        self,
+        *,
+        model_alias: str,
+        head: str,
+        name: str | None = None,
+        func: str = "avg",
+        stride: int | None = None,
+        edit_id: str | None = None,
+        anchor: str | None = None,
+        sshift: int = 0,
+        eshift: int = 0,
+    ) -> dict[str, Any]:
+        """Register a loaded model's head (optionally with an in-silico edit) as a pymisha vtrack."""
+        if not pymisha_supports_models():
+            raise RuntimeError(
+                f"Model virtual tracks require pymisha >= 0.31.0 (installed: {getattr(pm, '__version__', 'unknown')})."
+            )
+        func_l = "avg" if str(func or "avg").strip().lower() == "mean" else str(func or "avg").strip().lower()
+        if func_l == "stdev":
+            func_l = "stddev"
+        if func_l not in MODEL_VTRACK_FUNCS:
+            raise ValueError(
+                f"Unsupported model vtrack func '{func}'; expected one of {', '.join(MODEL_VTRACK_FUNCS)}."
+            )
+
+        with self._lock:
+            rec = self._models.get(model_alias)
+            if rec is None:
+                raise ValueError(f"Model not found: {model_alias}")
+            head_meta = next((h for h in rec["heads"] if h["name"] == head), None)
+            if head_meta is None:
+                avail = [h["name"] for h in rec["heads"][:15]]
+                raise ValueError(f"Unknown head '{head}' for model '{model_alias}' (e.g. {', '.join(avail)}).")
+            if head_meta.get("disabled_reason"):
+                raise ValueError(f"Head '{head}' is disabled: {head_meta['disabled_reason']}")
+            if head_meta.get("scalar") and func_l == "sum":
+                raise ValueError(f"Scalar head '{head}' cannot use func='sum'; use 'avg'.")
+
+            vt_name = (name or default_model_vtrack_name(model_alias, head, edit_id)).strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$", vt_name):
+                raise ValueError(f"Invalid virtual track name '{vt_name}'.")
+            if vt_name.startswith("_mb_"):
+                raise ValueError("Names starting with '_mb_' are reserved for internal browser vtracks.")
+            if pm.gtrack_exists(vt_name) or pm.gintervals_exists(vt_name):
+                raise ValueError(f"Name '{vt_name}' collides with an existing DB track or interval set.")
+            if vt_name in self._user_vtracks:
+                raise ValueError(f"Name '{vt_name}' collides with an existing regular virtual track.")
+
+            eff_stride = int(stride) if stride is not None else int(rec["stride"])
+            if eff_stride <= 0 or eff_stride > rec["out_span"] or eff_stride % rec["bin_size"] != 0:
+                raise ValueError(
+                    f"stride={eff_stride} must be a positive multiple of bin_size={rec['bin_size']} "
+                    f"and <= output span ({rec['out_span']} bp)."
+                )
+
+            eff_anchor = anchor
+            if edit_id is not None:
+                ed = self._seq_edits.get(edit_id)
+                if ed is None:
+                    raise ValueError(f"Unknown sequence edit '{edit_id}'.")
+                if eff_anchor is None:
+                    eff_anchor = ed["anchor"]
+
+            self._bind_model_vtrack_locked(
+                vt_name=vt_name,
+                rec=rec,
+                head=head,
+                func=func_l,
+                stride=eff_stride,
+                edit_id=edit_id,
+                anchor=eff_anchor,
+                sshift=int(sshift or 0),
+                eshift=int(eshift or 0),
+            )
+            spec = {
+                "name": vt_name,
+                "kind": "model",
+                "model_alias": model_alias,
+                "head": head,
+                "func": func_l,
+                "stride": eff_stride,
+                "edit_id": edit_id,
+                "anchor": eff_anchor if edit_id is not None else None,
+                "sshift": int(sshift or 0),
+                "eshift": int(eshift or 0),
+                "dna_only": bool(head_meta.get("dna_only", False)),
+                "scalar": bool(head_meta.get("scalar", False)),
+            }
+            self._model_vtracks[vt_name] = spec
+            return dict(spec)
+
+    def create_seq_edit(
+        self,
+        *,
+        ops: list[dict[str, Any]],
+        name: str | None = None,
+        anchor: str | None = "center",
+        edit_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create (or update) a named in-silico genomic edit set for model/sequence vtracks."""
+        with self._lock:
+            if edit_id:
+                eid = sanitize_alias(edit_id, fallback="ed")
+            else:
+                self._edit_seq_counter += 1
+                eid = f"ed{self._edit_seq_counter}"
+                while eid in self._seq_edits:
+                    self._edit_seq_counter += 1
+                    eid = f"ed{self._edit_seq_counter}"
+
+            rec = build_sequence_edit(
+                edit_id=eid,
+                name=name or eid,
+                ops=ops,
+                anchor=anchor,
+                resolve_chrom_fn=self.resolve_chrom,
+                chrom_sizes=self.chrom_sizes,
+            )
+            existed = eid in self._seq_edits
+            self._seq_edits[eid] = rec
+
+            if existed:
+                # Re-bind any model vtracks that reference this edit so predictions update immediately.
+                for vt_name, spec in list(self._model_vtracks.items()):
+                    if spec.get("edit_id") == eid and spec["model_alias"] in self._models:
+                        spec["anchor"] = rec["anchor"]
+                        self._bind_model_vtrack_locked(
+                            vt_name=vt_name,
+                            rec=self._models[spec["model_alias"]],
+                            head=spec["head"],
+                            func=spec["func"],
+                            stride=spec.get("stride"),
+                            edit_id=eid,
+                            anchor=rec["anchor"],
+                            sshift=int(spec.get("sshift", 0)),
+                            eshift=int(spec.get("eshift", 0)),
+                        )
+            return serialize_sequence_edit(rec)
+
+    def delete_seq_edit(self, edit_id: str) -> bool:
+        with self._lock:
+            if edit_id not in self._seq_edits:
+                return False
+            for vt_name in [k for k, v in self._model_vtracks.items() if v.get("edit_id") == edit_id]:
+                try:
+                    pm.gvtrack_rm(vt_name)
+                except Exception:
+                    pass
+                del self._model_vtracks[vt_name]
+            del self._seq_edits[edit_id]
+            return True
+
+    def _referenced_model_vtracks_locked(self, expr: str) -> list[str]:
+        if not self._model_vtracks or not expr:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_.]*", expr):
+            tok = m.group(0)
+            if tok in self._model_vtracks and tok not in seen:
+                seen.add(tok)
+                found.append(tok)
+        return found
+
+    def _check_model_window_budget_locked(
+        self,
+        vt_names: list[str],
+        span: int,
+        extra_sshift: int = 0,
+        extra_eshift: int = 0,
+        limit_multiplier: int = 1,
+    ) -> dict[str, Any] | None:
+        """Return a zoom_in payload if evaluating vt_names over span exceeds the window budget."""
+        cap = self.max_model_windows * max(1, int(limit_multiplier))
+        worst: dict[str, Any] | None = None
+        for vtn in vt_names:
+            spec = self._model_vtracks.get(vtn)
+            if spec is None:
+                continue
+            rec = self._models.get(spec["model_alias"])
+            if rec is None:
+                continue
+            eff_stride = int(spec.get("stride") or rec["stride"])
+            n_win = estimate_model_windows(
+                span,
+                rec["out_span"],
+                eff_stride,
+                int(spec.get("sshift", 0)) + int(extra_sshift),
+                int(spec.get("eshift", 0)) + int(extra_eshift),
+            )
+            if n_win > cap and (worst is None or n_win > worst["needed_windows"]):
+                max_span = max_span_for_windows(cap, rec["out_span"], eff_stride)
+                max_span_lbl = f"{max_span / 1000:.0f} kb" if max_span >= 1000 else f"{max_span} bp"
+                worst = {
+                    "mode": "zoom_in",
+                    "zoom_required": True,
+                    "model_alias": rec["alias"],
+                    "needed_windows": int(n_win),
+                    "max_windows": int(cap),
+                    "max_span": int(max_span),
+                    "message": (
+                        f"Zoom in to ≤ {max_span_lbl} to run live model '{rec['alias']}' "
+                        f"({n_win:,} > {cap:,} window limit)"
+                    ),
+                }
+        return worst
 
     # ------------------------------------------------------------------
     # Signal queries (grouped gextract + per-track bin size & func)
@@ -609,6 +1326,7 @@ class MishaEngine:
         heatmap_specs: dict[str, dict[str, Any]] = {}
         heatmap_bins: dict[str, dict[str, Any]] = {}
         vt_counter = 0
+        temp_model_vts: list[str] = []
 
         def next_vt_name() -> str:
             nonlocal vt_counter
@@ -616,7 +1334,18 @@ class MishaEngine:
             vt_counter += 1
             return name
 
-        with self._lock:
+        @contextlib.contextmanager
+        def _cleanup_temp_model_vts():
+            try:
+                yield
+            finally:
+                for vtn in temp_model_vts:
+                    try:
+                        pm.gvtrack_rm(vtn)
+                    except Exception:
+                        pass
+
+        with self._lock, _cleanup_temp_model_vts():
             # Requests queue on this lock; skip ones superseded while waiting.
             self.check_view(view_token)
             vp = pm.gintervals(chrom, start, end)
@@ -767,8 +1496,51 @@ class MishaEngine:
                     heatmap_bins[tid] = {"starts": [], "ends": [], "rows": {}}
 
                     valid_count = 0
+                    hm_model_vts = [r for r in clean_tracks if r in self._model_vtracks]
+                    if hm_model_vts:
+                        zoom_block = self._check_model_window_budget_locked(
+                            hm_model_vts, span, sshift, eshift
+                        )
+                        if zoom_block is not None:
+                            results[tid] = {
+                                "id": tid,
+                                **zoom_block,
+                                "requested_binsize": requested_label,
+                                "effective_binsize": eff_bin,
+                            }
+                            heatmap_specs.pop(tid, None)
+                            heatmap_bins.pop(tid, None)
+                            continue
+
                     for r_idx, rname in enumerate(clean_tracks):
-                        if rname in self._user_vtracks and not hm_func_explicit and sshift == 0 and eshift == 0:
+                        if rname in self._model_vtracks:
+                            mspec = self._model_vtracks[rname]
+                            mrec = self._models.get(mspec["model_alias"])
+                            if mrec is None:
+                                hm_spec["row_errors"][rname] = f"Model not loaded: {mspec['model_alias']}"
+                                continue
+                            if not hm_func_explicit and sshift == 0 and eshift == 0:
+                                expr = worker.nan_to_zero_expr(rname) if nan_as_zero else rname
+                                row_func = mspec.get("func", "avg")
+                            else:
+                                row_func = "stddev" if hm_func_explicit == "stdev" else (hm_func_explicit or mspec.get("func", "avg"))
+                                if mspec.get("scalar") and row_func == "sum":
+                                    row_func = "avg"
+                                vt_name = next_vt_name()
+                                self._bind_model_vtrack_locked(
+                                    vt_name=vt_name,
+                                    rec=mrec,
+                                    head=mspec["head"],
+                                    func=row_func,
+                                    stride=mspec.get("stride"),
+                                    edit_id=mspec.get("edit_id"),
+                                    anchor=mspec.get("anchor"),
+                                    sshift=int(mspec.get("sshift", 0)) + sshift,
+                                    eshift=int(mspec.get("eshift", 0)) + eshift,
+                                )
+                                temp_model_vts.append(vt_name)
+                                expr = worker.nan_to_zero_expr(vt_name) if nan_as_zero else vt_name
+                        elif rname in self._user_vtracks and not hm_func_explicit and sshift == 0 and eshift == 0:
                             expr = worker.nan_to_zero_expr(rname) if nan_as_zero else rname
                             row_func = self._user_vtracks[rname].get("func", "vtrack")
                         elif pm.gtrack_exists(rname):
@@ -815,14 +1587,159 @@ class MishaEngine:
                         heatmap_specs.pop(tid, None)
                         heatmap_bins.pop(tid, None)
 
+                elif kind == "model":
+                    model_alias = str(req.get("model_alias") or "").strip()
+                    head = str(req.get("head") or "").strip()
+                    edit_id = req.get("edit_id")
+                    edit_id = str(edit_id).strip() if edit_id else None
+                    mrec = self._models.get(model_alias)
+                    if mrec is None:
+                        results[tid] = {
+                            "id": tid,
+                            "error": f"Model '{model_alias}' is not loaded in this session.",
+                        }
+                        continue
+                    head_meta = next((h for h in mrec["heads"] if h["name"] == head), None)
+                    if head_meta is None:
+                        results[tid] = {
+                            "id": tid,
+                            "error": f"Head '{head}' not found on model '{model_alias}'.",
+                        }
+                        continue
+                    if head_meta.get("disabled_reason"):
+                        results[tid] = {"id": tid, "error": head_meta["disabled_reason"]}
+                        continue
+                    if edit_id is not None and edit_id not in self._seq_edits:
+                        results[tid] = {
+                            "id": tid,
+                            "error": f"Sequence edit '{edit_id}' is not defined in this session.",
+                        }
+                        continue
+
+                    raw_stride = req.get("stride")
+                    eff_stride = int(mrec["stride"]) if raw_stride is None else int(raw_stride)
+                    if eff_stride <= 0 or eff_stride > mrec["out_span"] or eff_stride % mrec["bin_size"] != 0:
+                        results[tid] = {
+                            "id": tid,
+                            "error": (
+                                f"stride={eff_stride} must be a positive multiple of bin_size={mrec['bin_size']} "
+                                f"and <= output span ({mrec['out_span']} bp)."
+                            ),
+                        }
+                        continue
+                    n_win = estimate_model_windows(span, mrec["out_span"], eff_stride, sshift, eshift)
+                    if n_win > self.max_model_windows:
+                        max_span = max_span_for_windows(self.max_model_windows, mrec["out_span"], eff_stride)
+                        max_span_lbl = f"{max_span / 1000:.0f} kb" if max_span >= 1000 else f"{max_span} bp"
+                        results[tid] = {
+                            "id": tid,
+                            "mode": "zoom_in",
+                            "zoom_required": True,
+                            "model_alias": model_alias,
+                            "needed_windows": int(n_win),
+                            "max_windows": int(self.max_model_windows),
+                            "max_span": int(max_span),
+                            "message": (
+                                f"Zoom in to ≤ {max_span_lbl} to run live model '{model_alias}' "
+                                f"({n_win:,} > {self.max_model_windows:,} window limit)"
+                            ),
+                        }
+                        continue
+
+                    m_func = "avg" if (not func or func.lower() == "mean") else func.lower()
+                    if m_func == "stdev":
+                        m_func = "stddev"
+                    if m_func not in MODEL_VTRACK_FUNCS:
+                        m_func = "avg"
+                    if head_meta.get("scalar") and m_func == "sum":
+                        m_func = "avg"
+
+                    native_bin = int(mrec["bin_size"])
+                    if raw_binsize in ("auto", None, ""):
+                        req_bin = max(native_bin, auto_binsize)
+                        requested_label = "auto"
+                    elif raw_binsize == "native":
+                        req_bin = native_bin
+                        requested_label = "native"
+                    else:
+                        try:
+                            req_bin = max(1, int(raw_binsize))
+                        except (TypeError, ValueError):
+                            req_bin = max(native_bin, auto_binsize)
+                        requested_label = req_bin
+
+                    clamped = req_bin < min_safe_bin
+                    eff_bin = min_safe_bin if clamped else req_bin
+
+                    # Use canonical registered vtrack when no per-track overrides are set,
+                    # else bind an internal _mb_q_* vtrack sharing the same runner & cache.
+                    req_vt_name = str(req.get("vtrack_name") or "").strip() or default_model_vtrack_name(
+                        model_alias, head, edit_id
+                    )
+                    if (
+                        req_vt_name in self._model_vtracks
+                        and self._model_vtracks[req_vt_name]["func"] == m_func
+                        and self._model_vtracks[req_vt_name]["stride"] == eff_stride
+                        and self._model_vtracks[req_vt_name]["sshift"] == sshift
+                        and self._model_vtracks[req_vt_name]["eshift"] == eshift
+                        and self._model_vtracks[req_vt_name]["edit_id"] == edit_id
+                    ):
+                        vt_use = req_vt_name
+                    else:
+                        vt_use = next_vt_name()
+                        self._bind_model_vtrack_locked(
+                            vt_name=vt_use,
+                            rec=mrec,
+                            head=head,
+                            func=m_func,
+                            stride=eff_stride,
+                            edit_id=edit_id,
+                            anchor=self._seq_edits[edit_id]["anchor"] if edit_id else None,
+                            sshift=sshift,
+                            eshift=eshift,
+                        )
+                        temp_model_vts.append(vt_use)
+
+                    expr = worker.nan_to_zero_expr(vt_use) if nan_as_zero else vt_use
+                    binned_groups.setdefault(eff_bin, []).append(
+                        {
+                            "id": tid,
+                            "col": f"c_{idx}",
+                            "expr": expr,
+                            "requested_binsize": requested_label,
+                            "effective_binsize": eff_bin,
+                            "clamped": clamped,
+                            "func": m_func,
+                            "track_type": "model",
+                            "native_bin_size": native_bin,
+                        }
+                    )
+
                 elif kind == "expr":
                     raw_expr = str(req.get("expr", "")).strip()
                     if not raw_expr:
                         results[tid] = {"id": tid, "error": "Empty expression"}
                         continue
+                    ref_models = self._referenced_model_vtracks_locked(raw_expr)
+                    if ref_models:
+                        zoom_block = self._check_model_window_budget_locked(ref_models, span)
+                        if zoom_block is not None:
+                            results[tid] = {"id": tid, **zoom_block}
+                            continue
                     if raw_binsize in ("auto", "native", None, ""):
-                        req_bin = auto_binsize
-                        requested_label = "auto"
+                        if ref_models:
+                            min_m_bin = min(
+                                (
+                                    int(self._models[self._model_vtracks[v]["model_alias"]]["bin_size"])
+                                    for v in ref_models
+                                    if self._model_vtracks[v]["model_alias"] in self._models
+                                ),
+                                default=1,
+                            )
+                            req_bin = min_m_bin if raw_binsize == "native" else max(min_m_bin, auto_binsize)
+                        else:
+                            req_bin = auto_binsize
+                        requested_label = "auto" if raw_binsize != "native" else "native"
                     else:
                         try:
                             req_bin = max(1, int(raw_binsize))
@@ -846,7 +1763,7 @@ class MishaEngine:
                             "effective_binsize": eff_bin,
                             "clamped": clamped,
                             "func": "expr",
-                            "track_type": "expr",
+                            "track_type": "model_expr" if ref_models else "expr",
                             "native_bin_size": None,
                         }
                     )
@@ -1133,12 +2050,22 @@ class MishaEngine:
                     "count": len(row_tracks),
                 }
 
+        with self._lock:
+            model_stats = {
+                alias: {
+                    "n_forward_passes": int(getattr(rec["runner"], "n_forward_passes", 0)),
+                    "n_windows_scored": int(getattr(rec["runner"], "n_windows_scored", 0)),
+                }
+                for alias, rec in self._models.items()
+            }
+
         return {
             "chrom": chrom,
             "start": start,
             "end": end,
             "span": span,
             "auto_binsize": auto_binsize,
+            "model_stats": model_stats,
             "tracks": [results.get(str(r.get("id", f"t_{i}")), {"id": str(r.get("id", f"t_{i}")), "error": "Missing"}) for i, r in enumerate(tracks)],
         }
 
@@ -1224,6 +2151,24 @@ class MishaEngine:
             if resolved is None:
                 raise ValueError(f"Unknown chromosome: {chrom}")
             chrom = resolved
+        with self._lock:
+            ref_models = self._referenced_model_vtracks_locked(expr)
+            if ref_models:
+                if not chrom:
+                    raise ValueError(
+                        "Whole-genome gquantiles is disabled for live ML model virtual tracks. "
+                        "Select a single chromosome or materialize the track via pymisha_nn.gtrack_create_from_model()."
+                    )
+                chrom_len = self.chrom_sizes[chrom]
+                block = self._check_model_window_budget_locked(ref_models, chrom_len, limit_multiplier=4)
+                if block is not None:
+                    raise ValueError(
+                        f"Chromosome {chrom} exceeds the live model window cap for gquantiles "
+                        f"({block['needed_windows']:,} > {block['max_windows']:,} windows). "
+                        "Increase --model-max-windows or materialize the track to disk."
+                    )
+                val = worker.run_quantile(None, expr, p, chrom, chrom_len, bool(nan_as_zero), iterator)
+                return {"expr": expr, "percentile": p, "chrom": chrom, "value": val}
         # Genome-wide quantiles can be slow: run in the worker process, not under self._lock.
         val = self._run_heavy(
             worker.run_quantile,
@@ -1258,6 +2203,40 @@ class MishaEngine:
             if resolved is None:
                 raise ValueError(f"Unknown chromosome: {chrom}")
             chrom = resolved
+
+        with self._lock:
+            ref_models = list(
+                dict.fromkeys(
+                    self._referenced_model_vtracks_locked(expr)
+                    + self._referenced_model_vtracks_locked(rank_track or "")
+                )
+            )
+            if ref_models:
+                if not chrom:
+                    raise ValueError(
+                        "Whole-genome gscreen is disabled for live ML model virtual tracks. "
+                        "Select a single chromosome or materialize the track via pymisha_nn.gtrack_create_from_model()."
+                    )
+                chrom_len = self.chrom_sizes[chrom]
+                block = self._check_model_window_budget_locked(ref_models, chrom_len, limit_multiplier=4)
+                if block is not None:
+                    raise ValueError(
+                        f"Chromosome {chrom} exceeds the live model window cap for gscreen "
+                        f"({block['needed_windows']:,} > {block['max_windows']:,} windows). "
+                        "Increase --model-max-windows or materialize the track to disk."
+                    )
+                res = worker.run_screen(None, expr, chrom, chrom_len, it, max_regions, rank_track)
+                regions = res["regions"]
+                return {
+                    "expr": expr,
+                    "chrom": chrom,
+                    "iterator": it,
+                    "total": res["total"],
+                    "truncated": res["total"] > len(regions),
+                    "ranked": res["ranked"],
+                    "rank_note": res["rank_note"],
+                    "regions": regions,
+                }
 
         # gscreen over a whole genome can take minutes: run it in the worker process so
         # viewport requests are not blocked behind self._lock meanwhile.
@@ -1987,4 +2966,119 @@ class MishaEngine:
             "total": total,
             "truncated": truncated,
             "hits": hits,
+        }
+
+    # ------------------------------------------------------------------
+    # 2D Fragment Stores (pyvplot .frags.npz)
+    # ------------------------------------------------------------------
+
+    def get_fragment_capabilities(self) -> dict[str, Any]:
+        return get_fragment_capabilities(
+            allow_runtime_load=self.allow_runtime_frag_load,
+            frags_root=str(self.frags_root) if self.frags_root is not None else None,
+        )
+
+    def list_fragment_stores(self) -> list[dict[str, Any]]:
+        with self._frag_lock:
+            return [serialize_fragment_record(r) for r in self._frag_stores.values()]
+
+    def discover_fragment_stores(self, directory: str) -> dict[str, Any]:
+        target = validate_fragment_path(
+            directory,
+            allow_runtime_load=self.allow_runtime_frag_load,
+            frags_root=str(self.frags_root) if self.frags_root is not None else None,
+        )
+        return {
+            "path": str(target),
+            "files": discover_fragment_files(target),
+        }
+
+    def load_fragment_store(
+        self,
+        path: str | Path,
+        *,
+        alias: str | None = None,
+        names: list[str] | None = None,
+        check_policy: bool = True,
+    ) -> list[dict[str, Any]]:
+        if check_policy:
+            target = validate_fragment_path(
+                str(path),
+                allow_runtime_load=self.allow_runtime_frag_load,
+                frags_root=str(self.frags_root) if self.frags_root is not None else None,
+            )
+        else:
+            target = Path(path).expanduser().resolve()
+
+        loaded: list[dict[str, Any]] = []
+        if target.is_dir():
+            files = discover_fragment_files(target)
+            if names:
+                want = set(names)
+                files = [f for f in files if f["name"] in want or f["alias"] in want]
+            if not files:
+                raise ValueError(f"No .frags.npz files found in {target}")
+            for item in files:
+                rec = load_fragment_record(item["path"], alias=item["alias"])
+                with self._frag_lock:
+                    self._frag_stores[rec["alias"]] = rec
+                loaded.append(serialize_fragment_record(rec))
+            return loaded
+
+        rec = load_fragment_record(target, alias=alias)
+        with self._frag_lock:
+            self._frag_stores[rec["alias"]] = rec
+        loaded.append(serialize_fragment_record(rec))
+        return loaded
+
+    def unload_fragment_store(self, alias: str) -> bool:
+        with self._frag_lock:
+            return self._frag_stores.pop(alias, None) is not None
+
+    def query_fragments(
+        self,
+        chrom: str,
+        start: int,
+        end: int,
+        tracks: list[dict[str, Any]],
+        width_px: int = 1000,
+        view_token: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
+        chrom, start, end = self.clamp_region(chrom, start, end)
+        self.check_view(view_token)
+        out_tracks: list[dict[str, Any]] = []
+        for spec in tracks:
+            self.check_view(view_token)
+            tid = str(spec.get("id") or "")
+            alias = str(spec.get("alias") or "")
+            with self._frag_lock:
+                rec = self._frag_stores.get(alias)
+            if rec is None:
+                out_tracks.append({
+                    "id": tid,
+                    "alias": alias,
+                    "error": f"Fragment store '{alias}' is not loaded.",
+                })
+                continue
+            try:
+                res = query_fragment_window(
+                    rec,
+                    chrom,
+                    start,
+                    end,
+                    feature=str(spec.get("feature") or "cuts"),
+                    min_len=int(spec.get("min_len") or DEFAULT_FRAG_MIN_LEN),
+                    max_len=int(spec.get("max_len") or DEFAULT_FRAG_MAX_LEN),
+                    render_mode=str(spec.get("render_mode") or "auto"),
+                    width_px=int(width_px or 1000),
+                )
+                res["id"] = tid
+                out_tracks.append(res)
+            except Exception as exc:
+                out_tracks.append({"id": tid, "alias": alias, "error": str(exc)})
+        return {
+            "chrom": chrom,
+            "start": start,
+            "end": end,
+            "tracks": out_tracks,
         }

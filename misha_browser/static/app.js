@@ -40,6 +40,7 @@
   ];
 
   const FUNC_OPTIONS = ["sum", "max", "avg", "min", "stdev", "lse"];
+  const MODEL_FUNC_OPTIONS = ["avg", "max", "min", "sum", "stddev", "lse"];
   const HM_SWATCH_GRADIENTS = {
     viridis: "linear-gradient(90deg, #440154, #21918c, #fde725)",
     magma: "linear-gradient(90deg, #000004, #b73779, #fcfdbf)",
@@ -63,12 +64,23 @@
     end: 100000,
     history: [],
     historyIdx: -1,
-    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'pssm_hits'|'genes'|'interval', ... }
+    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'model'|'pssm_hits'|'genes'|'interval', ... }
     pssmMap: {},
+    modelMap: {},
+    modelVtrackSet: new Set(),
+    fragMap: {},
+    showEditBands: true,
+    modelExpanded: {},
+    modelPending: {},
+    modelAbortCtrl: null,
+    modelFetchTimer: null,
+    modelViewSeq: 0,
+    mlDiscoveredRuns: [],
     data: {
       cytobands: null,
       sequence: null,
       signals: {}, // id -> response (also stores heatmap responses)
+      fragments: {}, // id -> 2D FragmentStore response
       pssmHits: {}, // id -> response
       genes: null,
       intervals: {}, // name -> response
@@ -125,6 +137,8 @@
     sessionImportInput: document.getElementById("session-import-input"),
     yamlImportInput: document.getElementById("yaml-import-input"),
     btnShareLink: document.getElementById("btn-share-link"),
+    btnOpenModel: document.getElementById("btn-open-model"),
+    btnOpenFrags: document.getElementById("btn-open-frags"),
     btnOpenPssm: document.getElementById("btn-open-pssm"),
     btnOpenExpr: document.getElementById("btn-open-expr"),
     btnCopyMenu: document.getElementById("btn-copy-menu"),
@@ -135,11 +149,17 @@
     intervalList: document.getElementById("interval-list"),
     pssmList: document.getElementById("pssm-list"),
     vtrackList: document.getElementById("vtrack-list"),
+    modelList: document.getElementById("model-list"),
+    editList: document.getElementById("edit-list"),
+    mlStatusBar: document.getElementById("ml-status-bar"),
+    modelCompareBar: document.getElementById("model-compare-bar"),
     peakList: document.getElementById("peak-list"),
     countTracks: document.getElementById("count-tracks"),
     countIntervals: document.getElementById("count-intervals"),
     countPssms: document.getElementById("count-pssms"),
     countVtracks: document.getElementById("count-vtracks"),
+    countModels: document.getElementById("count-models"),
+    countEdits: document.getElementById("count-edits"),
     countPeaks: document.getElementById("count-peaks"),
     dbPathLabel: document.getElementById("db-path-label"),
     ideogramChromLabel: document.getElementById("ideogram-chrom-label"),
@@ -155,7 +175,18 @@
     tooltip: document.getElementById("tooltip"),
     exprModal: document.getElementById("expr-modal"),
     btnCloseModal: document.getElementById("btn-close-modal"),
+    modelModal: document.getElementById("model-modal"),
+    btnCloseModelModal: document.getElementById("btn-close-model-modal"),
+    btnLoadModelSidebar: document.getElementById("btn-load-model-sidebar"),
+    btnNewEditSidebar: document.getElementById("btn-new-edit-sidebar"),
+    btnToggleEditBands: document.getElementById("btn-toggle-edit-bands"),
+    btnClearAllEdits: document.getElementById("btn-clear-all-edits"),
+    btnClearModelCache: document.getElementById("btn-clear-model-cache"),
     btnNewHeatmapSidebar: document.getElementById("btn-new-heatmap-sidebar"),
+    btnLoadFragsSidebar: document.getElementById("btn-load-frags-sidebar"),
+    fragStoresSection: document.getElementById("frag-stores-section"),
+    fragStoreList: document.getElementById("frag-store-list"),
+    countFrags: document.getElementById("count-frags"),
     btnNewVtrackSidebar: document.getElementById("btn-new-vtrack-sidebar"),
     btnNewPssmSidebar: document.getElementById("btn-new-pssm-sidebar"),
     canvasPssmLogo: document.getElementById("canvas-pssm-logo"),
@@ -457,6 +488,28 @@
       if (t.color) o.color = t.color;
       if (t.height && t.height !== 54) o.height = t.height;
       return o;
+    } else if (t.kind === "fragments") {
+      o.fragAlias = t.fragAlias;
+      if (t.feature && t.feature !== "cuts") o.feature = t.feature;
+      if (t.minLen != null && t.minLen !== 20) o.minLen = t.minLen;
+      if (t.maxLen != null && t.maxLen !== 300) o.maxLen = t.maxLen;
+      if (t.renderMode && t.renderMode !== "auto") o.renderMode = t.renderMode;
+      if (t.dotSize != null && t.dotSize !== 2.2) o.dotSize = t.dotSize;
+      if (t.dotAlpha != null && t.dotAlpha !== 0.48) o.dotAlpha = t.dotAlpha;
+      if (t.label) o.label = t.label;
+      if (t.height && t.height !== 156) o.height = t.height;
+      return o;
+    } else if (t.kind === "model") {
+      o.modelAlias = t.modelAlias;
+      o.head = t.head;
+      if (t.editId) o.editId = t.editId;
+      if (t.vtrackName) o.vtrackName = t.vtrackName;
+      if (t.label) o.label = t.label;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.func && t.func !== "avg") o.func = t.func;
+      if (t.style && t.style !== "area") o.style = t.style;
+      if (t.color) o.color = t.color;
+      if (t.height && t.height !== 86) o.height = t.height;
     } else if (t.kind === "pwm" || t.kind === "pssm_hits") {
       o.pssmId = t.pssmId;
       if (t.label) o.label = t.label;
@@ -491,6 +544,10 @@
     const payload = { v: 2, tracks: state.tracks.map(compactTrackForUrl) };
     const vts = state.meta?.vtracks || [];
     if (vts.length > 0) payload.vtracks = vts;
+    const seqEdits = state.meta?.seq_edits || [];
+    if (seqEdits.length > 0) payload.seqEdits = seqEdits;
+    const mvts = collectActiveModelVtracks();
+    if (mvts.length > 0) payload.modelVtracks = mvts;
     const usedPssmIds = new Set(
       state.tracks.filter((t) => t.kind === "pwm" || t.kind === "pssm_hits").map((t) => t.pssmId)
     );
@@ -593,17 +650,222 @@
     } catch (_) {}
   }
 
-  function scheduleFetch(delayMs = 0) {
-    scheduleAutoSave();
-    if (state.fetchTimer) clearTimeout(state.fetchTimer);
-    if (delayMs <= 0) {
-      fetchViewportData();
-    } else {
-      state.fetchTimer = setTimeout(fetchViewportData, delayMs);
+  /* ML Model & 2D Fragment helpers */
+  function syncModelIndexes() {
+    const models = state.meta?.models || [];
+    state.modelMap = Object.fromEntries(models.map((m) => [m.alias, m]));
+    const mvts = state.meta?.model_vtracks || [];
+    state.modelVtrackSet = new Set(mvts.map((v) => v.name));
+    const frags = state.meta?.fragments || [];
+    state.fragMap = Object.fromEntries(frags.map((f) => [f.alias, f]));
+  }
+
+  function getActiveEditRanges() {
+    if (!state.showEditBands) return null;
+    const edits = state.meta?.seq_edits || [];
+    if (edits.length === 0) return null;
+    const out = [];
+    for (const ed of edits) {
+      for (const op of ed.ops || []) {
+        if (op.chrom === state.chrom) {
+          out.push({
+            editId: ed.id,
+            name: ed.name,
+            op: op.op,
+            start: op.start,
+            end: Math.max(op.start + 1, op.end),
+          });
+        }
+      }
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  function isModelSignalTrack(t) {
+    if (t.kind === "model") return true;
+    if (state.modelVtrackSet.size === 0) return false;
+    if (t.kind === "expr" && t.expr) {
+      const toks = String(t.expr).match(/[A-Za-z_][A-Za-z0-9_.]*/g) || [];
+      return toks.some((tok) => state.modelVtrackSet.has(tok));
+    }
+    if (t.kind === "heatmap" && Array.isArray(t.tracks)) {
+      return t.tracks.some((name) => state.modelVtrackSet.has(name));
+    }
+    return false;
+  }
+
+  function collectActiveModelVtracks() {
+    const allMvts = state.meta?.model_vtracks || [];
+    if (allMvts.length === 0) return [];
+    const byName = Object.fromEntries(allMvts.map((v) => [v.name, v]));
+    const used = new Map();
+    const addVt = (name) => {
+      if (name && byName[name] && !used.has(name)) used.set(name, { ...byName[name] });
+    };
+    for (const t of state.tracks) {
+      if (t.kind === "model") {
+        addVt(t.vtrackName);
+      } else if (t.kind === "expr" && t.expr) {
+        for (const tok of String(t.expr).match(/[A-Za-z_][A-Za-z0-9_.]*/g) || []) addVt(tok);
+      } else if (t.kind === "heatmap" && Array.isArray(t.tracks)) {
+        for (const rname of t.tracks) addVt(rname);
+      }
+    }
+    return [...used.values()];
+  }
+
+  function pruneTracksReferencingVtracks(removedVtNames, extraMatchFn = null) {
+    const vtSet = new Set(removedVtNames || []);
+    const removedIds = [];
+    let mutated = false;
+    state.tracks = state.tracks.filter((t) => {
+      if (extraMatchFn && extraMatchFn(t)) {
+        removedIds.push(t.id);
+        mutated = true;
+        return false;
+      }
+      if (vtSet.size > 0 && t.kind === "expr") {
+        const toks = String(t.expr || "").match(/[A-Za-z_][A-Za-z0-9_.]*/g) || [];
+        if (toks.some((tok) => vtSet.has(tok))) {
+          removedIds.push(t.id);
+          mutated = true;
+          return false;
+        }
+      }
+      if (vtSet.size > 0 && t.kind === "heatmap" && Array.isArray(t.tracks)) {
+        const nextRows = t.tracks.filter((r) => !vtSet.has(r));
+        if (nextRows.length !== t.tracks.length) {
+          mutated = true;
+          if (nextRows.length === 0) {
+            removedIds.push(t.id);
+            return false;
+          }
+          t.tracks = nextRows;
+          delete state.data.signals[t.id];
+        }
+      }
+      return true;
+    });
+    for (const tid of removedIds) {
+      delete state.data.signals[tid];
+      delete state.modelPending[tid];
+    }
+    return { removedIds, mutated };
+  }
+
+  function buildSignalTrackReq(t) {
+    return {
+      id: t.id,
+      kind: t.kind,
+      track: t.track || null,
+      tracks: t.kind === "heatmap" ? (t.tracks || []) : null,
+      expr: t.expr || null,
+      pssm_id: t.pssmId || null,
+      model_alias: t.kind === "model" ? (t.modelAlias || null) : null,
+      head: t.kind === "model" ? (t.head || null) : null,
+      edit_id: t.kind === "model" ? (t.editId || null) : null,
+      vtrack_name: t.kind === "model" ? (t.vtrackName || null) : null,
+      stride: t.kind === "model" && t.stride ? Number(t.stride) : null,
+      strand_mode: t.strandMode || "bidirect",
+      prior: t.prior ?? null,
+      rel_thresh: t.relThresh ?? null,
+      binsize: t.binsize,
+      func: t.func && t.func !== "auto" ? t.func : null,
+      nan_as_zero: !!t.nanAsZero,
+      sshift: Number(t.sshift || 0),
+      eshift: Number(t.eshift || 0),
+    };
+  }
+
+  function applyModelStats(modelStats) {
+    if (!modelStats || !state.meta?.models) return;
+    for (const m of state.meta.models) {
+      const st = modelStats[m.alias];
+      if (!st) continue;
+      m.n_forward_passes = st.n_forward_passes;
+      m.n_windows_scored = st.n_windows_scored;
+      const metaEl = document.getElementById(`ml_stats_${m.alias}`);
+      if (metaEl) {
+        metaEl.textContent = `${st.n_forward_passes} fwd / ${st.n_windows_scored} win`;
+      }
     }
   }
 
-  async function fetchViewportData() {
+  function scheduleFetch(delayMs = 0) {
+    scheduleAutoSave();
+    if (state.fetchTimer) clearTimeout(state.fetchTimer);
+    const immediate = delayMs <= 0;
+    if (immediate) {
+      fetchViewportData(true);
+    } else {
+      state.fetchTimer = setTimeout(() => fetchViewportData(false), delayMs);
+    }
+  }
+
+  function scheduleModelFetch(modelTracks, chrom, start, end, widthPx, delayMs) {
+    if (state.modelFetchTimer) clearTimeout(state.modelFetchTimer);
+    if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
+    if (!modelTracks || modelTracks.length === 0) {
+      state.modelPending = {};
+      return;
+    }
+    for (const t of modelTracks) state.modelPending[t.id] = true;
+    updateTrackBadges();
+    redrawAll();
+
+    const run = async () => {
+      const ctrl = new AbortController();
+      state.modelAbortCtrl = ctrl;
+      const sig = ctrl.signal;
+      state.modelViewSeq += 1;
+      const viewHeaders = {
+        "X-View-Client": `${VIEW_CLIENT_ID}:ml`,
+        "X-View-Seq": String(state.modelViewSeq),
+      };
+      const t0 = performance.now();
+      const payload = {
+        chrom,
+        start,
+        end,
+        width_px: widthPx,
+        tracks: modelTracks.map(buildSignalTrackReq),
+      };
+      try {
+        const res = await apiJson("/api/signals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...viewHeaders },
+          body: JSON.stringify(payload),
+          signal: sig,
+        });
+        if (sig.aborted) return;
+        for (const tr of res.tracks || []) {
+          state.data.signals[tr.id] = tr;
+          delete state.modelPending[tr.id];
+        }
+        applyModelStats(res.model_stats);
+        const ms = Math.round(performance.now() - t0);
+        setStatus(
+          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 ML ${modelTracks.length} track${modelTracks.length === 1 ? "" : "s"} in ${ms} ms`
+        );
+        updateTrackBadges();
+        redrawAll();
+      } catch (err) {
+        if (err.name === "AbortError" || err.name === "StaleError") return;
+        for (const t of modelTracks) {
+          delete state.modelPending[t.id];
+          state.data.signals[t.id] = { id: t.id, error: err.message };
+        }
+        updateTrackBadges();
+        redrawAll();
+        setStatus(`ML query error: ${err.message}`);
+      }
+    };
+
+    if (delayMs <= 0) run();
+    else state.modelFetchTimer = setTimeout(run, delayMs);
+  }
+
+  async function fetchViewportData(immediate = true) {
     if (state.abortCtrl) state.abortCtrl.abort();
     const ctrl = new AbortController();
     state.abortCtrl = ctrl;
@@ -623,38 +885,30 @@
     state.isLoading = true;
     setStatus(`Querying ${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)}...`);
 
-    const signalTracks = state.tracks.filter(
-      (t) => t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap"
+    const allSignalTracks = state.tracks.filter(
+      (t) => t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model"
     );
+    const fastSignalTracks = allSignalTracks.filter((t) => !isModelSignalTrack(t));
+    const modelSignalTracks = allSignalTracks.filter((t) => isModelSignalTrack(t));
+
+    // Decouple live ML model inference from fast C++ disk track queries so panning stays smooth!
+    scheduleModelFetch(modelSignalTracks, chrom, start, end, widthPx, immediate ? 0 : 180);
+
     const pssmHitTracks = state.tracks.filter((t) => t.kind === "pssm_hits");
+    const fragTracks = state.tracks.filter((t) => t.kind === "fragments");
     const geneTrack = state.tracks.find((t) => t.kind === "genes");
     const intervalTracks = state.tracks.filter((t) => t.kind === "interval");
 
     const promises = [];
 
-    // 1. Batched signal & heatmap tracks (unified gextract on backend!)
-    if (signalTracks.length > 0) {
+    // 1. Batched fast signal & heatmap tracks (unified gextract on backend!)
+    if (fastSignalTracks.length > 0) {
       const payload = {
         chrom,
         start,
         end,
         width_px: widthPx,
-        tracks: signalTracks.map((t) => ({
-          id: t.id,
-          kind: t.kind,
-          track: t.track || null,
-          tracks: t.kind === "heatmap" ? (t.tracks || []) : null,
-          expr: t.expr || null,
-          pssm_id: t.pssmId || null,
-          strand_mode: t.strandMode || "bidirect",
-          prior: t.prior ?? null,
-          rel_thresh: t.relThresh ?? null,
-          binsize: t.binsize,
-          func: t.func && t.func !== "auto" ? t.func : null,
-          nan_as_zero: !!t.nanAsZero,
-          sshift: Number(t.sshift || 0),
-          eshift: Number(t.eshift || 0),
-        })),
+        tracks: fastSignalTracks.map(buildSignalTrackReq),
       };
       promises.push(
         apiJson("/api/signals", {
@@ -663,7 +917,7 @@
           body: JSON.stringify(payload),
           signal: sig,
         }).then((res) => {
-          const trackById = Object.fromEntries(signalTracks.map((t) => [t.id, t]));
+          const trackById = Object.fromEntries(fastSignalTracks.map((t) => [t.id, t]));
           for (const tr of res.tracks || []) {
             state.data.signals[tr.id] = tr;
             // Lazily enrich trackMap metadata on large (>500 track) DBs
@@ -741,6 +995,43 @@
       );
     }
 
+    // 6. 2D Fragment Cut-End / V-Plot Tracks (pyvplot FragmentStore)
+    if (fragTracks.length > 0) {
+      const fPayload = {
+        chrom,
+        start,
+        end,
+        width_px: widthPx,
+        tracks: fragTracks.map((ft) => ({
+          id: ft.id,
+          alias: ft.fragAlias,
+          feature: ft.feature || "cuts",
+          min_len: Number(ft.minLen ?? 20),
+          max_len: Number(ft.maxLen ?? 300),
+          render_mode: ft.renderMode || "auto",
+        })),
+      };
+      promises.push(
+        apiJson("/api/fragments/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...viewHeaders },
+          body: JSON.stringify(fPayload),
+          signal: sig,
+        })
+          .then((res) => {
+            for (const ft of res.tracks || []) {
+              state.data.fragments[ft.id] = ft;
+            }
+          })
+          .catch((err) => {
+            if (err.name === "AbortError" || err.name === "StaleError") throw err;
+            for (const ft of fragTracks) {
+              state.data.fragments[ft.id] = { id: ft.id, error: err.message };
+            }
+          })
+      );
+    }
+
     try {
       await Promise.all(promises);
       if (sig.aborted) return;
@@ -764,7 +1055,7 @@
     const groupBounds = {};
 
     for (const t of state.tracks) {
-      if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm") continue;
+      if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm" && t.kind !== "model") continue;
       const td = state.data.signals[t.id];
       const local = R.computeSignalBounds(t, td);
       perTrack[t.id] = local;
@@ -781,7 +1072,7 @@
 
     const finalBounds = {};
     for (const t of state.tracks) {
-      if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm") continue;
+      if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm" && t.kind !== "model") continue;
       if (t.scaleMode === "fixed") {
         const lo = Number.isFinite(Number(t.yMin)) ? Number(t.yMin) : 0;
         const hi = Number.isFinite(Number(t.yMax)) ? Number(t.yMax) : 10;
@@ -797,8 +1088,9 @@
 
   /* Redraw All Canvases */
   function redrawAll() {
+    const editRanges = getActiveEditRanges();
     R.drawIdeogram(el.canvasIdeogram, state.data.cytobands, state.start, state.end, state.theme);
-    R.drawRuler(el.canvasRuler, state.start, state.end, state.theme, state.hoverX, state.selection);
+    R.drawRuler(el.canvasRuler, state.start, state.end, state.theme, state.hoverX, state.selection, editRanges);
     R.drawSequence(
       el.canvasSequence,
       state.start,
@@ -806,7 +1098,8 @@
       state.data.sequence,
       state.theme,
       state.hoverX,
-      state.selection
+      state.selection,
+      editRanges
     );
 
     const yBoundsMap = computeAllYBounds();
@@ -814,7 +1107,7 @@
     for (const t of state.tracks) {
       const canvas = document.getElementById(`canvas_${t.id}`);
       if (!canvas) continue;
-      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
+      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "model") {
         const td = state.data.signals[t.id];
         R.drawSignalTrack(
           canvas,
@@ -825,7 +1118,8 @@
           yBoundsMap[t.id],
           state.theme,
           state.hoverX,
-          state.selection
+          state.selection,
+          { editRanges, isPending: !!state.modelPending[t.id] }
         );
       } else if (t.kind === "heatmap") {
         R.drawHeatmapTrack(
@@ -837,8 +1131,17 @@
           state.theme,
           state.hoverX,
           state.hoverTrackId === t.id ? state.hoverY : null,
-          state.selection
+          state.selection,
+          { editRanges, isPending: !!state.modelPending[t.id] }
         );
+      } else if (t.kind === "fragments") {
+        R.drawFragmentsTrack(canvas, state.data.fragments[t.id], state.start, state.end, t, {
+          theme: state.theme,
+          hoverX: state.hoverX,
+          hoverY: state.hoverTrackId === t.id ? state.hoverY : null,
+          selection: state.selection,
+          editRanges,
+        });
       } else if (t.kind === "pssm_hits") {
         state.hitBoxes[t.id] = R.drawPssmHitsTrack(
           canvas,
@@ -953,7 +1256,7 @@
     return track;
   }
 
-  function addExpressionTrack({ label, expr, binsize = "auto", style = "area", color, nanAsZero = false }) {
+  function addExpressionTrack({ label, expr, binsize = "auto", style = "area", color, nanAsZero = false, scaleMode = "auto" }) {
     const track = {
       id: genId("expr"),
       kind: "expr",
@@ -965,7 +1268,7 @@
       style,
       color: color || nextColor(),
       height: 92,
-      scaleMode: "auto",
+      scaleMode,
       yMin: 0,
       yMax: 10,
       logScale: false,
@@ -979,6 +1282,95 @@
     state.tracks.push(track);
     renderTrackList();
     scheduleFetch(0);
+    return track;
+  }
+
+  async function addModelTrack(modelAlias, head, opts = {}) {
+    const model = state.modelMap[modelAlias];
+    let vtrackName = opts.vtrackName || null;
+    if (model && !opts.skipRegister) {
+      try {
+        const res = await apiJson(`/api/models/${encodeURIComponent(modelAlias)}/vtracks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            head,
+            func: opts.func || "avg",
+            edit_id: opts.editId || null,
+          }),
+        });
+        state.meta.models = res.models;
+        state.meta.model_vtracks = res.model_vtracks;
+        syncModelIndexes();
+        vtrackName = res.created?.[0]?.name || vtrackName;
+        renderModelsSidebar();
+      } catch (err) {
+        setStatus(`Model vtrack error: ${err.message}`);
+        return null;
+      }
+    }
+    const editRec = opts.editId
+      ? (state.meta?.seq_edits || []).find((e) => e.id === opts.editId)
+      : null;
+    const defaultLabel = editRec
+      ? `${modelAlias}:${head} [${editRec.name}]`
+      : `${modelAlias}:${head}`;
+    const headMeta = model?.heads?.find((h) => h.name === head);
+    const track = {
+      id: genId("ml"),
+      kind: "model",
+      modelAlias,
+      head,
+      editId: opts.editId || null,
+      vtrackName,
+      label: opts.label || defaultLabel,
+      description: `ML model ${modelAlias} (${head})${headMeta?.description ? " — " + headMeta.description : ""}${vtrackName ? ` [vtrack: ${vtrackName}]` : ""}`,
+      binsize: opts.binsize ?? "auto",
+      func: opts.func || "avg",
+      style: opts.style || (headMeta?.scalar ? "line" : "area"),
+      color: opts.color || nextColor(),
+      height: opts.height || 86,
+      scaleMode: opts.scaleMode || "auto",
+      yMin: opts.yMin ?? 0,
+      yMax: opts.yMax ?? 10,
+      logScale: !!opts.logScale,
+      smoothWindow: opts.smoothWindow || 0,
+      zscore: !!opts.zscore,
+      hlines: Array.isArray(opts.hlines) ? opts.hlines : [],
+      nanAsZero: !!opts.nanAsZero,
+      sshift: opts.sshift || 0,
+      eshift: opts.eshift || 0,
+    };
+    state.tracks.push(track);
+    renderTrackList();
+    if (!opts.deferFetch) scheduleFetch(0);
+    return track;
+  }
+
+  function addFragmentsTrack(fragAlias, opts = {}) {
+    const st = state.fragMap[fragAlias];
+    const feat = opts.feature || "cuts";
+    const minLen = Number(opts.minLen ?? 20);
+    const maxLen = Number(opts.maxLen ?? 300);
+    const featTag = feat === "midpoint" ? "mid" : feat === "cuts_left" ? "left" : feat === "cuts_right" ? "right" : "cuts";
+    const track = {
+      id: genId("frg"),
+      kind: "fragments",
+      fragAlias,
+      feature: feat,
+      minLen,
+      maxLen,
+      renderMode: opts.renderMode || "auto",
+      dotSize: Number(opts.dotSize ?? 2.2),
+      dotAlpha: Number(opts.dotAlpha ?? 0.48),
+      label: opts.label || `${fragAlias} (${featTag})`,
+      description: `2D pyvplot FragmentStore (${fragAlias})${st ? ` — ${st.n_fragments.toLocaleString()} frags, ${st.assay}` : ""}`,
+      height: opts.height || 156,
+      color: "#d73027",
+    };
+    state.tracks.push(track);
+    renderTrackList();
+    if (!opts.deferFetch) scheduleFetch(0);
     return track;
   }
 
@@ -1088,7 +1480,9 @@
   function removeTrack(id) {
     state.tracks = state.tracks.filter((t) => t.id !== id);
     delete state.data.signals[id];
+    delete state.data.fragments[id];
     delete state.data.pssmHits[id];
+    delete state.modelPending[id];
     delete state.hitBoxes[id];
     if (state.activePopoverTrackId === id) closeTrackPopover();
     renderTrackList();
@@ -1124,7 +1518,7 @@
       const row = document.createElement("div");
       row.className = "track-row";
       row.dataset.tid = t.id;
-      const maxH = t.kind === "heatmap" ? 640 : 420;
+      const maxH = t.kind === "heatmap" || t.kind === "fragments" ? 640 : 420;
       row.style.height = `${Math.max(36, Math.min(maxH, safeNum(t.height, 80)))}px`;
 
       const gutter = document.createElement("div");
@@ -1135,10 +1529,12 @@
       head.className = "track-head-row";
       const titleTip = t.description ? `${t.label}\n${t.description}` : t.label;
       const hasSettings =
-        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap";
+        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model" || t.kind === "fragments";
       const swatchHtml =
         t.kind === "heatmap"
           ? `<span class="hm-swatch" style="background:${HM_SWATCH_GRADIENTS[t.colormap] || HM_SWATCH_GRADIENTS.viridis}" title="Colormap: ${escapeHtml(t.colormap || "viridis")}"></span>`
+          : t.kind === "fragments"
+          ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#d73027 50%,#4575b4 50%)" title="2D FragmentStore (red=left, blue=right)"></span>`
           : `<span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>`;
       head.innerHTML = `
         ${swatchHtml}
@@ -1183,7 +1579,7 @@
       const ctrlRow = document.createElement("div");
       ctrlRow.className = "track-controls-row";
 
-      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
+      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "model") {
         // Bin size dropdown
         const binSel = document.createElement("select");
         binSel.className = "mini-select";
@@ -1191,7 +1587,7 @@
         const curBinStr = String(t.binsize);
         let foundPreset = false;
         for (const opt of BIN_OPTIONS) {
-          if (opt.value === "native" && t.kind !== "track") continue;
+          if (opt.value === "native" && t.kind !== "track" && t.kind !== "model") continue;
           const o = document.createElement("option");
           o.value = opt.value;
           o.textContent = opt.label;
@@ -1275,6 +1671,32 @@
             scheduleFetch(0);
           });
           ctrlRow.appendChild(stSel);
+        } else if (t.kind === "model") {
+          const fnSel = document.createElement("select");
+          fnSel.className = "mini-select";
+          fnSel.title = "Model bin aggregation function";
+          for (const fn of MODEL_FUNC_OPTIONS) {
+            const o = document.createElement("option");
+            o.value = fn;
+            o.textContent = fn;
+            if (fn === (t.func || "avg")) o.selected = true;
+            fnSel.appendChild(o);
+          }
+          fnSel.addEventListener("change", () => {
+            t.func = fnSel.value;
+            scheduleFetch(0);
+          });
+          ctrlRow.appendChild(fnSel);
+
+          const mtag = document.createElement("span");
+          mtag.className = t.editId ? "mini-badge ml-pending" : "mini-badge group-badge";
+          mtag.textContent = t.editId ? "KO" : "ML";
+          mtag.title = t.vtrackName ? `vtrack: ${t.vtrackName}` : `${t.modelAlias}:${t.head}`;
+          mtag.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openTrackPopover(t.id, mtag);
+          });
+          ctrlRow.appendChild(mtag);
         } else {
           const tag = document.createElement("span");
           tag.className = "mini-badge group-badge";
@@ -1451,6 +1873,63 @@
         cnt.id = `badge_eff_${t.id}`;
         cnt.textContent = "--";
         ctrlRow.appendChild(cnt);
+      } else if (t.kind === "fragments") {
+        const featSel = document.createElement("select");
+        featSel.className = "mini-select";
+        featSel.title = "Fragment feature to plot";
+        for (const [val, lbl] of [
+          ["cuts", "L/R cuts"],
+          ["cuts_left", "Left only"],
+          ["cuts_right", "Right only"],
+          ["midpoint", "Midpoints"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if (val === (t.feature || "cuts")) o.selected = true;
+          featSel.appendChild(o);
+        }
+        featSel.addEventListener("change", () => {
+          t.feature = featSel.value;
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(featSel);
+
+        const modeSel = document.createElement("select");
+        modeSel.className = "mini-select";
+        modeSel.title = "Render mode (Auto switches to 2D density when zoomed far out)";
+        for (const [val, lbl] of [
+          ["auto", "Auto"],
+          ["scatter", "Dots"],
+          ["density", "Density"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if (val === (t.renderMode || "auto")) o.selected = true;
+          modeSel.appendChild(o);
+        }
+        modeSel.addEventListener("change", () => {
+          t.renderMode = modeSel.value;
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(modeSel);
+
+        const lenBadge = document.createElement("span");
+        lenBadge.className = "mini-badge frag-badge";
+        lenBadge.textContent = `${t.minLen ?? 20}\u2013${t.maxLen ?? 300}bp`;
+        lenBadge.title = "Click to adjust fragment length range, dot size, and opacity";
+        lenBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, lenBadge);
+        });
+        ctrlRow.appendChild(lenBadge);
+
+        const cnt = document.createElement("span");
+        cnt.className = "mini-badge";
+        cnt.id = `badge_eff_${t.id}`;
+        cnt.textContent = "--";
+        ctrlRow.appendChild(cnt);
       } else if (t.kind === "interval") {
         const cnt = document.createElement("span");
         cnt.className = "mini-badge";
@@ -1480,7 +1959,7 @@
         const startY = e.clientY;
         const startH = t.height;
         const onMove = (ev) => {
-          const maxH = t.kind === "heatmap" ? 640 : 420;
+          const maxH = t.kind === "heatmap" || t.kind === "fragments" ? 640 : 420;
           t.height = Math.max(36, Math.min(maxH, startH + (ev.clientY - startY)));
           row.style.height = `${t.height}px`;
           redrawAll();
@@ -1506,12 +1985,20 @@
     for (const t of state.tracks) {
       const badge = document.getElementById(`badge_eff_${t.id}`);
       if (!badge) continue;
-      badge.classList.remove("clamped", "err-badge");
+      badge.classList.remove("clamped", "err-badge", "ml-pending");
 
-      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap") {
+      if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model") {
         const td = state.data.signals[t.id];
-        if (!td) {
+        if (state.modelPending[t.id]) {
+          badge.textContent = "ML\u2026";
+          badge.title = "Running live ML model inference...";
+          badge.classList.add("ml-pending");
+        } else if (!td) {
           badge.textContent = "...";
+        } else if (td.mode === "zoom_in" || td.zoom_required) {
+          badge.textContent = "zoom in";
+          badge.title = td.message || "Zoom in to run live ML model";
+          badge.classList.add("clamped");
         } else if (td.error) {
           badge.textContent = "error";
           badge.title = td.error;
@@ -1550,6 +2037,19 @@
           badge.textContent = `${hd.total} hits`;
           badge.title = `Threshold score >= ${hd.abs_thresh} (max ${hd.max_score})`;
         }
+      } else if (t.kind === "fragments") {
+        const fd = state.data.fragments[t.id];
+        if (!fd) badge.textContent = "...";
+        else if (fd.error) {
+          badge.textContent = "error";
+          badge.title = fd.error;
+          badge.classList.add("err-badge");
+        } else {
+          const nf = fd.n_fragments || 0;
+          const nfStr = nf >= 1000 ? `${(nf / 1000).toFixed(1)}k` : String(nf);
+          badge.textContent = fd.mode === "density" ? `${nfStr} (2D)` : `${nfStr} frags`;
+          badge.title = `${nf.toLocaleString()} fragments (${fd.min_len}\u2013${fd.max_len} bp)${fd.n_points ? ` \u2022 ${fd.n_points.toLocaleString()} unique dots` : ""}${fd.subsampled ? " (subsampled)" : ""}`;
+        }
       } else if (t.kind === "genes") {
         const gd = state.data.genes;
         badge.textContent = gd ? `${gd.total} genes` : "--";
@@ -1577,6 +2077,76 @@
     }
     state.activePopoverTrackId = trackId;
     const pop = el.trackPopover;
+
+    if (t.kind === "fragments") {
+      pop.innerHTML = `
+        <div class="popover-title">
+          <span>${escapeHtml(t.label)}</span>
+          <button class="tiny-btn" id="pop-close">&times;</button>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Min Length (bp)</label>
+            <input id="pop-fmin" type="number" min="1" max="2000" step="10" value="${safeNum(t.minLen, 20)}" />
+          </div>
+          <div class="popover-field">
+            <label>Max Length (bp)</label>
+            <input id="pop-fmax" type="number" min="10" max="5000" step="10" value="${safeNum(t.maxLen, 300)}" />
+          </div>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Dot Size (px)</label>
+            <input id="pop-fsize" type="number" min="1.2" max="5" step="0.2" value="${safeNum(t.dotSize, 2.2)}" />
+          </div>
+          <div class="popover-field">
+            <label>Dot Opacity</label>
+            <input id="pop-falpha" type="number" min="0.1" max="0.95" step="0.05" value="${safeNum(t.dotAlpha, 0.48)}" />
+          </div>
+        </div>
+        <div style="display:flex;gap:4px;margin-top:4px;flex-wrap:wrap;">
+          <button type="button" class="chip" data-fpreset="20,150">Sub-nuc (20\u2013150)</button>
+          <button type="button" class="chip" data-fpreset="20,300">Default (20\u2013300)</button>
+          <button type="button" class="chip" data-fpreset="20,500">Wide (20\u2013500)</button>
+        </div>`;
+
+      const rect = anchorEl.getBoundingClientRect();
+      pop.classList.remove("hidden");
+      const popRect = pop.getBoundingClientRect();
+      pop.style.top = `${Math.min(window.innerHeight - popRect.height - 12, rect.bottom + 6)}px`;
+      pop.style.left = `${Math.min(window.innerWidth - popRect.width - 12, Math.max(8, rect.left))}px`;
+
+      pop.querySelector("#pop-close").addEventListener("click", closeTrackPopover);
+      const applyLenRange = () => {
+        const mn = Math.max(1, parseInt(pop.querySelector("#pop-fmin").value, 10) || 20);
+        const mx = Math.max(mn + 5, parseInt(pop.querySelector("#pop-fmax").value, 10) || 300);
+        t.minLen = mn;
+        t.maxLen = mx;
+        renderTrackList();
+        scheduleFetch(0);
+      };
+      pop.querySelector("#pop-fmin").addEventListener("change", applyLenRange);
+      pop.querySelector("#pop-fmax").addEventListener("change", applyLenRange);
+      pop.querySelector("#pop-fsize").addEventListener("change", (e) => {
+        t.dotSize = Math.max(1.2, Math.min(5, parseFloat(e.target.value) || 2.2));
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-falpha").addEventListener("change", (e) => {
+        t.dotAlpha = Math.max(0.1, Math.min(0.95, parseFloat(e.target.value) || 0.48));
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelectorAll("[data-fpreset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [mn, mx] = btn.dataset.fpreset.split(",").map((v) => parseInt(v, 10));
+          pop.querySelector("#pop-fmin").value = String(mn);
+          pop.querySelector("#pop-fmax").value = String(mx);
+          applyLenRange();
+        });
+      });
+      return;
+    }
 
     if (t.kind === "heatmap") {
       pop.innerHTML = `
@@ -1757,7 +2327,7 @@
         </div>
       </div>
       ${
-        t.kind === "track"
+        t.kind === "track" || t.kind === "model"
           ? `<div class="popover-grid">
               <div class="popover-field">
                 <label>sshift (bp)</label>
@@ -1791,6 +2361,11 @@
         t.kind === "track"
           ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle);">
               <button id="pop-derive-vt" class="btn btn-accent btn-sm" style="width:100%" type="button">+ Derive Virtual Track from this track</button>
+            </div>`
+          : t.kind === "model"
+          ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:5px;">
+              ${t.vtrackName ? `<div style="font-family:var(--font-mono);font-size:10px;color:var(--text-dim);">vtrack: ${escapeHtml(t.vtrackName)}</div>` : ""}
+              <button id="pop-model-perturb" class="btn btn-accent btn-sm" style="width:100%" type="button">+ Perturb / Compare KO on ${escapeHtml(t.modelAlias)}:${escapeHtml(t.head)}</button>
             </div>`
           : ""
       }
@@ -1885,6 +2460,14 @@
       });
     }
 
+    const perturbBtn = pop.querySelector("#pop-model-perturb");
+    if (perturbBtn) {
+      perturbBtn.addEventListener("click", () => {
+        closeTrackPopover();
+        openModelModal("perturb", { modelAlias: t.modelAlias, head: t.head });
+      });
+    }
+
     const exprBox = pop.querySelector("#pop-expr");
     if (exprBox) {
       exprBox.addEventListener("change", () => {
@@ -1955,8 +2538,35 @@
 
     wrap.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
+      if (trackId && !e.shiftKey && !e.altKey) {
+        const td = state.data.signals[trackId];
+        if (td && (td.mode === "zoom_in" || td.zoom_required) && td.max_span) {
+          e.preventDefault();
+          const mid = Math.floor((state.start + state.end) / 2);
+          const want = Math.max(2000, Math.floor(td.max_span * 0.85));
+          navigateTo(state.chrom, mid - Math.floor(want / 2), mid + Math.ceil(want / 2));
+          return;
+        }
+      }
       if (e.altKey && trackId) {
         const t = state.tracks.find((tr) => tr.id === trackId);
+        if (t && t.kind === "pssm_hits") {
+          const rect = wrap.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const y = e.clientY - rect.top;
+          const boxes = state.hitBoxes[t.id] || [];
+          const box = boxes.find((b) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+          if (box && box.hit) {
+            e.preventDefault();
+            openModelModal("perturb", {
+              chrom: state.chrom,
+              start: box.hit.start,
+              end: box.hit.end,
+              name: `${sanitizeIdent(t.label.replace(/\s*hits$/i, ""))}_KO_${box.hit.start}`,
+            });
+            return;
+          }
+        }
         if (t && t.kind === "heatmap") {
           const rect = wrap.getBoundingClientRect();
           const x = e.clientX - rect.left;
@@ -2132,7 +2742,30 @@
       return;
     }
 
-    if (t.kind === "heatmap") {
+    if (t.kind === "fragments") {
+      const fd = state.data.fragments[t.id];
+      const hit = R.hitTestFragments(fd, coord, y, canvasH, state.start, state.end, getCanvasWidth());
+      if (!hit) {
+        hideTooltip();
+        return;
+      }
+      const rows = [
+        `<div class="tooltip-title">${escapeHtml(t.label)}</div>`,
+        `<div class="tooltip-kv"><span class="tooltip-k">Position</span><span>${escapeHtml(state.chrom)}:${R.formatCoord(Math.round(coord))}</span></div>`,
+        `<div class="tooltip-kv"><span class="tooltip-k">Frag length</span><span>${hit.fragLen} bp</span></div>`,
+      ];
+      if (fd?.feature === "midpoint") {
+        rows.push(`<div class="tooltip-kv"><span class="tooltip-k">Nearby mid</span><span>${hit.midCount}</span></div>`);
+      } else {
+        if (fd?.feature !== "cuts_right") {
+          rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#f87171;">Left cuts</span><span>${hit.leftCount}</span></div>`);
+        }
+        if (fd?.feature !== "cuts_left") {
+          rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#60a5fa;">Right cuts</span><span>${hit.rightCount}</span></div>`);
+        }
+      }
+      showTooltip(rows.join(""), clientX, clientY);
+    } else if (t.kind === "heatmap") {
       const hit = R.hitTestHeatmap(state.data.signals[t.id], coord, y, canvasH);
       if (!hit) {
         hideTooltip();
@@ -2145,7 +2778,7 @@
         <div class="tooltip-kv"><span class="tooltip-k">Value</span><span>${R.formatVal(hit.value)}</span></div>
         <div style="color:#94a3b8;font-size:10px;margin-top:3px;">Alt+Click row to open as wiggle track</div>`;
       showTooltip(html, clientX, clientY);
-    } else if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm") {
+    } else if (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "model") {
       const hit = R.hitTestSignal(state.data.signals[t.id], coord);
       if (!hit) {
         hideTooltip();
@@ -2164,12 +2797,14 @@
         return;
       }
       const h = box.hit;
+      const hasModels = (state.meta?.models || []).length > 0;
       const html = `
         <div class="tooltip-title">${escapeHtml(t.label)} (${h.strand > 0 ? "+" : "-"} strand)</div>
         <div class="tooltip-kv"><span class="tooltip-k">Sequence</span><span style="color:#38bdf8;font-weight:700;">${escapeHtml(h.seq)}</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Coords</span><span>${R.formatCoord(h.start)}-${R.formatCoord(h.end)} (${h.end - h.start} bp)</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Log-likelihood</span><span>${h.score}</span></div>
-        <div class="tooltip-kv"><span class="tooltip-k">Match</span><span>${Math.round(h.rel_score * 100)}% of consensus</span></div>`;
+        <div class="tooltip-kv"><span class="tooltip-k">Match</span><span>${Math.round(h.rel_score * 100)}% of consensus</span></div>
+        ${hasModels ? '<div style="color:#c084fc;font-size:10px;margin-top:3px;">Alt+Click to perturb / KO this motif</div>' : ""}`;
       showTooltip(html, clientX, clientY);
     } else if (t.kind === "genes") {
       const boxes = state.hitBoxes[t.id] || [];
@@ -2458,9 +3093,84 @@
       el.intervalList.appendChild(row);
     }
 
+    renderFragStoresSidebar();
     renderPssmSidebar();
     renderVTrackSidebar();
+    renderModelsSidebar();
     populateScreenTracks();
+  }
+
+  function renderFragStoresSidebar() {
+    syncModelIndexes();
+    const frags = state.meta?.fragments || [];
+    if (el.countFrags) el.countFrags.textContent = String(frags.length);
+    if (!el.fragStoresSection || !el.fragStoreList) return;
+    if (frags.length === 0) {
+      el.fragStoresSection.classList.add("hidden");
+      el.fragStoreList.innerHTML = "";
+      return;
+    }
+    el.fragStoresSection.classList.remove("hidden");
+    el.fragStoreList.innerHTML = "";
+    const filter = (el.sidebarSearch.value || "").trim().toLowerCase();
+    const visible = filter
+      ? frags.filter((f) => f.alias.toLowerCase().includes(filter) || (f.assay || "").toLowerCase().includes(filter))
+      : frags;
+    for (const f of visible) {
+      const card = document.createElement("div");
+      card.className = "frag-store-card";
+      const nf =
+        f.n_fragments >= 1e6
+          ? `${(f.n_fragments / 1e6).toFixed(1)}M`
+          : f.n_fragments >= 1e3
+          ? `${(f.n_fragments / 1e3).toFixed(1)}k`
+          : String(f.n_fragments || 0);
+      card.innerHTML = `
+        <div class="frag-store-top">
+          <span class="hm-swatch" style="background:linear-gradient(90deg,#d73027 50%,#4575b4 50%)"></span>
+          <span class="frag-store-name" title="${escapeHtml(f.path)}">${escapeHtml(f.alias)}</span>
+          <button type="button" class="tiny-btn close" data-fact="unload" title="Unload fragment store">&times;</button>
+        </div>
+        <div class="frag-store-meta">
+          <span>${nf} frags \u2022 ${escapeHtml(f.assay || "2D")}</span>
+          <span class="frag-store-actions">
+            <button type="button" class="pssm-mini-btn" data-fact="cuts" title="Plot 2D left/right cut-ends">+ Cuts</button>
+            <button type="button" class="pssm-mini-btn" data-fact="mid" title="Plot 2D fragment midpoints">+ Mid</button>
+          </span>
+        </div>`;
+      card.querySelector('[data-fact="cuts"]').addEventListener("click", () => {
+        addFragmentsTrack(f.alias, { feature: "cuts" });
+      });
+      card.querySelector('[data-fact="mid"]').addEventListener("click", () => {
+        addFragmentsTrack(f.alias, { feature: "midpoint" });
+      });
+      card.querySelector('[data-fact="unload"]').addEventListener("click", async () => {
+        try {
+          const res = await apiJson(`/api/fragments/${encodeURIComponent(f.alias)}`, { method: "DELETE" });
+          state.meta.fragments = res.fragments;
+          syncModelIndexes();
+          const removedIds = [];
+          state.tracks = state.tracks.filter((t) => {
+            if (t.kind === "fragments" && t.fragAlias === f.alias) {
+              removedIds.push(t.id);
+              return false;
+            }
+            return true;
+          });
+          for (const tid of removedIds) delete state.data.fragments[tid];
+          renderFragStoresSidebar();
+          if (removedIds.length > 0) {
+            renderTrackList();
+            redrawAll();
+            scheduleAutoSave();
+          }
+          setStatus(`Unloaded fragment store "${f.alias}"`);
+        } catch (err) {
+          setStatus(`Unload error: ${err.message}`);
+        }
+      });
+      el.fragStoreList.appendChild(card);
+    }
   }
 
   function renderPssmSidebar() {
@@ -2629,6 +3339,542 @@
     el.intervalList.querySelectorAll(".iv-item").forEach((node) => {
       node.classList.toggle("active", activeIvNames.has(node.dataset.iv));
     });
+  }
+
+  /* ------------------------------------------------------------------
+   * ML Models Sidebar & Load / In-Silico Perturbation Modal
+   * ------------------------------------------------------------------ */
+  function buildStrideChoices(outSpan, binSize) {
+    const out = [];
+    for (const div of [1, 2, 4, 5, 10]) {
+      if (outSpan % div === 0) {
+        const s = Math.floor(outSpan / div);
+        if (s >= binSize && s % binSize === 0 && !out.includes(s)) out.push(s);
+      }
+    }
+    if (!out.includes(outSpan)) out.unshift(outSpan);
+    return out;
+  }
+
+  function renderModelsSidebar() {
+    syncModelIndexes();
+    const ml = state.meta?.ml || {};
+    const models = state.meta?.models || [];
+    const edits = state.meta?.seq_edits || [];
+    const filter = (el.sidebarSearch.value || "").trim().toLowerCase();
+
+    if (el.countModels) el.countModels.textContent = String(models.length);
+    if (el.countEdits) el.countEdits.textContent = String(edits.length);
+
+    // Status bar
+    if (el.mlStatusBar) {
+      const dev = ml.default_device || "cpu";
+      const devCls = dev.startsWith("cuda") ? "cuda" : dev === "mps" ? "mps" : "";
+      const cap = ml.max_model_windows || 128;
+      let html = `
+        <span class="ml-pill ${devCls}" title="Default torch device">${escapeHtml(dev)}</span>
+        <span class="ml-pill" title="Installed pymisha version">pm ${escapeHtml(ml.pymisha_version || "?")}</span>
+        ${ml.has_pymisha_nn ? `<span class="ml-pill cuda" title="pymisha_nn detected">pmnn ${escapeHtml(ml.pymisha_nn_version || "")}</span>` : `<span class="ml-pill" title="pymisha_nn / torch not installed in this Python env">no torch/pmnn</span>`}
+        <span style="margin-left:auto;display:inline-flex;align-items:center;gap:3px;" title="Max model windows evaluated per viewport">
+          <span>cap</span>
+          <input id="ml-win-cap" type="number" min="1" max="4096" value="${cap}" style="width:46px;height:18px;font-size:10px;padding:0 3px;font-family:var(--font-mono);" />
+        </span>`;
+      if (!ml.supports_model_vtracks) {
+        html += `<div class="ml-status-note">Upgrade <code>pymisha &gt;= 0.31.0</code> to enable live ML model virtual tracks.</div>`;
+      } else if (!ml.has_pymisha_nn && models.length === 0) {
+        html += `<div class="ml-status-note">Install <code>torch</code> + <code>pymisha_nn</code> locally (or launch on a WEXAC GPU node and SSH-tunnel port 8765) to load CutHeadV4/Cherimoya checkpoints.</div>`;
+      }
+      el.mlStatusBar.innerHTML = html;
+      const capInp = el.mlStatusBar.querySelector("#ml-win-cap");
+      if (capInp) {
+        capInp.addEventListener("change", async () => {
+          const val = Math.max(1, Math.min(4096, parseInt(capInp.value, 10) || 128));
+          try {
+            const res = await apiJson("/api/models/settings", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ max_model_windows: val }),
+            });
+            state.meta.ml = res.ml;
+            state.meta.models = res.models;
+            renderModelsSidebar();
+            scheduleFetch(0);
+            setStatus(`Set ML window limit to ${val} windows`);
+          } catch (err) {
+            setStatus(`Error: ${err.message}`);
+          }
+        });
+      }
+    }
+
+    // Cross-model comparison bar when >= 2 models are loaded
+    if (el.modelCompareBar) {
+      if (models.length >= 2) {
+        const headSets = models.map((m) => new Set((m.heads || []).filter((h) => !h.disabled_reason).map((h) => h.name)));
+        const shared = [...headSets[0]].filter((h) => headSets.every((s) => s.has(h)));
+        if (shared.length > 0) {
+          const prefOrder = ["G_tether_tilde", "G_tilde", "G", "O", "P_motif", "log1p_count", "profile_counts", "count"];
+          shared.sort((a, b) => {
+            const ia = prefOrder.indexOf(a);
+            const ib = prefOrder.indexOf(b);
+            if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+            return a.localeCompare(b);
+          });
+          el.modelCompareBar.className = "ml-compare-bar";
+          el.modelCompareBar.innerHTML = `
+            <div style="font-weight:600;color:var(--accent);">Compare ${models.length} models on shared head</div>
+            <div style="display:flex;gap:4px;">
+              <select id="ml-cmp-head" class="mini-select" style="flex:1;height:23px;">
+                ${shared.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join("")}
+              </select>
+              <button type="button" id="btn-ml-cmp-hm" class="pssm-mini-btn" title="Plot this head across all loaded models as a single heatmap">+ HM</button>
+              <button type="button" id="btn-ml-cmp-tracks" class="pssm-mini-btn" title="Plot group-autoscaled tracks across all models">+ Tracks</button>
+            </div>`;
+          el.modelCompareBar.querySelector("#btn-ml-cmp-hm").addEventListener("click", async () => {
+            const head = el.modelCompareBar.querySelector("#ml-cmp-head").value;
+            const vtNames = [];
+            for (const m of models) {
+              try {
+                const res = await apiJson(`/api/models/${encodeURIComponent(m.alias)}/vtracks`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ head, func: "avg" }),
+                });
+                state.meta.models = res.models;
+                state.meta.model_vtracks = res.model_vtracks;
+                syncModelIndexes();
+                if (res.created?.[0]?.name) vtNames.push(res.created[0].name);
+              } catch (err) {
+                setStatus(`Error registering ${m.alias}:${head}: ${err.message}`);
+              }
+            }
+            if (vtNames.length > 0) {
+              addHeatmapTrack(vtNames, { label: `${head} (${vtNames.length} models)`, scaleMode: "p98" });
+              renderModelsSidebar();
+              setStatus(`Added ${vtNames.length}-model heatmap for ${head}`);
+            }
+          });
+          el.modelCompareBar.querySelector("#btn-ml-cmp-tracks").addEventListener("click", async () => {
+            const head = el.modelCompareBar.querySelector("#ml-cmp-head").value;
+            for (const m of models) {
+              await addModelTrack(m.alias, head, { scaleMode: "group:A", deferFetch: true });
+            }
+            scheduleFetch(0);
+            setStatus(`Added ${models.length} group-autoscaled tracks for ${head}`);
+          });
+        } else {
+          el.modelCompareBar.className = "hidden";
+          el.modelCompareBar.innerHTML = "";
+        }
+      } else {
+        el.modelCompareBar.className = "hidden";
+        el.modelCompareBar.innerHTML = "";
+      }
+    }
+
+    // Loaded models list
+    if (el.modelList) {
+      el.modelList.innerHTML = "";
+      const visibleModels = filter
+        ? models.filter(
+            (m) =>
+              m.alias.toLowerCase().includes(filter) ||
+              (m.adapter || "").toLowerCase().includes(filter) ||
+              (m.heads || []).some((h) => h.name.toLowerCase().includes(filter))
+          )
+        : models;
+
+      if (visibleModels.length === 0) {
+        el.modelList.innerHTML = `<div style="color:var(--text-dim);font-size:11.5px;padding:8px 4px;">No ML models loaded. Click <strong>+ Load Model</strong> or pass <code>--cuthead</code> / <code>--cherimoya</code> on launch.</div>`;
+      }
+
+      for (const m of visibleModels) {
+        const card = document.createElement("div");
+        card.className = "ml-model-card";
+        const devCls = (m.device || "").startsWith("cuda") ? "cuda" : m.device === "mps" ? "mps" : "";
+        const expanded = state.modelExpanded[m.alias] ?? (visibleModels.length <= 2);
+        const strides = buildStrideChoices(m.out_span || 1000, m.bin_size || 1);
+        if (!strides.includes(m.stride)) strides.push(m.stride);
+        strides.sort((a, b) => b - a);
+
+        let extraCtrl = "";
+        if (m.adapter === "cuthead" && Array.isArray(m.cond_names) && m.cond_names.length > 1) {
+          extraCtrl = `<select class="mini-select" data-mact="cond" title="Model condition">
+            ${m.cond_names.map((cn, ci) => `<option value="${ci}" ${ci === m.cond ? "selected" : ""}>${escapeHtml(cn)}</option>`).join("")}
+          </select>`;
+        } else if (m.adapter === "cherimoya" && Array.isArray(m.signal_groups)) {
+          const totalCh = m.signal_groups.reduce((a, b) => a + b, 0);
+          if (totalCh > 1) {
+            extraCtrl = `<select class="mini-select" data-mact="track_idx" title="Cherimoya output channel">
+              ${Array.from({ length: totalCh }, (_, i) => `<option value="${i}" ${i === m.track_idx ? "selected" : ""}>ch ${i}</option>`).join("")}
+            </select>`;
+          }
+        }
+
+        const spanLbl = m.max_span_bp >= 1000 ? `${Math.round(m.max_span_bp / 1000)}kb` : `${m.max_span_bp}bp`;
+        card.innerHTML = `
+          <div class="ml-model-head">
+            <button type="button" class="tiny-btn" data-mact="toggle" title="Show / hide heads">${expanded ? "\u25be" : "\u25b8"}</button>
+            <span class="ml-model-alias" title="${escapeHtml(m.path || m.alias)}">${escapeHtml(m.alias)}</span>
+            <span class="ml-pill">${escapeHtml(m.adapter)}</span>
+            <span class="ml-pill ${devCls}">${escapeHtml(m.device || "cpu")}</span>
+            <button type="button" class="tiny-btn close" data-mact="unload" title="Unload model">&times;</button>
+          </div>
+          <div class="ml-model-meta">
+            ${m.seq_len}\u2192${m.out_span}bp (${m.bin_size}bp) \u2022 max ${spanLbl} \u2022 <span id="ml_stats_${escapeHtml(m.alias)}">${m.n_forward_passes || 0} fwd / ${m.n_windows_scored || 0} win</span>
+          </div>
+          <div class="ml-model-controls">
+            <select class="mini-select" data-mact="stride" title="Window tiling stride">
+              ${strides.map((s) => `<option value="${s}" ${s === m.stride ? "selected" : ""}>stride ${s}bp</option>`).join("")}
+            </select>
+            ${m.adapter !== "custom" ? `<label style="display:inline-flex;align-items:center;gap:3px;font-size:10.5px;color:var(--text-muted);cursor:pointer;" title="Reverse-complement averaging"><input type="checkbox" data-mact="rc" ${m.rc_average ? "checked" : ""} />RC</label>` : ""}
+            ${extraCtrl}
+          </div>
+          <div class="ml-model-actions">
+            <button type="button" class="pssm-mini-btn" data-mact="starter" title="Plot recommended heads">+ Starter</button>
+            <button type="button" class="pssm-mini-btn" data-mact="hm" title="Plot recommended heads as a heatmap">+ Heatmap</button>
+            <button type="button" class="pssm-mini-btn" data-mact="ko" title="Create an in-silico perturbation for this model">+ Perturb</button>
+          </div>`;
+
+        card.querySelector('[data-mact="toggle"]').addEventListener("click", () => {
+          state.modelExpanded[m.alias] = !expanded;
+          renderModelsSidebar();
+        });
+        card.querySelector('[data-mact="unload"]').addEventListener("click", async () => {
+          try {
+            const removedVtNames = (state.meta.model_vtracks || [])
+              .filter((v) => v.model_alias === m.alias)
+              .map((v) => v.name);
+            const res = await apiJson(`/api/models/${encodeURIComponent(m.alias)}`, { method: "DELETE" });
+            state.meta.models = res.models;
+            state.meta.model_vtracks = res.model_vtracks;
+            syncModelIndexes();
+            const { mutated } = pruneTracksReferencingVtracks(
+              removedVtNames,
+              (t) => t.kind === "model" && t.modelAlias === m.alias
+            );
+            renderModelsSidebar();
+            if (mutated) {
+              renderTrackList();
+              scheduleFetch(0);
+              scheduleAutoSave();
+            }
+            setStatus(`Unloaded model "${m.alias}"`);
+          } catch (err) {
+            setStatus(`Unload error: ${err.message}`);
+          }
+        });
+        card.querySelector('[data-mact="stride"]').addEventListener("change", async (e) => {
+          await patchModelSettings(m.alias, { stride: parseInt(e.target.value, 10) });
+        });
+        const rcBox = card.querySelector('[data-mact="rc"]');
+        if (rcBox) {
+          rcBox.addEventListener("change", async () => {
+            await patchModelSettings(m.alias, { rc_average: rcBox.checked });
+          });
+        }
+        const condSel = card.querySelector('[data-mact="cond"]');
+        if (condSel) {
+          condSel.addEventListener("change", async () => {
+            await patchModelSettings(m.alias, { cond: parseInt(condSel.value, 10) });
+          });
+        }
+        const trSel = card.querySelector('[data-mact="track_idx"]');
+        if (trSel) {
+          trSel.addEventListener("change", async () => {
+            await patchModelSettings(m.alias, { track_idx: parseInt(trSel.value, 10) });
+          });
+        }
+        card.querySelector('[data-mact="starter"]').addEventListener("click", async () => {
+          const recHeads = (m.recommended_heads || []).slice(0, 5);
+          for (const h of recHeads) {
+            await addModelTrack(m.alias, h, { deferFetch: true });
+          }
+          scheduleFetch(0);
+          setStatus(`Added ${recHeads.length} starter head(s) for ${m.alias}`);
+        });
+        card.querySelector('[data-mact="hm"]').addEventListener("click", async () => {
+          const recHeads = (m.recommended_heads || []).filter((hn) => {
+            const hm = (m.heads || []).find((x) => x.name === hn);
+            return hm && !hm.scalar;
+          });
+          const pick = recHeads.length ? recHeads : (m.heads || []).filter((h) => !h.disabled_reason).slice(0, 8).map((h) => h.name);
+          if (!pick.length) return;
+          try {
+            const res = await apiJson(`/api/models/${encodeURIComponent(m.alias)}/vtracks`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ heads: pick, func: "avg" }),
+            });
+            state.meta.models = res.models;
+            state.meta.model_vtracks = res.model_vtracks;
+            syncModelIndexes();
+            const vtNames = (res.created || []).map((x) => x.name);
+            if (vtNames.length) {
+              addHeatmapTrack(vtNames, { label: `${m.alias} heads (${vtNames.length})`, scaleMode: "row" });
+              renderModelsSidebar();
+            }
+          } catch (err) {
+            setStatus(`Heatmap error: ${err.message}`);
+          }
+        });
+        card.querySelector('[data-mact="ko"]').addEventListener("click", () => {
+          openModelModal("perturb", { modelAlias: m.alias, head: m.recommended_heads?.[0] || m.heads?.[0]?.name });
+        });
+
+        if (expanded) {
+          const headsWrap = document.createElement("div");
+          headsWrap.className = "ml-heads-wrap";
+          const groupsOrder = ["multiscale", "dna_fast", "biophysical", "profile", "scalar", "bank"];
+          const groupLabels = {
+            multiscale: "Multiscale (DNA-only fast)",
+            dna_fast: "Local DNA (fast)",
+            biophysical: "Biophysical (backbone)",
+            profile: "Profile Heads",
+            scalar: "Scalar (1 / window)",
+            bank: "Motif Bank (DNA-only fast)",
+          };
+          const grouped = new Map();
+          for (const h of m.heads || []) {
+            if (filter && !m.alias.toLowerCase().includes(filter) && !h.name.toLowerCase().includes(filter)) continue;
+            const g = h.group || "profile";
+            if (!grouped.has(g)) grouped.set(g, []);
+            grouped.get(g).push(h);
+          }
+
+          for (const g of groupsOrder) {
+            const list = grouped.get(g);
+            if (!list || list.length === 0) continue;
+            const gl = document.createElement("div");
+            gl.className = "ml-head-group-lbl";
+            gl.textContent = `${groupLabels[g] || g} (${list.length})`;
+            headsWrap.appendChild(gl);
+
+            const capList = g === "bank" && !filter ? list.slice(0, 12) : list;
+            for (const h of capList) {
+              const row = document.createElement("div");
+              row.className = "ml-head-row" + (h.disabled_reason ? " disabled" : "");
+              row.title = h.disabled_reason || h.description || h.name;
+              row.innerHTML = `
+                <span class="ml-head-name">${escapeHtml(h.name)}</span>
+                ${h.dna_only ? '<span class="ml-pill fast" title="DNA-only fast path (skips backbone)">\u26a1</span>' : ""}
+                ${h.scalar ? '<span class="ml-pill" title="Scalar per-window head">1/w</span>' : ""}
+                ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
+                ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot head">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this head" style="font-size:9.5px;">KO</button>'}`;
+              const pBtn = row.querySelector('[data-hact="plot"]');
+              if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
+              const kBtn = row.querySelector('[data-hact="ko"]');
+              if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
+              headsWrap.appendChild(row);
+            }
+            if (list.length > capList.length) {
+              const more = document.createElement("div");
+              more.style.cssText = "font-size:10px;color:var(--text-dim);padding:2px 4px;";
+              more.textContent = `\u2026 ${list.length - capList.length} more filters (type occ_dna: in search box)`;
+              headsWrap.appendChild(more);
+            }
+          }
+          card.appendChild(headsWrap);
+        }
+
+        el.modelList.appendChild(card);
+      }
+    }
+
+    // In-silico sequence edits list
+    if (el.editList) {
+      el.editList.innerHTML = "";
+      if (edits.length === 0) {
+        el.editList.innerHTML = `<div style="color:var(--text-dim);font-size:11px;padding:4px;">No active sequence edits. Click <strong>+ Perturb</strong> or <strong>Alt+Click</strong> a motif hit to test a KO/implant live.</div>`;
+      } else {
+        for (const ed of edits) {
+          const op0 = ed.ops?.[0] || {};
+          const card = document.createElement("div");
+          card.className = "ml-edit-card";
+          const coordStr = op0.chrom
+            ? `${op0.chrom}:${R.formatCoord(op0.start)}-${R.formatCoord(op0.end)}`
+            : "";
+          const seqPreview =
+            op0.op === "delete"
+              ? `${op0.ref_seq || ""} \u2192 [deleted ${Math.abs(op0.length_delta || 0)} bp]`
+              : op0.op === "insert"
+              ? `[insert +${op0.length_delta || 0} bp] ${op0.alt_seq || ""}`
+              : `${op0.ref_seq || ""} \u2192 ${op0.alt_seq || ""}`;
+          card.innerHTML = `
+            <div class="ml-model-head">
+              <span class="ml-pill edit">${escapeHtml(op0.op || "edit")}</span>
+              <span class="ml-model-alias" title="${escapeHtml(ed.name)}">${escapeHtml(ed.name)}</span>
+              <button type="button" class="tiny-btn" data-eact="jump" title="Jump to edit locus">\u2316</button>
+              <button type="button" class="tiny-btn close" data-eact="del" title="Delete edit & its tracks">&times;</button>
+            </div>
+            <div class="ml-model-meta">${escapeHtml(coordStr)} \u2022 anchor=${escapeHtml(String(ed.anchor ?? "none"))}</div>
+            <div class="ml-edit-seq" title="${escapeHtml(seqPreview)}">${escapeHtml(seqPreview)}</div>`;
+          card.querySelector('[data-eact="jump"]').addEventListener("click", () => {
+            if (!op0.chrom) return;
+            const pad = Math.max(1000, (op0.end - op0.start) * 20);
+            navigateTo(op0.chrom, op0.start - pad, op0.end + pad);
+          });
+          card.querySelector('[data-eact="del"]').addEventListener("click", async () => {
+            try {
+              const removedVtNames = (state.meta.model_vtracks || [])
+                .filter((v) => v.edit_id === ed.id)
+                .map((v) => v.name);
+              const res = await apiJson(`/api/edits/${encodeURIComponent(ed.id)}`, { method: "DELETE" });
+              state.meta.seq_edits = res.seq_edits;
+              state.meta.models = res.models;
+              state.meta.model_vtracks = res.model_vtracks;
+              syncModelIndexes();
+              const { mutated } = pruneTracksReferencingVtracks(
+                removedVtNames,
+                (t) => t.kind === "model" && t.editId === ed.id
+              );
+              renderModelsSidebar();
+              if (mutated) {
+                renderTrackList();
+                scheduleFetch(0);
+                scheduleAutoSave();
+              }
+              redrawAll();
+              setStatus(`Deleted edit "${ed.name}"`);
+            } catch (err) {
+              setStatus(`Error: ${err.message}`);
+            }
+          });
+          el.editList.appendChild(card);
+        }
+      }
+    }
+  }
+
+  async function patchModelSettings(alias, body) {
+    try {
+      const res = await apiJson(`/api/models/${encodeURIComponent(alias)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      state.meta.models = res.models;
+      state.meta.model_vtracks = res.model_vtracks;
+      syncModelIndexes();
+      renderModelsSidebar();
+      scheduleFetch(0);
+      setStatus(`Updated settings for model "${alias}"`);
+    } catch (err) {
+      setStatus(`Model update error: ${err.message}`);
+    }
+  }
+
+  function closeModelModal() {
+    el.modelModal.classList.add("hidden");
+  }
+
+  function switchModelModalTab(tab) {
+    el.modelModal.querySelectorAll(".mtab").forEach((b) => b.classList.toggle("active", b.dataset.mltab === tab));
+    el.modelModal.querySelectorAll(".modal-body").forEach((p) => p.classList.toggle("active", p.id === `mlpanel-${tab}`));
+  }
+
+  function syncMlAdapterFields() {
+    const adapter = document.getElementById("ml-adapter").value;
+    const isCheri = adapter === "cherimoya";
+    document.getElementById("ml-cuthead-cond-wrap").classList.toggle("hidden", isCheri);
+    document.getElementById("ml-cuthead-bc-wrap").classList.toggle("hidden", isCheri);
+    document.getElementById("ml-cheri-track-wrap").classList.toggle("hidden", !isCheri);
+    document.getElementById("ml-cheri-group-wrap").classList.toggle("hidden", !isCheri);
+  }
+
+  function syncEditOpFields() {
+    const op = document.getElementById("ed-op").value;
+    document.getElementById("ed-end-wrap").classList.toggle("hidden", op === "insert");
+    document.getElementById("ed-shuffle-opts").classList.toggle("hidden", op !== "shuffle");
+    document.getElementById("ed-seq-opts").classList.toggle("hidden", op !== "implant" && op !== "insert");
+  }
+
+  function populateEditModelSelectors(presetAlias = null, presetHead = null) {
+    const models = state.meta?.models || [];
+    const mSel = document.getElementById("ed-model-select");
+    const hSel = document.getElementById("ed-head-select");
+    mSel.innerHTML = "";
+    hSel.innerHTML = "";
+    if (models.length === 0) {
+      mSel.innerHTML = `<option value="">(no models loaded)</option>`;
+      hSel.innerHTML = `<option value="">--</option>`;
+      return;
+    }
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m.alias;
+      o.textContent = m.alias;
+      if (m.alias === presetAlias) o.selected = true;
+      mSel.appendChild(o);
+    }
+    const updateHeads = (wantHead = null) => {
+      const cur = state.modelMap[mSel.value] || models[0];
+      hSel.innerHTML = "";
+      for (const h of (cur?.heads || []).filter((x) => !x.disabled_reason)) {
+        const o = document.createElement("option");
+        o.value = h.name;
+        o.textContent = h.dna_only ? `${h.name} (\u26a1)` : h.name;
+        if (h.name === wantHead) o.selected = true;
+        hSel.appendChild(o);
+      }
+    };
+    mSel.onchange = () => updateHeads();
+    updateHeads(presetHead || state.modelMap[mSel.value]?.recommended_heads?.[0]);
+  }
+
+  function clearDiscoveryBox(boxId) {
+    const box = document.getElementById(boxId);
+    if (box) {
+      box.innerHTML = "";
+      box.classList.add("hidden");
+    }
+  }
+
+  function prefillPerturbDefaults(preset = {}, onlyIfEmpty = false) {
+    const mid = Math.floor((state.start + state.end) / 2);
+    const ch = preset.chrom || state.chrom;
+    const s = preset.start ?? Math.max(0, mid - 10);
+    const e = preset.end ?? s + 20;
+    const chEl = document.getElementById("ed-chrom");
+    const sEl = document.getElementById("ed-start");
+    const eEl = document.getElementById("ed-end");
+    const nEl = document.getElementById("ed-name");
+    if (!onlyIfEmpty || !chEl.value.trim()) chEl.value = ch;
+    if (!onlyIfEmpty || !sEl.value.trim()) sEl.value = String(s);
+    if (!onlyIfEmpty || !eEl.value.trim()) eEl.value = String(e);
+    if (!onlyIfEmpty || !nEl.value.trim()) nEl.value = preset.name || `KO_${ch}_${s}`;
+    populateEditModelSelectors(preset.modelAlias || null, preset.head || null);
+  }
+
+  function openModelModal(tab = "load", preset = {}) {
+    document.getElementById("ml-load-error").classList.add("hidden");
+    document.getElementById("ed-error").classList.add("hidden");
+    const fragErr = document.getElementById("frag-load-error");
+    if (fragErr) fragErr.classList.add("hidden");
+    clearDiscoveryBox("ml-discover-box");
+    clearDiscoveryBox("frag-discover-box");
+    switchModelModalTab(tab);
+    syncMlAdapterFields();
+    syncEditOpFields();
+
+    if (tab === "perturb") {
+      prefillPerturbDefaults(preset, false);
+    } else if (tab === "frags") {
+      const fcaps = state.meta?.fragment_caps || {};
+      const fp = document.getElementById("frag-path");
+      if (fp && !fp.value.trim() && fcaps.frags_root) {
+        fp.value = fcaps.frags_root;
+      }
+    } else {
+      const ml = state.meta?.ml || {};
+      if (ml.models_root && !document.getElementById("ml-path").value.trim()) {
+        document.getElementById("ml-path").value = ml.models_root;
+      }
+      if (ml.default_batch_size) {
+        document.getElementById("ml-batch").value = String(ml.default_batch_size);
+      }
+    }
+    el.modelModal.classList.remove("hidden");
   }
 
   /* Live Search (Gene + Locus Autocomplete) */
@@ -2987,9 +4233,10 @@
 
   /* Multi-Track Heatmap Modal Builder */
   function getHeatmapCandidateNames() {
+    const mvts = (state.meta?.model_vtracks || []).map((v) => v.name);
     const vts = (state.meta?.vtracks || []).map((v) => v.name);
     const dbs = (state.meta?.tracks || []).map((t) => t.name);
-    return [...vts, ...dbs];
+    return [...mvts, ...vts, ...dbs];
   }
 
   function matchHeatmapFilter(names, rawQuery) {
@@ -3148,6 +4395,18 @@
       }
       insertSel.appendChild(ogP);
     }
+    const mvts = state.meta?.model_vtracks || [];
+    if (mvts.length) {
+      const ogM = document.createElement("optgroup");
+      ogM.label = "ML Model Virtual Tracks";
+      for (const vt of mvts) {
+        const o = document.createElement("option");
+        o.value = vt.name;
+        o.textContent = `${vt.name} (ML ${vt.model_alias}:${vt.head}${vt.edit_id ? " KO" : ""})`;
+        ogM.appendChild(o);
+      }
+      insertSel.appendChild(ogM);
+    }
     if (vts.length) {
       const og = document.createElement("optgroup");
       og.label = "Virtual Tracks";
@@ -3259,6 +4518,8 @@
       locus: { chrom: state.chrom, start: state.start, end: state.end },
       tracks: state.tracks.map((t) => ({ ...t })),
       vtracks: (state.meta?.vtracks || []).map((v) => ({ ...v })),
+      seqEdits: (state.meta?.seq_edits || []).map((e) => ({ ...e })),
+      modelVtracks: collectActiveModelVtracks(),
       customPssms: (state.meta?.pssms || [])
         .filter((p) => p.source === "custom")
         .map((p) => ({ id: p.id, name: p.name, prior: p.prior, matrix: p.matrix })),
@@ -3338,9 +4599,53 @@
       } catch (_) {}
     }
 
+    // 2b. Restore in-silico sequence edits on backend if present
+    for (const ed of sess.seqEdits || []) {
+      if (!ed || !Array.isArray(ed.ops) || ed.ops.length === 0) continue;
+      try {
+        const res = await apiJson("/api/edits", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            edit_id: ed.id,
+            name: ed.name,
+            anchor: ed.anchor ?? "center",
+            ops: ed.ops,
+          }),
+        });
+        state.meta.seq_edits = res.seq_edits;
+      } catch (_) {}
+    }
+    // 2c. Re-register saved model vtracks for loaded models BEFORE filtering heatmaps
+    for (const mv of sess.modelVtracks || []) {
+      if (!mv || !mv.model_alias || !mv.head || !state.modelMap[mv.model_alias]) continue;
+      try {
+        const res = await apiJson(`/api/models/${encodeURIComponent(mv.model_alias)}/vtracks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            head: mv.head,
+            name: mv.name || null,
+            func: mv.func || "avg",
+            stride: mv.stride || null,
+            edit_id: mv.edit_id || null,
+            anchor: mv.anchor ?? null,
+            sshift: mv.sshift || 0,
+            eshift: mv.eshift || 0,
+          }),
+        });
+        state.meta.models = res.models;
+        state.meta.model_vtracks = res.model_vtracks;
+      } catch (_) {}
+    }
+    syncModelIndexes();
+
     // 3. Restore tracks that are valid in the current DB
     const ivSet = new Set(state.meta?.intervals || []);
-    const vtSet = new Set((state.meta?.vtracks || []).map((v) => v.name));
+    const vtSet = new Set([
+      ...(state.meta?.vtracks || []).map((v) => v.name),
+      ...(state.meta?.model_vtracks || []).map((v) => v.name),
+    ]);
     const restored = [];
     for (const t of sess.tracks) {
       const copy = { ...t, id: genId(t.kind || "tr") };
@@ -3380,6 +4685,41 @@
         copy.transform = copy.transform || "none";
         copy.scaleMode = copy.scaleMode || "p98";
         copy.showLabels = copy.showLabels ?? list.length <= 24;
+      } else if (copy.kind === "model") {
+        copy.label = copy.label || `${copy.modelAlias}:${copy.head}`;
+        copy.binsize = copy.binsize ?? "auto";
+        copy.func = copy.func || "avg";
+        copy.style = copy.style || "area";
+        copy.scaleMode = copy.scaleMode || "auto";
+        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
+        copy.zscore = !!copy.zscore;
+        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+        if (state.modelMap[copy.modelAlias]) {
+          try {
+            const res = await apiJson(`/api/models/${encodeURIComponent(copy.modelAlias)}/vtracks`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                head: copy.head,
+                func: copy.func,
+                edit_id: copy.editId || null,
+              }),
+            });
+            state.meta.models = res.models;
+            state.meta.model_vtracks = res.model_vtracks;
+            syncModelIndexes();
+            if (res.created?.[0]?.name) copy.vtrackName = res.created[0].name;
+          } catch (_) {}
+        }
+      } else if (copy.kind === "fragments") {
+        copy.fragAlias = String(copy.fragAlias || "");
+        copy.feature = copy.feature || "cuts";
+        copy.minLen = Math.max(1, Math.trunc(safeNum(copy.minLen, 20)));
+        copy.maxLen = Math.max(copy.minLen + 5, Math.trunc(safeNum(copy.maxLen, 300)));
+        copy.renderMode = copy.renderMode || "auto";
+        copy.dotSize = Math.max(1.2, Math.min(5, safeNum(copy.dotSize, 2.2)));
+        copy.dotAlpha = Math.max(0.1, Math.min(0.95, safeNum(copy.dotAlpha, 0.48)));
+        copy.label = copy.label || `${copy.fragAlias} (${copy.feature})`;
       } else if (copy.kind === "interval") {
         if (!ivSet.has(copy.intervalName)) continue;
         copy.label = copy.label || copy.intervalName;
@@ -3406,8 +4746,8 @@
       }
       // Coerce untrusted session fields cleanly
       copy.color = safeColor(copy.color || nextColor());
-      const maxH = copy.kind === "heatmap" ? 640 : 420;
-      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" ? 160 : 80)));
+      const maxH = copy.kind === "heatmap" || copy.kind === "fragments" ? 640 : 420;
+      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" || copy.kind === "fragments" ? 156 : 80)));
       if (copy.yMin !== undefined) copy.yMin = safeNum(copy.yMin, 0);
       if (copy.yMax !== undefined) copy.yMax = safeNum(copy.yMax, 10);
       if (copy.sshift !== undefined) copy.sshift = Math.trunc(safeNum(copy.sshift, 0));
@@ -3419,6 +4759,7 @@
 
     state.tracks = restored;
     state.data.signals = {};
+    state.data.fragments = {};
     state.data.pssmHits = {};
     state.hitBoxes = {};
 
@@ -3829,8 +5170,72 @@
     }
     if ((state.meta?.vtracks || []).length) lines.push("");
 
+    // Emit loaded ML models & edits if referenced by active model, expr, or heatmap tracks
+    const activeModels = new Set();
+    const activeModelVts = collectActiveModelVtracks();
+    for (const t of state.tracks) {
+      if (t.kind === "model" && t.modelAlias) activeModels.add(t.modelAlias);
+    }
+    for (const mv of activeModelVts) {
+      if (mv.model_alias) activeModels.add(mv.model_alias);
+    }
+    if (activeModels.size > 0) {
+      lines.splice(2, 0, "import pymisha_nn as pmnn");
+      for (const alias of activeModels) {
+        const m = state.modelMap[alias];
+        if (!m) continue;
+        if (m.adapter === "cuthead") {
+          lines.push(
+            `runner_${alias} = pmnn.CutHeadV4Runner(${JSON.stringify(m.path || "<checkpoint>")}, cond=${m.cond ?? 0}, rc_average=${m.rc_average ? "True" : "False"}, stride=${m.stride})`
+          );
+        } else if (m.adapter === "cherimoya") {
+          lines.push(
+            `runner_${alias} = pmnn.CherimoyaRunner(${JSON.stringify(m.path || "<checkpoint>")}, track_idx=${m.track_idx ?? 0}, rc_average=${m.rc_average ? "True" : "False"}, stride=${m.stride})`
+          );
+        } else {
+          lines.push(`# runner_${alias} = <your pymisha model object for ${alias}>`);
+        }
+      }
+      for (const ed of state.meta?.seq_edits || []) {
+        const op0 = ed.ops?.[0];
+        if (!op0) continue;
+        const ivExpr = `pm.gintervals(${JSON.stringify(op0.chrom)}, ${op0.start}, ${op0.op === "insert" ? op0.start + 1 : op0.end})`;
+        if (op0.op === "delete") {
+          lines.push(`edit_${ed.id} = pm.gseq_edit_delete(${ivExpr})`);
+        } else if (op0.op === "revcomp") {
+          lines.push(`edit_${ed.id} = pm.gseq_edit_revcomp(${ivExpr})`);
+        } else if (op0.op === "insert") {
+          lines.push(`edit_${ed.id} = pm.gseq_edit_insert(${ivExpr}, [${JSON.stringify(op0.seq || "")}])`);
+        } else if (op0.op === "shuffle") {
+          lines.push(
+            `edit_${ed.id} = pm.gseq_edit_implant(${ivExpr}, [pm.gseq_shuffle(pm.gseq_extract(${ivExpr})[0], k=${op0.k ?? 2}, seed=${op0.seed ?? 60427})])`
+          );
+        } else {
+          lines.push(`edit_${ed.id} = pm.gseq_edit_implant(${ivExpr}, [${JSON.stringify(op0.seq || op0.alt_seq || "")}])`);
+        }
+      }
+      for (const mv of state.meta?.model_vtracks || []) {
+        if (!activeModels.has(mv.model_alias)) continue;
+        const margs = [
+          JSON.stringify(mv.name),
+          `runner_${mv.model_alias}`,
+          `head=${JSON.stringify(mv.head)}`,
+          `func=${JSON.stringify(mv.func)}`,
+          `stride=${mv.stride}`,
+        ];
+        if (mv.edit_id) {
+          margs.push(`edits=edit_${mv.edit_id}`);
+          margs.push(`anchor=${mv.anchor ? JSON.stringify(mv.anchor) : "None"}`);
+        }
+        lines.push(`pm.gvtrack_create(${margs.join(", ")})`);
+      }
+      lines.push("");
+    }
+
     // Emit unified gextract grouped by effective bin size (Rule 2 / A10)
-    const sigTracks = state.tracks.filter((t) => t.kind === "track" || t.kind === "expr" || t.kind === "heatmap");
+    const sigTracks = state.tracks.filter(
+      (t) => t.kind === "track" || t.kind === "expr" || t.kind === "heatmap" || t.kind === "model"
+    );
     const groups = new Map();
     let vtIdx = 0;
     for (const t of sigTracks) {
@@ -3854,7 +5259,7 @@
         }
         continue;
       }
-      let expr = t.kind === "expr" ? t.expr : t.track;
+      let expr = t.kind === "expr" ? t.expr : t.kind === "model" ? (t.vtrackName || `${t.modelAlias}_${t.head}`) : t.track;
       const col = sanitizeIdent(t.label.split(".").pop() || `t_${vtIdx}`);
       if (t.kind === "track" && (t.sshift || t.eshift || (t.func && t.func !== "avg"))) {
         const vname = `vt_${col}_${vtIdx++}`;
@@ -3881,6 +5286,23 @@
     if (state.end - state.start <= 5000) {
       lines.push("", "seq = pm.gseq_extract(vp)[0]");
     }
+    const activeFragTracks = state.tracks.filter((t) => t.kind === "fragments");
+    if (activeFragTracks.length > 0) {
+      lines.push("", "# 2D fragment cut-end plots (pyvplot)");
+      lines.push("import pyvplot as pv");
+      const seenFrags = new Set();
+      for (const ft of activeFragTracks) {
+        const fmeta = state.fragMap[ft.fragAlias];
+        if (!seenFrags.has(ft.fragAlias)) {
+          seenFrags.add(ft.fragAlias);
+          lines.push(`store_${ft.fragAlias} = pv.FragmentStore.load(${JSON.stringify(fmeta?.path || `${ft.fragAlias}.frags.npz`)})`);
+        }
+        const pvFeat = ft.feature === "cuts_left" ? "cuts_plus" : ft.feature === "cuts_right" ? "cuts_minus" : (ft.feature || "cuts");
+        lines.push(
+          `lv_${ft.fragAlias} = store_${ft.fragAlias}.locus_vplot((${JSON.stringify(state.chrom)}, ${state.start}, ${state.end}), feature=${JSON.stringify(pvFeat)}, len_range=(${ft.minLen ?? 20}, ${ft.maxLen ?? 300}))`
+        );
+      }
+    }
     return lines.join("\n") + "\n";
   }
 
@@ -3897,6 +5319,7 @@
         state.meta = await apiJson("/api/reload", { method: "POST" });
         state.trackMap = Object.fromEntries((state.meta.tracks || []).map((t) => [t.name, t]));
         state.pssmMap = Object.fromEntries((state.meta.pssms || []).map((p) => [p.id, p]));
+        syncModelIndexes();
         state.fullTrackTree = null;
         renderSidebar();
         scheduleFetch(0);
@@ -4214,8 +5637,462 @@
     });
 
     // Modal controls
+    el.btnOpenModel.addEventListener("click", () => openModelModal("load"));
+    el.btnOpenFrags.addEventListener("click", () => openModelModal("frags"));
+    el.btnLoadFragsSidebar.addEventListener("click", () => openModelModal("frags"));
     el.btnOpenPssm.addEventListener("click", () => openModal("pssm"));
     el.btnOpenExpr.addEventListener("click", () => openModal("expr"));
+    el.btnLoadModelSidebar.addEventListener("click", () => openModelModal("load"));
+    el.btnNewEditSidebar.addEventListener("click", () => openModelModal("perturb"));
+    el.btnToggleEditBands.addEventListener("click", () => {
+      state.showEditBands = !state.showEditBands;
+      el.btnToggleEditBands.textContent = state.showEditBands ? "Hide bands" : "Show bands";
+      redrawAll();
+    });
+    el.btnClearAllEdits.addEventListener("click", async () => {
+      const edits = [...(state.meta?.seq_edits || [])];
+      if (edits.length === 0) return;
+      try {
+        const removedVtNames = (state.meta.model_vtracks || [])
+          .filter((v) => v.edit_id)
+          .map((v) => v.name);
+        let lastRes = null;
+        for (const ed of edits) {
+          lastRes = await apiJson(`/api/edits/${encodeURIComponent(ed.id)}`, { method: "DELETE" });
+        }
+        if (lastRes) {
+          state.meta.seq_edits = lastRes.seq_edits;
+          state.meta.models = lastRes.models;
+          state.meta.model_vtracks = lastRes.model_vtracks;
+        }
+        syncModelIndexes();
+        const { mutated } = pruneTracksReferencingVtracks(
+          removedVtNames,
+          (t) => t.kind === "model" && !!t.editId
+        );
+        renderModelsSidebar();
+        if (mutated) {
+          renderTrackList();
+          scheduleFetch(0);
+          scheduleAutoSave();
+        }
+        redrawAll();
+        setStatus(`Cleared ${edits.length} in-silico edit(s)`);
+      } catch (err) {
+        setStatus(`Error clearing edits: ${err.message}`);
+      }
+    });
+    el.btnClearModelCache.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/models/cache/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset_stats: true }),
+        });
+        state.meta.models = res.models;
+        syncModelIndexes();
+        renderModelsSidebar();
+        setStatus("Cleared pymisha model prediction cache");
+      } catch (err) {
+        setStatus(`Cache clear error: ${err.message}`);
+      }
+    });
+    el.btnCloseModelModal.addEventListener("click", closeModelModal);
+    document.getElementById("btn-cancel-ml-load").addEventListener("click", closeModelModal);
+    document.getElementById("btn-cancel-ed").addEventListener("click", closeModelModal);
+    document.getElementById("btn-cancel-frag").addEventListener("click", closeModelModal);
+
+    // Scan directory for pyvplot .frags.npz files
+    document.getElementById("btn-frag-scan").addEventListener("click", async () => {
+      const pathVal = document.getElementById("frag-path").value.trim();
+      const box = document.getElementById("frag-discover-box");
+      const errEl = document.getElementById("frag-load-error");
+      errEl.classList.add("hidden");
+      if (!pathVal) {
+        errEl.textContent = "Enter a directory path to scan for .frags.npz files.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/fragments/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        const files = res.files || [];
+        box.innerHTML = "";
+        if (files.length === 0) {
+          box.innerHTML = `<div style="color:var(--text-dim);">No .frags.npz files found in this directory.</div>`;
+          box.classList.remove("hidden");
+          return;
+        }
+        const hdr = document.createElement("div");
+        hdr.className = "ml-head-group-lbl";
+        hdr.textContent = `Found ${files.length} fragment store(s) — click one or check multiple`;
+        box.appendChild(hdr);
+        for (const f of files) {
+          const row = document.createElement("label");
+          row.className = "ml-discover-row";
+          row.innerHTML = `<input type="checkbox" class="frag-disc-chk" value="${escapeHtml(f.name)}" /><span class="ml-head-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span><span class="ml-pill">${f.size_mb} MB</span>`;
+          row.querySelector(".ml-head-name").addEventListener("click", (ev) => {
+            ev.preventDefault();
+            document.getElementById("frag-path").value = f.path;
+            document.getElementById("frag-alias").value = f.alias;
+            clearDiscoveryBox("frag-discover-box");
+          });
+          box.appendChild(row);
+        }
+        box.classList.remove("hidden");
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    });
+
+    // Load 2D Fragment Store Submit
+    document.getElementById("btn-submit-frag").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-submit-frag");
+      const errEl = document.getElementById("frag-load-error");
+      errEl.classList.add("hidden");
+      const pathVal = document.getElementById("frag-path").value.trim();
+      if (!pathVal) {
+        errEl.textContent = "Please enter a .frags.npz file or directory path.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const alias = document.getElementById("frag-alias").value.trim() || null;
+      const feature = document.getElementById("frag-feature").value || "cuts";
+      const minLen = parseInt(document.getElementById("frag-min-len").value, 10) || 20;
+      const maxLen = parseInt(document.getElementById("frag-max-len").value, 10) || 300;
+      const plotNow = document.getElementById("frag-plot-now").checked;
+      const checkedNames = [...document.querySelectorAll("#frag-discover-box .frag-disc-chk:checked")].map((c) => c.value);
+
+      btn.disabled = true;
+      btn.textContent = "Loading\u2026";
+      try {
+        const res = await apiJson("/api/fragments/load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: pathVal,
+            alias,
+            names: checkedNames.length > 0 ? checkedNames : null,
+          }),
+        });
+        state.meta.fragments = res.fragments;
+        syncModelIndexes();
+        renderFragStoresSidebar();
+        if (plotNow && Array.isArray(res.loaded)) {
+          for (const st of res.loaded) {
+            addFragmentsTrack(st.alias, { feature, minLen, maxLen, deferFetch: true });
+          }
+          scheduleFetch(0);
+        }
+        closeModelModal();
+        setStatus(`Loaded ${res.loaded?.length || 1} 2D fragment store(s)`);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Load Fragment Store";
+      }
+    });
+    document.getElementById("frag-path").addEventListener("input", () => clearDiscoveryBox("frag-discover-box"));
+    document.getElementById("ml-path").addEventListener("input", () => clearDiscoveryBox("ml-discover-box"));
+    el.modelModal.querySelectorAll(".mtab").forEach((b) => {
+      b.addEventListener("click", () => {
+        const tab = b.dataset.mltab;
+        switchModelModalTab(tab);
+        if (tab === "perturb") {
+          prefillPerturbDefaults({}, true);
+          syncEditOpFields();
+        } else if (tab === "frags") {
+          const fcaps = state.meta?.fragment_caps || {};
+          const fp = document.getElementById("frag-path");
+          if (fp && !fp.value.trim() && fcaps.frags_root) fp.value = fcaps.frags_root;
+        }
+      });
+    });
+    document.getElementById("ml-adapter").addEventListener("change", syncMlAdapterFields);
+    document.getElementById("ed-op").addEventListener("change", syncEditOpFields);
+    document.getElementById("btn-ed-center-vp").addEventListener("click", () => {
+      const mid = Math.floor((state.start + state.end) / 2);
+      document.getElementById("ed-chrom").value = state.chrom;
+      document.getElementById("ed-start").value = String(Math.max(0, mid - 10));
+      document.getElementById("ed-end").value = String(mid + 10);
+    });
+    document.getElementById("btn-ed-center-50").addEventListener("click", () => {
+      const mid = Math.floor((state.start + state.end) / 2);
+      document.getElementById("ed-chrom").value = state.chrom;
+      document.getElementById("ed-start").value = String(Math.max(0, mid - 25));
+      document.getElementById("ed-end").value = String(mid + 25);
+    });
+
+    // Scan directory for CutHeadV4 runs / Cherimoya checkpoints
+    document.getElementById("btn-ml-scan").addEventListener("click", async () => {
+      const pathVal = document.getElementById("ml-path").value.trim();
+      const box = document.getElementById("ml-discover-box");
+      const errEl = document.getElementById("ml-load-error");
+      errEl.classList.add("hidden");
+      if (!pathVal) {
+        errEl.textContent = "Enter a directory path to scan.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/models/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        const runs = res.cuthead_runs || [];
+        const cheris = res.cherimoya_checkpoints || [];
+        box.innerHTML = "";
+        if (runs.length === 0 && cheris.length === 0) {
+          box.innerHTML = `<div style="color:var(--text-dim);">No CutHeadV4 runs (.best.pt) or Cherimoya (.torch) files found in this directory.</div>`;
+          box.classList.remove("hidden");
+          return;
+        }
+        if (runs.length > 0) {
+          const hdr = document.createElement("div");
+          hdr.className = "ml-head-group-lbl";
+          hdr.textContent = `CutHeadV4 runs (${runs.length}) — check to load as ladder, or click name to pick one`;
+          box.appendChild(hdr);
+          for (const r of runs) {
+            const row = document.createElement("label");
+            row.className = "ml-discover-row";
+            row.innerHTML = `<input type="checkbox" class="ml-disc-chk" value="${escapeHtml(r.name)}" checked /><span class="ml-head-name" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</span>`;
+            row.querySelector(".ml-head-name").addEventListener("click", (ev) => {
+              ev.preventDefault();
+              document.getElementById("ml-adapter").value = "cuthead";
+              document.getElementById("ml-path").value = r.path;
+              document.getElementById("ml-alias").value = r.alias;
+              clearDiscoveryBox("ml-discover-box");
+              syncMlAdapterFields();
+            });
+            box.appendChild(row);
+          }
+          if (runs.length > 1) {
+            document.getElementById("ml-adapter").value = "cuthead_runs";
+            syncMlAdapterFields();
+          }
+        }
+        if (cheris.length > 0) {
+          const hdr = document.createElement("div");
+          hdr.className = "ml-head-group-lbl";
+          hdr.textContent = `Cherimoya checkpoints (${cheris.length})`;
+          box.appendChild(hdr);
+          for (const c of cheris) {
+            const row = document.createElement("div");
+            row.className = "ml-discover-row";
+            row.innerHTML = `<span class="ml-head-name" title="${escapeHtml(c.path)}">${escapeHtml(c.name)}</span><span class="ml-pill">.torch</span>`;
+            row.addEventListener("click", () => {
+              document.getElementById("ml-adapter").value = "cherimoya";
+              document.getElementById("ml-path").value = c.path;
+              document.getElementById("ml-alias").value = c.alias;
+              clearDiscoveryBox("ml-discover-box");
+              syncMlAdapterFields();
+            });
+            box.appendChild(row);
+          }
+        }
+        box.classList.remove("hidden");
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    });
+
+    // Load ML Model Submit
+    document.getElementById("btn-submit-ml-load").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-submit-ml-load");
+      const errEl = document.getElementById("ml-load-error");
+      errEl.classList.add("hidden");
+      const adapter = document.getElementById("ml-adapter").value;
+      const pathVal = document.getElementById("ml-path").value.trim();
+      if (!pathVal) {
+        errEl.textContent = "Please enter a checkpoint or run directory path.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const alias = document.getElementById("ml-alias").value.trim() || null;
+      const device = document.getElementById("ml-device").value;
+      const amp = document.getElementById("ml-amp").value;
+      const batchSize = parseInt(document.getElementById("ml-batch").value, 10) || 32;
+      const strideRaw = document.getElementById("ml-stride").value.trim();
+      const stride = strideRaw ? parseInt(strideRaw, 10) : null;
+      const rcAverage = document.getElementById("ml-rc-avg").checked;
+      const plotStarter = document.getElementById("ml-plot-starter").checked;
+
+      const body = {
+        adapter,
+        path: pathVal,
+        alias,
+        device,
+        amp_dtype: amp,
+        batch_size: batchSize,
+        stride,
+        rc_average: rcAverage,
+      };
+      if (adapter === "cherimoya") {
+        body.track_idx = parseInt(document.getElementById("ml-track-idx").value, 10) || 0;
+        const gRaw = document.getElementById("ml-group-idx").value.trim();
+        body.group_idx = gRaw ? parseInt(gRaw, 10) : null;
+      } else {
+        const condRaw = document.getElementById("ml-cond").value.trim();
+        body.cond = /^\d+$/.test(condRaw) ? parseInt(condRaw, 10) : (condRaw || 0);
+        const bcRaw = document.getElementById("ml-bias-center").value.trim();
+        if (bcRaw && bcRaw.toLowerCase() !== "none") {
+          body.bias_center = bcRaw === "batch" ? "batch" : parseFloat(bcRaw);
+        }
+        if (adapter === "cuthead_runs") {
+          const checks = [...document.querySelectorAll("#ml-discover-box .ml-disc-chk:checked")].map((c) => c.value);
+          if (checks.length > 0) body.names = checks;
+        }
+      }
+
+      btn.disabled = true;
+      btn.textContent = "Loading\u2026";
+      try {
+        const res = await apiJson("/api/models/load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        state.meta.models = res.models;
+        state.meta.model_vtracks = res.model_vtracks;
+        syncModelIndexes();
+        renderModelsSidebar();
+        // Switch sidebar to Models tab so user immediately sees loaded heads
+        document.querySelector('.stab[data-tab="models"]')?.click();
+        if (plotStarter && Array.isArray(res.loaded)) {
+          for (const m of res.loaded.slice(0, 3)) {
+            const pick = (m.recommended_heads || []).slice(0, res.loaded.length > 1 ? 1 : 3);
+            for (const h of pick) {
+              await addModelTrack(m.alias, h, { deferFetch: true });
+            }
+          }
+          scheduleFetch(0);
+        }
+        closeModelModal();
+        setStatus(`Loaded ${res.loaded?.length || 1} ML model(s)`);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Load Model";
+      }
+    });
+
+    // Submit In-Silico Perturbation (edits=)
+    document.getElementById("btn-submit-ed").addEventListener("click", async () => {
+      const errEl = document.getElementById("ed-error");
+      errEl.classList.add("hidden");
+      const name = document.getElementById("ed-name").value.trim() || "edit";
+      const op = document.getElementById("ed-op").value;
+      const chrom = document.getElementById("ed-chrom").value.trim() || state.chrom;
+      const start = parseInt(document.getElementById("ed-start").value, 10);
+      const end = parseInt(document.getElementById("ed-end").value, 10);
+      const anchorVal = document.getElementById("ed-anchor").value;
+      const anchor = anchorVal === "none" ? null : anchorVal;
+      const opObj = { op, chrom, start };
+      if (op !== "insert") opObj.end = end;
+      if (op === "shuffle") {
+        const kRaw = parseInt(document.getElementById("ed-k").value, 10);
+        const seedRaw = parseInt(document.getElementById("ed-seed").value, 10);
+        opObj.k = Number.isFinite(kRaw) ? kRaw : 2;
+        opObj.seed = Number.isFinite(seedRaw) ? seedRaw : 60427;
+      } else if (op === "implant" || op === "insert") {
+        opObj.seq = document.getElementById("ed-seq").value.trim();
+      }
+
+      try {
+        const res = await apiJson("/api/edits", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, anchor, ops: [opObj] }),
+        });
+        state.meta.seq_edits = res.seq_edits;
+        state.meta.models = res.models;
+        state.meta.model_vtracks = res.model_vtracks;
+        syncModelIndexes();
+        const ed = res.edit;
+
+        const targetModel = document.getElementById("ed-model-select").value;
+        const targetHead = document.getElementById("ed-head-select").value;
+        const plotPair = document.getElementById("ed-plot-pair").checked;
+        const plotDelta = document.getElementById("ed-plot-delta").checked;
+
+        if (targetModel && targetHead && state.modelMap[targetModel]) {
+          // Register WT and Edited vtracks
+          const wtRes = await apiJson(`/api/models/${encodeURIComponent(targetModel)}/vtracks`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ head: targetHead, func: "avg" }),
+          });
+          const koRes = await apiJson(`/api/models/${encodeURIComponent(targetModel)}/vtracks`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ head: targetHead, func: "avg", edit_id: ed.id }),
+          });
+          state.meta.models = koRes.models;
+          state.meta.model_vtracks = koRes.model_vtracks;
+          syncModelIndexes();
+          const wtVt = wtRes.created?.[0]?.name;
+          const koVt = koRes.created?.[0]?.name;
+
+          if (plotPair) {
+            const existingWt = state.tracks.find(
+              (t) => t.kind === "model" && t.modelAlias === targetModel && t.head === targetHead && !t.editId
+            );
+            const pairGroup =
+              existingWt && existingWt.scaleMode && existingWt.scaleMode.startsWith("group:")
+                ? existingWt.scaleMode
+                : "group:A";
+            if (existingWt) {
+              existingWt.scaleMode = pairGroup;
+              renderTrackList();
+            } else {
+              await addModelTrack(targetModel, targetHead, {
+                vtrackName: wtVt,
+                skipRegister: true,
+                scaleMode: pairGroup,
+                color: "#38bdf8",
+                deferFetch: true,
+              });
+            }
+            await addModelTrack(targetModel, targetHead, {
+              editId: ed.id,
+              vtrackName: koVt,
+              skipRegister: true,
+              scaleMode: pairGroup,
+              color: "#c084fc",
+              deferFetch: true,
+            });
+          }
+          if (plotDelta && wtVt && koVt) {
+            addExpressionTrack({
+              label: `\u0394 ${targetModel}:${targetHead} (${ed.name} - WT)`,
+              expr: `${koVt} - ${wtVt}`,
+              style: "bar",
+              color: "#22c55e",
+            });
+          } else {
+            scheduleFetch(0);
+          }
+        }
+        renderModelsSidebar();
+        redrawAll();
+        closeModelModal();
+        setStatus(`Created in-silico edit "${ed.name}"`);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    });
+
     el.btnNewHeatmapSidebar.addEventListener("click", () => openHeatmapModal(null));
     el.btnNewVtrackSidebar.addEventListener("click", () => openModal("vtrack"));
     el.btnNewPssmSidebar.addEventListener("click", () => openModal("pssm"));
@@ -4647,6 +6524,7 @@
       state.chromSizes = Object.fromEntries(meta.chromosomes.map((c) => [c.chrom, c.size]));
       state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
       state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
+      syncModelIndexes();
       state.fullTrackTree = null;
 
       el.genomeBadge.textContent = meta.genome;

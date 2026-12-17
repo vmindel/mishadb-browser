@@ -4,6 +4,8 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 
 ## Highlights
 
+- **Live ML Model Virtual Tracks & In-Silico Perturbations (`pymisha >= 0.31` + `pymisha_nn`)**: Load `CutHeadV4` checkpoints / multi-construct run ladders (`--cuthead`, `--cuthead-runs`), `Cherimoya` `.torch` checkpoints (`--cherimoya`), or custom Python `pymisha` model factories (`--model-loader`) directly as live virtual tracks—with session LRU window caching (`cache_key`), shared forward passes across heads, DNA-only fast heads, decoupled panning fetches, viewport window-count caps, and interactive **In-Silico Sequence Edits** (`shuffle` / `delete` / `implant` / `insert` / `revcomp` → live `WT`, `Edited`, and `Delta` tracks; `Alt+Click` any motif hit to knock it out).
+- **2D Fragment Cut-End & V-Plot Tracks (`pyvplot` `.frags.npz`)**: Plot experimental paired-end cleavage cut-ends `(left=red, right=blue)` and fragment midpoints vs. fragment length directly from `pyvplot.FragmentStore` `.frags.npz` files (`--frags`, `--frags-dir`, or **+ 2D Frags** in the UI) without importing 2D data into Misha DB—with sub-millisecond binary-search slicing, pillar-preserving deduplicated scatter rendering, and automatic 2D density switching on wide windows.
 - **Direct `pymisha` C++ streaming**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass, with GZip response compression and lazy-rendered sidebar trees built for 160k+ track databases.
 - **Multi-Track Heatmap Rows**: Stack up to 200 tracks (e.g., ~40+ metacell ATAC tracks) into one compact canvas heatmap row fetched in a single `gextract` pass, with one-click **`+ hm`** from any sidebar folder, regex/substring picker, 6 colormaps (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), `0–98th %ile` / per-row / fixed scaling, `log2` and row `z-score` transforms, and `Alt+Click` to pop any row out as a wiggle track.
 - **Shareable View URLs**: The URL hash encodes the locus **and** active tracks, virtual tracks, and track settings (deflate-compressed base64url, plus simple `#chr1:1000-2000&tracks=a,b` links) so any view can be shared via the **Share** button.
@@ -50,6 +52,40 @@ python3 -m venv .venv
 | `--port PORT` | `8765` | Bind port |
 | `--allowed-host NAME` | *(none)* | Extra `Host` header value to accept (repeatable; `*` accepts any). Needed for remote access when binding to a non-loopback address |
 | `--no-open` | `false` | Do not auto-open a browser tab on launch |
+| `--cuthead [ALIAS=]PATH` | *(none)* | Load a `CutHeadV4` `.best.pt` checkpoint or run directory (repeatable) |
+| `--cuthead-runs DIR` | *(none)* | Auto-discover and load all `CutHeadV4` run subdirectories under a parent directory (repeatable) |
+| `--cherimoya [ALIAS=]PATH` | *(none)* | Load a `Cherimoya` `.torch` checkpoint (repeatable) |
+| `--model-loader [ALIAS=]SPEC` | *(none)* | Load a custom `pymisha` model object via `file.py:factory` or `pkg.mod:factory` (CLI-only, repeatable) |
+| `--device DEV` | `auto` | Torch device for ML models: `auto` (`cuda → mps → cpu`), `cuda`, `mps`, or `cpu` |
+| `--amp MODE` | `auto` | AMP precision on CUDA: `auto` (`bf16`/`fp16`), `bf16`, `fp16`, or `none` |
+| `--model-batch-size N` | `32` | Batch size for live browser inference (keeps CUDA Triton compilation fast on small viewports) |
+| `--model-max-windows N` | `128` | Max model windows per viewport before prompting to zoom in |
+| `--pymisha-nn-dir DIR` | *(auto)* | Optional path to a local `pymisha_nn` checkout if not pip-installed |
+| `--cuthead-dir DIR` | *(auto)* | Optional path to the `vplot2d` directory containing `cuthead_v4.py` |
+| `--models-root DIR` | *(none)* | Optional allowlisted directory root for loading checkpoints from the browser UI |
+| `--frags [ALIAS=]PATH` | *(none)* | Load a `pyvplot.FragmentStore` `.frags.npz` file as a 2D cut-end / V-plot track (repeatable) |
+| `--frags-dir DIR` | *(none)* | Discover and load all `.frags.npz` files in a directory (repeatable) |
+| `--frags-root DIR` | *(none)* | Allowlisted directory root for loading `.frags.npz` files from the UI (defaults to `--models-root`) |
+
+### Running with GPU Models on WEXAC (Viewing Locally on Mac)
+
+You do **not** need to copy or tunnel the Misha DB or checkpoints to your Mac. Run `misha-browser` directly on an interactive WEXAC GPU node (inside your `seqtfun031` env where `torch`, `pymisha >= 0.31`, `pymisha_nn`, and `/home/labs/barkailab/.../mm10` live), then forward just port `8765` over SSH:
+
+```bash
+# 1. On a WEXAC interactive GPU node (note its hostname, e.g. gpu-node-12):
+export PYTHONPATH="/home/labs/barkailab/vovam/projects/pymisha_nn:/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d:${PYTHONPATH:-}"
+misha-browser \
+  --db /home/labs/barkailab/vovam/mm10 \
+  --cuthead klf5=/path/to/KLF5FULL_v4_3_K64_s0/best.pt \
+  --device cuda --amp bf16 --no-open --port 8765
+
+# 2. On your Mac (in a separate terminal):
+ssh -N -L 8765:<gpu-node-hostname>:8765 <user>@wexac
+
+# 3. Open http://127.0.0.1:8765 in your Mac's browser!
+```
+
+Because `127.0.0.1` is forwarded directly to the GPU node's `127.0.0.1:8765`, you keep `Host: 127.0.0.1` security intact and get full GPU inference speed with zero DB transfer. For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` into `.venv` and pass `--device auto` (or load checkpoints directly from the **Models** sidebar tab).
 
 > **Security:** the server has no authentication. It binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` (this blocks DNS-rebinding attacks from web pages you visit). Binding to `0.0.0.0` exposes every track in the DB to your network; do it only on a trusted network, together with `--allowed-host <your-hostname-or-ip>`.
 
@@ -78,7 +114,7 @@ python3 -m venv .venv
 .venv/bin/pytest
 ```
 
-`tests/test_pssm.py` needs no database. `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent.
+`tests/test_pssm.py`, `tests/test_feedback_features.py`, and `tests/test_ml_models.py` run on synthetic databases with no external DB required (`tests/test_fragments.py` runs whenever `pyvplot` is installed). `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent.
 
 ---
 
@@ -95,6 +131,8 @@ See [docs/guide.md](docs/guide.md) for:
 misha_browser/
 ├── cli.py           # CLI launcher (`misha-browser`)
 ├── engine.py        # Thread-safe pymisha query engine, caching, gextract & heatmap batching
+├── models.py        # ML model checkpoint adapters (pymisha_nn / CutHeadV4 / Cherimoya) & in-silico edits
+├── fragments.py     # Optional pyvplot.FragmentStore (.frags.npz) 2D cut-end / V-plot query engine
 ├── worker.py        # Separate process for slow genome-wide jobs (gscreen, gquantiles)
 ├── pssm.py          # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
 ├── yaml_interop.py  # Import/export for tanaylab/misha.browser YAML configs
@@ -107,6 +145,8 @@ misha_browser/
 tests/
 ├── test_pssm.py              # Motif parser/calibration unit tests (no DB required)
 ├── test_feedback_features.py # Synthetic-DB tests (chroms, knownGene, gzip, heatmaps, YAML interop)
+├── test_ml_models.py         # End-to-end ML model vtrack, caching, window cap & in-silico edit tests
+├── test_fragments.py         # End-to-end pyvplot 2D FragmentStore scatter, density & policy tests
 └── test_api.py               # End-to-end API tests against a local Misha DB
 ```
 

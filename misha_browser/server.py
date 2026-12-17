@@ -29,11 +29,16 @@ DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]", "testserver"]
 
 class SignalTrackRequest(BaseModel):
     id: str
-    kind: str = "track"  # "track" | "expr" | "pwm" | "heatmap"
+    kind: str = "track"  # "track" | "expr" | "pwm" | "heatmap" | "model"
     track: str | None = None
     tracks: list[str] | None = None
     expr: str | None = None
     pssm_id: str | None = None
+    model_alias: str | None = None
+    head: str | None = None
+    edit_id: str | None = None
+    vtrack_name: str | None = None
+    stride: int | None = None
     strand_mode: str = "bidirect"  # "bidirect" | "fwd" | "rev"
     prior: float | None = None
     rel_thresh: float | None = None
@@ -94,14 +99,133 @@ class YamlImportRequest(BaseModel):
     yaml: str
 
 
+class ModelDiscoverRequest(BaseModel):
+    path: str
+
+
+class ModelLoadRequest(BaseModel):
+    adapter: str = "cuthead"  # "cuthead" | "cuthead_runs" | "cherimoya"
+    path: str
+    alias: str | None = None
+    cond: int | str = 0
+    bias_center: str | float | None = None
+    track_idx: int = 0
+    group_idx: int | None = None
+    in_window: int = 2114
+    out_window: int = 1000
+    rc_average: bool = True
+    device: str | None = None
+    amp_dtype: str | None = None
+    batch_size: int | None = None
+    stride: int | None = None
+    names: list[str] | None = None
+    allow_unsafe_pickle: bool | None = None
+
+
+class ModelUpdateRequest(BaseModel):
+    rc_average: bool | None = None
+    stride: int | None = None
+    batch_size: int | None = None
+    cond: int | str | None = None
+    track_idx: int | None = None
+    group_idx: int | None = None
+
+
+class ModelVTrackCreateRequest(BaseModel):
+    head: str | None = None
+    heads: list[str] | None = None
+    name: str | None = None
+    func: str = "avg"
+    stride: int | None = None
+    edit_id: str | None = None
+    anchor: str | None = None
+    sshift: int = 0
+    eshift: int = 0
+
+
+class ModelCacheClearRequest(BaseModel):
+    reset_stats: bool = False
+
+
+class ModelSettingsRequest(BaseModel):
+    max_model_windows: int = Field(..., ge=1, le=4096)
+
+
+class SeqEditCreateRequest(BaseModel):
+    name: str | None = None
+    edit_id: str | None = None
+    anchor: str | None = "center"
+    ops: list[dict[str, Any]]
+
+
+class FragmentDiscoverRequest(BaseModel):
+    path: str
+
+
+class FragmentLoadRequest(BaseModel):
+    path: str
+    alias: str | None = None
+    names: list[str] | None = None
+
+
+class FragmentTrackQuerySpec(BaseModel):
+    id: str
+    alias: str
+    feature: str = "cuts"
+    min_len: int = 20
+    max_len: int = 300
+    render_mode: str = "auto"
+
+
+class FragmentBatchQueryRequest(BaseModel):
+    chrom: str
+    start: int
+    end: int
+    width_px: int = 1000
+    tracks: list[FragmentTrackQuerySpec] = Field(default_factory=list)
+
+
 def create_app(
     db_path: str | Path,
     datasets: list[str] | None = None,
     allowed_hosts: list[str] | None = None,
     initial_config: str | Path | None = None,
+    *,
+    pymisha_nn_dir: str | None = None,
+    cuthead_pkg_dir: str | None = None,
+    allow_runtime_model_load: bool = True,
+    allow_runtime_frag_load: bool | None = None,
+    models_root: str | Path | None = None,
+    max_model_windows: int = 128,
+    default_model_batch_size: int = 32,
+    default_model_device: str = "auto",
+    default_model_amp: str | None = "auto",
+    allow_unsafe_pickle: bool = False,
+    initial_models: dict[str, Any] | None = None,
+    initial_model_specs: list[dict[str, Any]] | None = None,
+    frags_root: str | Path | None = None,
+    initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
 ) -> FastAPI:
     """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check."""
-    engine = MishaEngine(db_path=db_path, datasets=datasets)
+    engine = MishaEngine(
+        db_path=db_path,
+        datasets=datasets,
+        pymisha_nn_dir=pymisha_nn_dir,
+        cuthead_pkg_dir=cuthead_pkg_dir,
+        allow_runtime_model_load=allow_runtime_model_load,
+        allow_runtime_frag_load=allow_runtime_frag_load,
+        models_root=models_root,
+        max_model_windows=max_model_windows,
+        default_model_batch_size=default_model_batch_size,
+        default_model_device=default_model_device,
+        default_model_amp=default_model_amp,
+        allow_unsafe_pickle=allow_unsafe_pickle,
+        initial_models=initial_models,
+        frags_root=frags_root,
+        initial_frag_stores=initial_frag_stores,
+    )
+    for spec in initial_model_specs or []:
+        engine.load_model(from_cli=True, **spec)
 
     initial_session: dict[str, Any] | None = None
     initial_warnings: list[str] = []
@@ -386,6 +510,236 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.get("/api/models")
+    def api_list_models() -> dict[str, Any]:
+        return {
+            "ml": engine.get_ml_capabilities(),
+            "models": engine.list_models(),
+            "model_vtracks": engine.list_model_vtracks(),
+            "seq_edits": engine.list_seq_edits(),
+        }
+
+    @app.post("/api/models/discover")
+    def api_discover_models(req: ModelDiscoverRequest) -> dict[str, Any]:
+        try:
+            return engine.discover_models_in_dir(req.path, from_cli=False)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/models/load")
+    def api_load_model(req: ModelLoadRequest) -> dict[str, Any]:
+        try:
+            loaded = engine.load_model(
+                adapter=req.adapter,
+                path=req.path,
+                alias=req.alias,
+                cond=req.cond,
+                bias_center=req.bias_center,
+                track_idx=req.track_idx,
+                group_idx=req.group_idx,
+                in_window=req.in_window,
+                out_window=req.out_window,
+                rc_average=req.rc_average,
+                device=req.device,
+                amp_dtype=req.amp_dtype,
+                batch_size=req.batch_size,
+                stride=req.stride,
+                names=req.names,
+                allow_unsafe_pickle=req.allow_unsafe_pickle,
+                from_cli=False,
+            )
+            return {
+                "loaded": loaded,
+                "models": engine.list_models(),
+                "model_vtracks": engine.list_model_vtracks(),
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/models/cache/clear")
+    def api_clear_model_cache(req: ModelCacheClearRequest | None = None) -> dict[str, Any]:
+        reset_stats = bool(req.reset_stats) if req is not None else False
+        return engine.clear_model_cache(reset_stats=reset_stats)
+
+    @app.post("/api/models/settings")
+    def api_model_settings(req: ModelSettingsRequest) -> dict[str, Any]:
+        n = engine.set_max_model_windows(req.max_model_windows)
+        return {
+            "max_model_windows": n,
+            "ml": engine.get_ml_capabilities(),
+            "models": engine.list_models(),
+        }
+
+    @app.patch("/api/models/{alias}")
+    def api_update_model(alias: str, req: ModelUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = engine.update_model(
+                alias,
+                rc_average=req.rc_average,
+                stride=req.stride,
+                batch_size=req.batch_size,
+                cond=req.cond,
+                track_idx=req.track_idx,
+                group_idx=req.group_idx,
+            )
+            return {
+                "model": updated,
+                "models": engine.list_models(),
+                "model_vtracks": engine.list_model_vtracks(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/models/{alias}")
+    def api_unload_model(alias: str) -> dict[str, Any]:
+        removed = engine.unload_model(alias)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Model not found: {alias}")
+        return {
+            "deleted": alias,
+            "models": engine.list_models(),
+            "model_vtracks": engine.list_model_vtracks(),
+        }
+
+    @app.post("/api/models/{alias}/vtracks")
+    def api_create_model_vtracks(alias: str, req: ModelVTrackCreateRequest) -> dict[str, Any]:
+        try:
+            head_list = list(req.heads) if req.heads else ([req.head] if req.head else [])
+            if not head_list:
+                raise ValueError("Provide 'head' or 'heads'.")
+            created = []
+            for h in head_list:
+                vt = engine.register_model_vtrack(
+                    model_alias=alias,
+                    head=h,
+                    name=req.name if len(head_list) == 1 else None,
+                    func=req.func,
+                    stride=req.stride,
+                    edit_id=req.edit_id,
+                    anchor=req.anchor,
+                    sshift=req.sshift,
+                    eshift=req.eshift,
+                )
+                created.append(vt)
+            return {
+                "created": created,
+                "models": engine.list_models(),
+                "model_vtracks": engine.list_model_vtracks(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/edits")
+    def api_list_edits() -> dict[str, Any]:
+        return {"seq_edits": engine.list_seq_edits()}
+
+    @app.post("/api/edits")
+    def api_create_edit(req: SeqEditCreateRequest) -> dict[str, Any]:
+        try:
+            ed = engine.create_seq_edit(
+                ops=req.ops,
+                name=req.name,
+                anchor=req.anchor,
+                edit_id=req.edit_id,
+            )
+            return {
+                "edit": ed,
+                "seq_edits": engine.list_seq_edits(),
+                "models": engine.list_models(),
+                "model_vtracks": engine.list_model_vtracks(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/edits/{edit_id}")
+    def api_delete_edit(edit_id: str) -> dict[str, Any]:
+        removed = engine.delete_seq_edit(edit_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Sequence edit not found: {edit_id}")
+        return {
+            "deleted": edit_id,
+            "seq_edits": engine.list_seq_edits(),
+            "models": engine.list_models(),
+            "model_vtracks": engine.list_model_vtracks(),
+        }
+
+    # ------------------------------------------------------------------
+    # 2D Fragment Stores (pyvplot .frags.npz)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/fragments")
+    def api_list_fragments() -> dict[str, Any]:
+        return {
+            "fragment_caps": engine.get_fragment_capabilities(),
+            "fragments": engine.list_fragment_stores(),
+        }
+
+    @app.post("/api/fragments/discover")
+    def api_discover_fragments(req: FragmentDiscoverRequest) -> dict[str, Any]:
+        try:
+            return engine.discover_fragment_stores(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/fragments/load")
+    def api_load_fragments(req: FragmentLoadRequest) -> dict[str, Any]:
+        try:
+            loaded = engine.load_fragment_store(
+                req.path,
+                alias=req.alias,
+                names=req.names,
+                check_policy=True,
+            )
+            return {
+                "loaded": loaded,
+                "fragments": engine.list_fragment_stores(),
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/fragments/{alias}")
+    def api_unload_fragment(alias: str) -> dict[str, Any]:
+        removed = engine.unload_fragment_store(alias)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Fragment store not found: {alias}")
+        return {
+            "deleted": alias,
+            "fragments": engine.list_fragment_stores(),
+        }
+
+    @app.post("/api/fragments/query")
+    def api_query_fragments(
+        req: FragmentBatchQueryRequest,
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None),
+    ) -> dict[str, Any]:
+        tok = view_token(x_view_client, x_view_seq)
+        try:
+            return engine.query_fragments(
+                req.chrom,
+                req.start,
+                req.end,
+                [t.model_dump() for t in req.tracks],
+                width_px=req.width_px,
+                view_token=tok,
+            )
+        except StaleRequestError as exc:
+            raise stale(exc)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

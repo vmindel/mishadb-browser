@@ -331,8 +331,16 @@ def export_misha_browser_yaml(
             out.append(item)
         return out
 
+    omitted_models = 0
+    omitted_frags = 0
     for idx, t in enumerate(tracks):
         kind = t.get("kind")
+        if kind == "model":
+            omitted_models += 1
+            continue
+        if kind == "fragments":
+            omitted_frags += 1
+            continue
         height_px = float(t.get("height") or 86)
         panel_h = round(max(0.5, min(10.0, height_px / 45.0)), 2)
 
@@ -588,6 +596,16 @@ def export_misha_browser_yaml(
 
     dumped = yaml.safe_dump(cfg, sort_keys=False, default_flow_style=False, allow_unicode=True)
     header = "# Exported from mishadb-browser for tanaylab/misha.browser\n"
+    if omitted_models:
+        header += (
+            f"# Note: {omitted_models} live ML model virtual track(s) were omitted "
+            "(materialize with pymisha_nn.gtrack_create_from_model to plot in R misha.browser).\n"
+        )
+    if omitted_frags:
+        header += (
+            f"# Note: {omitted_frags} 2D pyvplot fragment track(s) were omitted "
+            "(not stored in Misha DB; plot directly with pyvplot.FragmentStore.locus_vplot()).\n"
+        )
     return header + _quote_yaml11_bool_keys(dumped)
 
 

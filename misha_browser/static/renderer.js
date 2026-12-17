@@ -289,6 +289,83 @@ window.MishaRenderer = (function () {
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
 
+  function drawEditMarkers(ctx, w, h, start, end, editRanges, theme) {
+    if (!Array.isArray(editRanges) || editRanges.length === 0) return;
+    const span = Math.max(1, end - start);
+    ctx.save();
+    const fill = theme === "light" ? "rgba(147, 51, 234, 0.14)" : "rgba(192, 132, 252, 0.16)";
+    const stroke = theme === "light" ? "rgba(147, 51, 234, 0.72)" : "rgba(192, 132, 252, 0.78)";
+    for (const ed of editRanges) {
+      if (ed.end < start || ed.start > end) continue;
+      const x0 = ((ed.start - start) / span) * w;
+      const x1 = ((ed.end - start) / span) * w;
+      const cx0 = Math.max(0, Math.min(w - 2, x0));
+      const cx1 = Math.max(cx0 + 2, Math.min(w, x1));
+      const bw = Math.min(w - cx0, cx1 - cx0);
+      if (bw <= 0) continue;
+      ctx.fillStyle = fill;
+      ctx.fillRect(cx0, 0, bw, h);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      if (x0 >= 0 && x0 <= w) {
+        ctx.moveTo(Math.round(cx0) + 0.5, 0);
+        ctx.lineTo(Math.round(cx0) + 0.5, h);
+      }
+      if (x1 >= 0 && x1 <= w && cx1 - cx0 > 4) {
+        ctx.moveTo(Math.round(cx1) + 0.5, 0);
+        ctx.lineTo(Math.round(cx1) + 0.5, h);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawZoomNotice(ctx, w, h, message, theme) {
+    const txt = message || "Zoom in to run live ML model";
+    const sub = "Click here to zoom in";
+    ctx.save();
+    ctx.font = '11px ui-monospace, "SF Mono", Menlo, monospace';
+    const tw = Math.max(ctx.measureText(txt).width, ctx.measureText(sub).width);
+    const pw = Math.min(w - 16, tw + 24);
+    const ph = Math.min(h - 10, 36);
+    const px = Math.max(8, (w - pw) / 2);
+    const py = Math.max(4, (h - ph) / 2);
+    ctx.fillStyle = theme === "light" ? "rgba(245, 158, 11, 0.13)" : "rgba(245, 158, 11, 0.15)";
+    ctx.strokeStyle = theme === "light" ? "rgba(217, 119, 6, 0.5)" : "rgba(251, 191, 36, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(px, py, pw, ph);
+    ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+    ctx.fillStyle = theme === "light" ? "#b45309" : "#fbbf24";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    if (ph >= 30) {
+      ctx.fillText(txt, w / 2, py + ph * 0.36, pw - 12);
+      ctx.font = "10px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillStyle = theme === "light" ? "#92400e" : "#fcd34d";
+      ctx.fillText(sub, w / 2, py + ph * 0.74, pw - 12);
+    } else {
+      ctx.fillText(txt, w / 2, py + ph / 2, pw - 12);
+    }
+    ctx.restore();
+  }
+
+  function drawPendingBadge(ctx, w, theme) {
+    const lbl = "Running ML\u2026";
+    ctx.save();
+    ctx.font = '600 10px ui-monospace, "SF Mono", Menlo, monospace';
+    const tw = ctx.measureText(lbl).width;
+    const pw = tw + 12;
+    const px = Math.max(4, w - pw - 6);
+    ctx.fillStyle = theme === "light" ? "rgba(147, 51, 234, 0.15)" : "rgba(168, 85, 247, 0.24)";
+    ctx.fillRect(px, 3, pw, 15);
+    ctx.fillStyle = theme === "light" ? "#7e22ce" : "#d8b4fe";
+    ctx.textBaseline = "top";
+    ctx.fillText(lbl, px + 6, 5);
+    ctx.restore();
+  }
+
   function drawOverlay(ctx, w, h, pal, hoverX, selection) {
     if (selection && Math.abs(selection.x1 - selection.x0) > 2) {
       const sx = Math.min(selection.x0, selection.x1);
@@ -367,7 +444,7 @@ window.MishaRenderer = (function () {
   }
 
   /* 2. Ruler */
-  function drawRuler(canvas, start, end, theme, hoverX, selection) {
+  function drawRuler(canvas, start, end, theme, hoverX, selection, editRanges = null) {
     const { ctx, w, h } = setupCanvas(canvas);
     const pal = getThemePalette(theme);
     ctx.fillStyle = pal.bgHeader;
@@ -418,11 +495,12 @@ window.MishaRenderer = (function () {
     }
     ctx.stroke();
 
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
   }
 
   /* 3. Reference DNA Sequence */
-  function drawSequence(canvas, start, end, seqData, theme, hoverX, selection) {
+  function drawSequence(canvas, start, end, seqData, theme, hoverX, selection, editRanges = null) {
     const { ctx, w, h } = setupCanvas(canvas);
     const pal = getThemePalette(theme);
     ctx.fillStyle = pal.bgHeader;
@@ -468,12 +546,13 @@ window.MishaRenderer = (function () {
     }
     ctx.globalAlpha = 1;
     ctx.textAlign = "left";
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
   }
 
   /* 4. Signal Track */
   function computeSignalBounds(trackCfg, trackData) {
-    if (!trackData || trackData.error) return { min: 0, max: 1 };
+    if (!trackData || trackData.error || trackData.mode === "zoom_in") return { min: 0, max: 1 };
     const vals = computeTransformedValues(trackData.values || [], trackCfg);
     let lo = Infinity;
     let hi = -Infinity;
@@ -490,13 +569,24 @@ window.MishaRenderer = (function () {
     return { min: lo, max: hi };
   }
 
-  function drawSignalTrack(canvas, start, end, trackCfg, trackData, yBounds, theme, hoverX, selection) {
+  function drawSignalTrack(canvas, start, end, trackCfg, trackData, yBounds, theme, hoverX, selection, opts = null) {
     const { ctx, w, h } = setupCanvas(canvas);
     const pal = getThemePalette(theme);
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
+    const editRanges = opts?.editRanges || null;
+    const isPending = !!opts?.isPending;
+
     if (!trackData) {
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      if (isPending) drawPendingBadge(ctx, w, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    if (trackData.mode === "zoom_in" || trackData.zoom_required) {
+      drawZoomNotice(ctx, w, h, trackData.message, theme);
       drawOverlay(ctx, w, h, pal, hoverX, selection);
       return;
     }
@@ -780,6 +870,8 @@ window.MishaRenderer = (function () {
     ctx.textBaseline = "top";
     ctx.fillText(scaleStr, 8, 4);
 
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    if (isPending) drawPendingBadge(ctx, w, theme);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
   }
 
@@ -1266,13 +1358,24 @@ window.MishaRenderer = (function () {
     return out;
   }
 
-  function drawHeatmapTrack(canvas, start, end, trackCfg, trackData, theme, hoverX, hoverY, selection) {
+  function drawHeatmapTrack(canvas, start, end, trackCfg, trackData, theme, hoverX, hoverY, selection, opts = null) {
     const { ctx, w, h } = setupCanvas(canvas);
     const pal = getThemePalette(theme);
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
+    const editRanges = opts?.editRanges || null;
+    const isPending = !!opts?.isPending;
+
     if (!trackData) {
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      if (isPending) drawPendingBadge(ctx, w, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    if (trackData.mode === "zoom_in" || trackData.zoom_required) {
+      drawZoomNotice(ctx, w, h, trackData.message, theme);
       drawOverlay(ctx, w, h, pal, hoverX, selection);
       return;
     }
@@ -1524,6 +1627,8 @@ window.MishaRenderer = (function () {
     ctx.textBaseline = "top";
     ctx.fillText(scaleTxt, px0 + 10 + barW, py0 + 3);
 
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    if (isPending) drawPendingBadge(ctx, w, theme);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
   }
 
@@ -1564,6 +1669,334 @@ window.MishaRenderer = (function () {
     };
   }
 
+  /* ------------------------------------------------------------------
+   * 10. 2D Fragment Cut-End / V-Plot Track (pyvplot FragmentStore)
+   * ------------------------------------------------------------------ */
+  const FRAG_PAD_TOP = 6;
+  const FRAG_PAD_BOT = 6;
+
+  function drawFragmentsTrack(canvas, fragData, start, end, trackCfg, opts) {
+    const {
+      theme = "dark",
+      hoverX = null,
+      hoverY = null,
+      selection = null,
+      editRanges = null,
+    } = opts || {};
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pal = getThemePalette(theme);
+
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!fragData) {
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillStyle = pal.textMuted;
+      ctx.textBaseline = "middle";
+      ctx.fillText("Loading 2D fragments...", 10, h / 2);
+      return;
+    }
+
+    if (fragData.error) {
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillStyle = "#f87171";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`2D Frags error: ${fragData.error}`, 10, h / 2);
+      return;
+    }
+
+    const padTop = FRAG_PAD_TOP;
+    const padBot = FRAG_PAD_BOT;
+    const plotH = Math.max(16, h - padTop - padBot);
+    const span = Math.max(1, end - start);
+    const minLen = fragData.min_len ?? trackCfg.minLen ?? 20;
+    const maxLen = fragData.max_len ?? trackCfg.maxLen ?? 300;
+    const lenSpan = Math.max(1, maxLen - minLen);
+
+    const yForLen = (fl) => padTop + plotH - ((fl - minLen) / lenSpan) * plotH;
+
+    // Horizontal fragment-length grid lines
+    const niceSteps = [25, 50, 100, 200, 250, 500];
+    let step = 50;
+    const maxTicks = Math.max(2, Math.floor(plotH / 26));
+    for (const st of niceSteps) {
+      if (lenSpan / st <= maxTicks + 1) {
+        step = st;
+        break;
+      }
+    }
+    const ticks = [];
+    const firstTick = Math.ceil(minLen / step) * step;
+    for (let v = firstTick; v <= maxLen; v += step) ticks.push(v);
+
+    ctx.save();
+    ctx.strokeStyle = theme === "light" ? "rgba(15,23,42,0.08)" : "rgba(148,163,184,0.10)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const tv of ticks) {
+      const y = Math.round(yForLen(tv)) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    const leftCol = theme === "light" ? "#d73027" : "#ef4444";
+    const rightCol = theme === "light" ? "#4575b4" : "#60a5fa";
+    const midCol = theme === "light" ? "#2c3e50" : "#38bdf8";
+
+    if (fragData.mode === "density") {
+      const posBins = fragData.pos_bins || 0;
+      const lenBins = fragData.len_bins || 0;
+      if (posBins > 0 && lenBins > 0) {
+        const off = document.createElement("canvas");
+        off.width = posBins;
+        off.height = lenBins;
+        const octx = off.getContext("2d");
+        const img = octx.createImageData(posBins, lenBins);
+        const px = img.data;
+        const denom = Math.log1p(Math.max(1, (fragData.p98 || 1) * 1.5));
+
+        if (fragData.feature === "midpoint" && Array.isArray(fragData.grid)) {
+          const lut = buildColormapLUT(theme === "light" ? "whiteRed" : "inferno");
+          const grid = fragData.grid;
+          for (let r = 0; r < lenBins; r++) {
+            const dstRow = lenBins - 1 - r;
+            for (let c = 0; c < posBins; c++) {
+              const val = grid[r * posBins + c] || 0;
+              const offIdx = (dstRow * posBins + c) * 4;
+              if (val <= 0) {
+                px[offIdx + 3] = 0;
+              } else {
+                const t = Math.min(1, Math.log1p(val) / denom);
+                const li = Math.round(t * 255) * 3;
+                px[offIdx] = lut[li];
+                px[offIdx + 1] = lut[li + 1];
+                px[offIdx + 2] = lut[li + 2];
+                px[offIdx + 3] = Math.round(60 + 195 * t);
+              }
+            }
+          }
+        } else {
+          const gl = fragData.left_grid;
+          const gr = fragData.right_grid;
+          const isLight = theme === "light";
+          for (let r = 0; r < lenBins; r++) {
+            const dstRow = lenBins - 1 - r;
+            for (let c = 0; c < posBins; c++) {
+              const idx = r * posBins + c;
+              const vl = gl ? gl[idx] || 0 : 0;
+              const vr = gr ? gr[idx] || 0 : 0;
+              const offIdx = (dstRow * posBins + c) * 4;
+              if (vl <= 0 && vr <= 0) {
+                px[offIdx + 3] = 0;
+                continue;
+              }
+              const tl = vl > 0 ? Math.min(1, Math.log1p(vl) / denom) : 0;
+              const tr = vr > 0 ? Math.min(1, Math.log1p(vr) / denom) : 0;
+              const tmax = Math.max(tl, tr);
+              if (isLight) {
+                // Blend red (#d73027) and blue (#4575b4) on white cleanly
+                const denomSum = tl + tr + 1e-6;
+                const R = (215 * tl + 69 * tr) / denomSum;
+                const G = (48 * tl + 117 * tr) / denomSum;
+                const B = (39 * tl + 180 * tr) / denomSum;
+                px[offIdx] = Math.round(R);
+                px[offIdx + 1] = Math.round(G);
+                px[offIdx + 2] = Math.round(B);
+                px[offIdx + 3] = Math.round(45 + 210 * tmax);
+              } else {
+                const denomSum = tl + tr + 1e-6;
+                const R = (239 * tl + 96 * tr) / denomSum;
+                const G = (68 * tl + 165 * tr) / denomSum;
+                const B = (68 * tl + 250 * tr) / denomSum;
+                px[offIdx] = Math.round(R);
+                px[offIdx + 1] = Math.round(G);
+                px[offIdx + 2] = Math.round(B);
+                px[offIdx + 3] = Math.round(50 + 205 * tmax);
+              }
+            }
+          }
+        }
+        octx.putImageData(img, 0, 0);
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(off, 0, 0, posBins, lenBins, 0, padTop, w, plotH);
+        ctx.restore();
+      }
+    } else {
+      // Exact / deduplicated scatter mode
+      const dotSize = Math.max(1.2, Math.min(5, Number(trackCfg.dotSize || 2.2)));
+      const half = dotSize / 2;
+      const baseAlpha = Math.max(0.1, Math.min(0.95, Number(trackCfg.dotAlpha ?? 0.48)));
+
+      const drawSeriesPass = (series, color, minCount, maxCount) => {
+        if (!series || !series.x || series.x.length === 0) return;
+        const xs = series.x;
+        const ys = series.y;
+        const cs = series.c;
+        ctx.fillStyle = color;
+        let lastAlphaKey = -1;
+        for (let i = 0; i < xs.length; i++) {
+          const cnt = cs[i] || 1;
+          if (cnt < minCount || cnt > maxCount) continue;
+          const px = ((xs[i] - start) / span) * w;
+          if (px < -dotSize || px > w + dotSize) continue;
+          const py = yForLen(ys[i]);
+          if (py < padTop - dotSize || py > padTop + plotH + dotSize) continue;
+          const a = cnt === 1 ? baseAlpha : Math.min(0.95, 1 - Math.pow(1 - baseAlpha, cnt));
+          const aKey = Math.round(a * 20);
+          if (aKey !== lastAlphaKey) {
+            ctx.globalAlpha = aKey / 20;
+            lastAlphaKey = aKey;
+          }
+          ctx.fillRect(px - half, py - half, dotSize, dotSize);
+        }
+      };
+
+      ctx.save();
+      if (fragData.feature === "midpoint") {
+        drawSeriesPass(fragData.mid, midCol, 1, 1);
+        drawSeriesPass(fragData.mid, midCol, 2, 1e9);
+      } else {
+        // Pass 1: single-count background dots; Pass 2: multi-count pillars on top
+        drawSeriesPass(fragData.left, leftCol, 1, 1);
+        drawSeriesPass(fragData.right, rightCol, 1, 1);
+        drawSeriesPass(fragData.left, leftCol, 2, 1e9);
+        drawSeriesPass(fragData.right, rightCol, 2, 1e9);
+      }
+      ctx.restore();
+    }
+
+    if ((fragData.n_fragments || 0) === 0) {
+      ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        fragData.note || `No fragments in ${minLen}\u2013${maxLen} bp`,
+        48,
+        h / 2
+      );
+    }
+
+    // Left-edge Y-axis tick labels
+    ctx.save();
+    ctx.font = '9px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+    const tickBg = theme === "light" ? "rgba(255,255,255,0.80)" : "rgba(13,18,26,0.72)";
+    for (const tv of ticks) {
+      const y = yForLen(tv);
+      if (y < padTop + 5 || y > padTop + plotH - 4) continue;
+      const lbl = `${tv}`;
+      const lw = ctx.measureText(lbl).width;
+      ctx.fillStyle = tickBg;
+      ctx.fillRect(2, y - 6, lw + 5, 12);
+      ctx.fillStyle = pal.textMuted;
+      ctx.fillText(lbl, 4, y);
+    }
+    ctx.restore();
+
+    // Compact top-right legend pill (matching pyvplot cut-end legend)
+    ctx.save();
+    ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+    const items = [];
+    if (fragData.feature === "midpoint") {
+      items.push({ col: midCol, label: "mid" });
+    } else {
+      if (fragData.feature !== "cuts_right") items.push({ col: leftCol, label: "left" });
+      if (fragData.feature !== "cuts_left") items.push({ col: rightCol, label: "right" });
+    }
+    const modeTag = fragData.mode === "density" ? "2D dens" : "";
+    let pillW = 8;
+    for (const it of items) pillW += 12 + ctx.measureText(it.label).width + 6;
+    if (modeTag) pillW += ctx.measureText(modeTag).width + 6;
+    const px0 = Math.max(4, w - pillW - 5);
+    const py0 = 3;
+    ctx.fillStyle = theme === "light" ? "rgba(255,255,255,0.86)" : "rgba(13,18,26,0.80)";
+    ctx.fillRect(px0, py0, pillW, 15);
+    let cx = px0 + 6;
+    for (const it of items) {
+      ctx.fillStyle = it.col;
+      ctx.beginPath();
+      ctx.arc(cx + 3, py0 + 7.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+      cx += 9;
+      ctx.fillStyle = pal.text;
+      ctx.fillText(it.label, cx, py0 + 7.5);
+      cx += ctx.measureText(it.label).width + 8;
+    }
+    if (modeTag) {
+      ctx.fillStyle = pal.textMuted;
+      ctx.fillText(modeTag, cx, py0 + 7.5);
+    }
+    ctx.restore();
+
+    // Subtle horizontal crosshair line at hoverY so user can read fragment length across the plot
+    if (hoverY !== null && hoverY >= padTop && hoverY <= padTop + plotH) {
+      ctx.save();
+      ctx.strokeStyle = theme === "light" ? "rgba(15,23,42,0.22)" : "rgba(226,232,240,0.20)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, Math.round(hoverY) + 0.5);
+      ctx.lineTo(w, Math.round(hoverY) + 0.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    drawOverlay(ctx, w, h, pal, hoverX, selection);
+  }
+
+  function hitTestFragments(fragData, coord, y, canvasH, start, end, widthPx) {
+    if (!fragData) return null;
+    const plotH = Math.max(16, canvasH - FRAG_PAD_TOP - FRAG_PAD_BOT);
+    if (y < FRAG_PAD_TOP || y > FRAG_PAD_TOP + plotH) return null;
+    const minLen = fragData.min_len ?? 20;
+    const maxLen = fragData.max_len ?? 300;
+    const frac = 1 - (y - FRAG_PAD_TOP) / plotH;
+    const fragLen = Math.round(minLen + frac * (maxLen - minLen));
+    const span = Math.max(1, end - start);
+
+    if (fragData.mode === "density") {
+      const pb = fragData.pos_bins || 0;
+      const lb = fragData.len_bins || 0;
+      if (pb <= 0 || lb <= 0) return { fragLen, leftCount: 0, rightCount: 0, midCount: 0 };
+      const ci = Math.min(pb - 1, Math.max(0, Math.floor(((coord - start) / span) * pb)));
+      const ri = Math.min(lb - 1, Math.max(0, Math.floor(frac * lb)));
+      const idx = ri * pb + ci;
+      return {
+        fragLen,
+        leftCount: fragData.left_grid ? fragData.left_grid[idx] || 0 : 0,
+        rightCount: fragData.right_grid ? fragData.right_grid[idx] || 0 : 0,
+        midCount: fragData.grid ? fragData.grid[idx] || 0 : 0,
+      };
+    }
+
+    const tolBp = Math.max(2, (span / Math.max(200, widthPx || 1000)) * 3);
+    const tolLen = Math.max(3, Math.round((maxLen - minLen) * (5 / plotH)));
+    const sumNear = (series) => {
+      if (!series || !series.x || series.x.length === 0) return 0;
+      let acc = 0;
+      const xs = series.x;
+      const ys = series.y;
+      const cs = series.c;
+      for (let i = 0; i < xs.length; i++) {
+        if (Math.abs(xs[i] - coord) <= tolBp && Math.abs(ys[i] - fragLen) <= tolLen) {
+          acc += cs[i] || 1;
+        }
+      }
+      return acc;
+    };
+    return {
+      fragLen,
+      leftCount: sumNear(fragData.left),
+      rightCount: sumNear(fragData.right),
+      midCount: sumNear(fragData.mid),
+    };
+  }
+
   return {
     formatBp,
     formatCoord,
@@ -1578,6 +2011,8 @@ window.MishaRenderer = (function () {
     hitTestSignal,
     drawHeatmapTrack,
     hitTestHeatmap,
+    drawFragmentsTrack,
+    hitTestFragments,
     drawGeneTrack,
     drawIntervalTrack,
     drawPssmHitsTrack,
