@@ -335,7 +335,7 @@ def export_misha_browser_yaml(
     omitted_frags = 0
     for idx, t in enumerate(tracks):
         kind = t.get("kind")
-        if kind == "model":
+        if kind in ("model", "model_2d"):
             omitted_models += 1
             continue
         if kind == "fragments":

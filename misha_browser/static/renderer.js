@@ -1682,6 +1682,7 @@ window.MishaRenderer = (function () {
       hoverY = null,
       selection = null,
       editRanges = null,
+      isPending = false,
     } = opts || {};
     const { ctx, w, h } = setupCanvas(canvas);
     const pal = getThemePalette(theme);
@@ -1690,10 +1691,22 @@ window.MishaRenderer = (function () {
     ctx.fillRect(0, 0, w, h);
 
     if (!fragData) {
-      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.fillStyle = pal.textMuted;
-      ctx.textBaseline = "middle";
-      ctx.fillText("Loading 2D fragments...", 10, h / 2);
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      if (isPending) {
+        drawPendingBadge(ctx, w, theme);
+      } else {
+        ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillStyle = pal.textMuted;
+        ctx.textBaseline = "middle";
+        ctx.fillText(trackCfg?.kind === "model_2d" ? "Predicting 2D fragments..." : "Loading 2D fragments...", 10, h / 2);
+      }
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    if (fragData.mode === "zoom_in" || fragData.zoom_required) {
+      drawZoomNotice(ctx, w, h, fragData.message, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
       return;
     }
 
@@ -1745,7 +1758,53 @@ window.MishaRenderer = (function () {
     const rightCol = theme === "light" ? "#4575b4" : "#60a5fa";
     const midCol = theme === "light" ? "#2c3e50" : "#38bdf8";
 
-    if (fragData.mode === "density") {
+    if (fragData.mode === "density_diff") {
+      const posBins = fragData.pos_bins || 0;
+      const lenBins = fragData.len_bins || 0;
+      const dgrid = fragData.diff_grid;
+      if (posBins > 0 && lenBins > 0 && Array.isArray(dgrid)) {
+        const off = document.createElement("canvas");
+        off.width = posBins;
+        off.height = lenBins;
+        const octx = off.getContext("2d");
+        const img = octx.createImageData(posBins, lenBins);
+        const px = img.data;
+        const absRef = Math.max(1e-12, fragData.abs_p99 || fragData.max_abs || 1);
+        const gain = Math.max(0.25, Math.min(4.0, Number(trackCfg.contrast ?? 1.0)));
+        const kLog = 6.0 * gain;
+        const logDenom = Math.log1p(kLog);
+        const isLight = theme === "light";
+        const eps = absRef * 0.01;
+        for (let r = 0; r < lenBins; r++) {
+          const dstRow = lenBins - 1 - r;
+          for (let c = 0; c < posBins; c++) {
+            const dv = dgrid[r * posBins + c] || 0;
+            const av = Math.abs(dv);
+            const offIdx = (dstRow * posBins + c) * 4;
+            if (av <= eps) {
+              px[offIdx + 3] = 0;
+              continue;
+            }
+            const t = Math.min(1, Math.log1p((av / absRef) * kLog) / logDenom);
+            if (dv > 0) {
+              px[offIdx] = isLight ? 215 : 248;
+              px[offIdx + 1] = isLight ? 48 : 113;
+              px[offIdx + 2] = isLight ? 39 : 113;
+            } else {
+              px[offIdx] = isLight ? 43 : 56;
+              px[offIdx + 1] = isLight ? 131 : 189;
+              px[offIdx + 2] = isLight ? 186 : 248;
+            }
+            px[offIdx + 3] = Math.round(35 + 220 * t);
+          }
+        }
+        octx.putImageData(img, 0, 0);
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(off, 0, 0, posBins, lenBins, 0, padTop, w, plotH);
+        ctx.restore();
+      }
+    } else if (fragData.mode === "density") {
       const posBins = fragData.pos_bins || 0;
       const lenBins = fragData.len_bins || 0;
       if (posBins > 0 && lenBins > 0) {
@@ -1755,7 +1814,15 @@ window.MishaRenderer = (function () {
         const octx = off.getContext("2d");
         const img = octx.createImageData(posBins, lenBins);
         const px = img.data;
-        const denom = Math.log1p(Math.max(1, (fragData.p98 || 1) * 1.5));
+        const isCont = !!fragData.is_continuous;
+        const gain = Math.max(0.25, Math.min(4.0, Number(trackCfg.contrast ?? 1.0)));
+        const refCont = Math.max(1e-12, fragData.p99 || fragData.p98 || fragData.max_val || 1);
+        const kLog = 8.0 * gain;
+        const logDenomCont = Math.log1p(kLog);
+        const denomInt = Math.log1p(Math.max(1, (fragData.p98 || 1) * 1.5));
+        const normVal = isCont
+          ? (v) => (v <= 0 ? 0 : Math.min(1, Math.log1p((v / refCont) * kLog) / logDenomCont))
+          : (v) => (v <= 0 ? 0 : Math.min(1, Math.log1p(v) / denomInt));
 
         if (fragData.feature === "midpoint" && Array.isArray(fragData.grid)) {
           const lut = buildColormapLUT(theme === "light" ? "whiteRed" : "inferno");
@@ -1765,15 +1832,15 @@ window.MishaRenderer = (function () {
             for (let c = 0; c < posBins; c++) {
               const val = grid[r * posBins + c] || 0;
               const offIdx = (dstRow * posBins + c) * 4;
-              if (val <= 0) {
+              const t = normVal(val);
+              if (t <= 0.004) {
                 px[offIdx + 3] = 0;
               } else {
-                const t = Math.min(1, Math.log1p(val) / denom);
                 const li = Math.round(t * 255) * 3;
                 px[offIdx] = lut[li];
                 px[offIdx + 1] = lut[li + 1];
                 px[offIdx + 2] = lut[li + 2];
-                px[offIdx + 3] = Math.round(60 + 195 * t);
+                px[offIdx + 3] = Math.round((isCont ? 18 : 60) + (isCont ? 237 : 195) * t);
               }
             }
           }
@@ -1792,28 +1859,31 @@ window.MishaRenderer = (function () {
                 px[offIdx + 3] = 0;
                 continue;
               }
-              const tl = vl > 0 ? Math.min(1, Math.log1p(vl) / denom) : 0;
-              const tr = vr > 0 ? Math.min(1, Math.log1p(vr) / denom) : 0;
+              const tl = normVal(vl);
+              const tr = normVal(vr);
               const tmax = Math.max(tl, tr);
+              if (tmax <= 0.004) {
+                px[offIdx + 3] = 0;
+                continue;
+              }
+              const denomSum = tl + tr + 1e-6;
               if (isLight) {
                 // Blend red (#d73027) and blue (#4575b4) on white cleanly
-                const denomSum = tl + tr + 1e-6;
                 const R = (215 * tl + 69 * tr) / denomSum;
                 const G = (48 * tl + 117 * tr) / denomSum;
                 const B = (39 * tl + 180 * tr) / denomSum;
                 px[offIdx] = Math.round(R);
                 px[offIdx + 1] = Math.round(G);
                 px[offIdx + 2] = Math.round(B);
-                px[offIdx + 3] = Math.round(45 + 210 * tmax);
+                px[offIdx + 3] = Math.round((isCont ? 12 : 45) + (isCont ? 243 : 210) * tmax);
               } else {
-                const denomSum = tl + tr + 1e-6;
                 const R = (239 * tl + 96 * tr) / denomSum;
                 const G = (68 * tl + 165 * tr) / denomSum;
                 const B = (68 * tl + 250 * tr) / denomSum;
                 px[offIdx] = Math.round(R);
                 px[offIdx + 1] = Math.round(G);
                 px[offIdx + 2] = Math.round(B);
-                px[offIdx + 3] = Math.round(50 + 205 * tmax);
+                px[offIdx + 3] = Math.round((isCont ? 15 : 50) + (isCont ? 240 : 205) * tmax);
               }
             }
           }
@@ -1868,7 +1938,28 @@ window.MishaRenderer = (function () {
       ctx.restore();
     }
 
-    if ((fragData.n_fragments || 0) === 0) {
+    // Subtle trained-length range bounds for predicted 2D tracks when viewing wider than model support
+    if (fragData.predicted && fragData.model_len_min != null && fragData.model_len_max != null) {
+      ctx.save();
+      ctx.strokeStyle = theme === "light" ? "rgba(147,51,234,0.22)" : "rgba(192,132,252,0.24)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (fragData.model_len_min > minLen && fragData.model_len_min < maxLen) {
+        const y0 = Math.round(yForLen(fragData.model_len_min)) + 0.5;
+        ctx.moveTo(0, y0);
+        ctx.lineTo(w, y0);
+      }
+      if (fragData.model_len_max > minLen && fragData.model_len_max < maxLen) {
+        const y1 = Math.round(yForLen(fragData.model_len_max)) + 0.5;
+        ctx.moveTo(0, y1);
+        ctx.lineTo(w, y1);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (!fragData.predicted && (fragData.n_fragments || 0) === 0) {
       ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
       ctx.fillStyle = pal.textMuted;
       ctx.textBaseline = "middle";
@@ -1901,13 +1992,25 @@ window.MishaRenderer = (function () {
     ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, monospace';
     ctx.textBaseline = "middle";
     const items = [];
-    if (fragData.feature === "midpoint") {
+    if (fragData.mode === "density_diff") {
+      items.push({ col: leftCol, label: "+gain" });
+      items.push({ col: rightCol, label: "\u2212loss" });
+    } else if (fragData.feature === "midpoint") {
       items.push({ col: midCol, label: "mid" });
     } else {
       if (fragData.feature !== "cuts_right") items.push({ col: leftCol, label: "left" });
       if (fragData.feature !== "cuts_left") items.push({ col: rightCol, label: "right" });
     }
-    const modeTag = fragData.mode === "density" ? "2D dens" : "";
+    const modeTag =
+      fragData.mode === "density_diff"
+        ? "\u0394 2D"
+        : fragData.predicted
+        ? fragData.bias_free
+          ? "pred (no-bias)"
+          : "pred 2D"
+        : fragData.mode === "density"
+        ? "2D dens"
+        : "";
     let pillW = 8;
     for (const it of items) pillW += 12 + ctx.measureText(it.label).width + 6;
     if (modeTag) pillW += ctx.measureText(modeTag).width + 6;
@@ -1927,7 +2030,7 @@ window.MishaRenderer = (function () {
       cx += ctx.measureText(it.label).width + 8;
     }
     if (modeTag) {
-      ctx.fillStyle = pal.textMuted;
+      ctx.fillStyle = fragData.predicted ? (theme === "light" ? "#7e22ce" : "#d8b4fe") : pal.textMuted;
       ctx.fillText(modeTag, cx, py0 + 7.5);
     }
     ctx.restore();
@@ -1946,11 +2049,12 @@ window.MishaRenderer = (function () {
     }
 
     drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    if (isPending) drawPendingBadge(ctx, w, theme);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
   }
 
   function hitTestFragments(fragData, coord, y, canvasH, start, end, widthPx) {
-    if (!fragData) return null;
+    if (!fragData || fragData.mode === "zoom_in" || fragData.zoom_required || fragData.error) return null;
     const plotH = Math.max(16, canvasH - FRAG_PAD_TOP - FRAG_PAD_BOT);
     if (y < FRAG_PAD_TOP || y > FRAG_PAD_TOP + plotH) return null;
     const minLen = fragData.min_len ?? 20;
@@ -1959,10 +2063,28 @@ window.MishaRenderer = (function () {
     const fragLen = Math.round(minLen + frac * (maxLen - minLen));
     const span = Math.max(1, end - start);
 
+    if (fragData.mode === "density_diff") {
+      const pb = fragData.pos_bins || 0;
+      const lb = fragData.len_bins || 0;
+      if (pb <= 0 || lb <= 0 || !Array.isArray(fragData.diff_grid)) {
+        return { fragLen, diffVal: 0, isContinuous: true, predicted: true };
+      }
+      const ci = Math.min(pb - 1, Math.max(0, Math.floor(((coord - start) / span) * pb)));
+      const ri = Math.min(lb - 1, Math.max(0, Math.floor(frac * lb)));
+      return {
+        fragLen,
+        diffVal: fragData.diff_grid[ri * pb + ci] || 0,
+        isContinuous: true,
+        predicted: true,
+      };
+    }
+
     if (fragData.mode === "density") {
       const pb = fragData.pos_bins || 0;
       const lb = fragData.len_bins || 0;
-      if (pb <= 0 || lb <= 0) return { fragLen, leftCount: 0, rightCount: 0, midCount: 0 };
+      if (pb <= 0 || lb <= 0) {
+        return { fragLen, leftCount: 0, rightCount: 0, midCount: 0, isContinuous: !!fragData.is_continuous, predicted: !!fragData.predicted };
+      }
       const ci = Math.min(pb - 1, Math.max(0, Math.floor(((coord - start) / span) * pb)));
       const ri = Math.min(lb - 1, Math.max(0, Math.floor(frac * lb)));
       const idx = ri * pb + ci;
@@ -1971,6 +2093,8 @@ window.MishaRenderer = (function () {
         leftCount: fragData.left_grid ? fragData.left_grid[idx] || 0 : 0,
         rightCount: fragData.right_grid ? fragData.right_grid[idx] || 0 : 0,
         midCount: fragData.grid ? fragData.grid[idx] || 0 : 0,
+        isContinuous: !!fragData.is_continuous,
+        predicted: !!fragData.predicted,
       };
     }
 
@@ -1994,6 +2118,8 @@ window.MishaRenderer = (function () {
       leftCount: sumNear(fragData.left),
       rightCount: sumNear(fragData.right),
       midCount: sumNear(fragData.mid),
+      isContinuous: false,
+      predicted: false,
     };
   }
 

@@ -185,6 +185,26 @@ class FragmentBatchQueryRequest(BaseModel):
     tracks: list[FragmentTrackQuerySpec] = Field(default_factory=list)
 
 
+class Model2DTrackQuerySpec(BaseModel):
+    id: str
+    model_alias: str
+    feature: str = "cuts"
+    min_len: int = 20
+    max_len: int = 300
+    bias_free: bool = False
+    scale: str = "expected"
+    edit_id: str | None = None
+    diff_mode: bool = False
+
+
+class Model2DBatchQueryRequest(BaseModel):
+    chrom: str
+    start: int
+    end: int
+    width_px: int = 1000
+    tracks: list[Model2DTrackQuerySpec] = Field(default_factory=list)
+
+
 def create_app(
     db_path: str | Path,
     datasets: list[str] | None = None,
@@ -578,6 +598,27 @@ def create_app(
             "ml": engine.get_ml_capabilities(),
             "models": engine.list_models(),
         }
+
+    @app.post("/api/models/vplot2d")
+    def api_model_vplot2d(
+        req: Model2DBatchQueryRequest,
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None),
+    ) -> dict[str, Any]:
+        tok = view_token(x_view_client, x_view_seq)
+        try:
+            return engine.query_model_2d(
+                req.chrom,
+                req.start,
+                req.end,
+                [t.model_dump() for t in req.tracks],
+                width_px=req.width_px,
+                view_token=tok,
+            )
+        except StaleRequestError as exc:
+            raise stale(exc)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/models/{alias}")
     def api_update_model(alias: str, req: ModelUpdateRequest) -> dict[str, Any]:

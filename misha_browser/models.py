@@ -24,8 +24,16 @@ import pymisha as pm
 
 DEFAULT_MODEL_BATCH_SIZE = 32
 DEFAULT_MAX_MODEL_WINDOWS = 128
+DEFAULT_MAX_2D_WINDOWS = 32
+MAX_2D_POS_BINS = 1000
 MAX_EDIT_SPAN_BP = 50_000
 MAX_EDIT_OPS = 64
+
+_OHE_LUT = np.zeros((128, 4), dtype=np.float32)
+_OHE_LUT[ord("A")] = _OHE_LUT[ord("a")] = (1.0, 0.0, 0.0, 0.0)
+_OHE_LUT[ord("C")] = _OHE_LUT[ord("c")] = (0.0, 1.0, 0.0, 0.0)
+_OHE_LUT[ord("G")] = _OHE_LUT[ord("g")] = (0.0, 0.0, 1.0, 0.0)
+_OHE_LUT[ord("T")] = _OHE_LUT[ord("t")] = (0.0, 0.0, 0.0, 1.0)
 
 # Lab default search locations (WEXAC Linux + mounted macOS SMB volume).
 _DEFAULT_PYMISHA_NN_DIRS = (
@@ -500,6 +508,7 @@ def build_model_record(
     dev_str = device or str(getattr(runner, "device", "cpu"))
     amp_raw = getattr(runner, "amp_dtype", amp_dtype)
     amp_str = None if amp_raw is None else str(amp_raw).replace("torch.", "")
+    vplot_2d_meta = inspect_model_2d_geometry(runner)
 
     rec: dict[str, Any] = {
         "alias": alias_clean,
@@ -517,6 +526,7 @@ def build_model_record(
         "out_span": out_span,
         "has_cache_key": getattr(runner, "cache_key", None) is not None,
         "heads": heads,
+        **vplot_2d_meta,
         **extra_meta,
     }
     rec["recommended_heads"] = recommended_heads_for(rec)
@@ -580,6 +590,11 @@ def serialize_model_record(
         "track_idx",
         "group_idx",
         "signal_groups",
+        "supports_2d",
+        "vplot_len_min",
+        "vplot_len_max",
+        "vplot_len_step",
+        "vplot_n_len_bins",
     ):
         if k in rec:
             out[k] = rec[k]
@@ -893,6 +908,7 @@ def build_sequence_edit(
 
     rows: list[pd.DataFrame] = []
     normalized_ops: list[dict[str, Any]] = []
+    literal_ops: list[tuple[str, int, int, str]] = []
     spans_by_chrom: dict[str, list[tuple[int, int]]] = {}
 
     for i, raw in enumerate(ops):
@@ -928,6 +944,7 @@ def build_sequence_edit(
             )
             ref_preview = ""
             alt_preview = seq
+            full_alt = seq
             norm_op = {
                 "op": "insert",
                 "chrom": chrom,
@@ -963,6 +980,7 @@ def build_sequence_edit(
             if op == "delete":
                 part = pm.gseq_edit_delete(iv)
                 alt_seq = ""
+                full_alt = ""
                 norm_op = {
                     "op": "delete",
                     "chrom": chrom,
@@ -975,6 +993,7 @@ def build_sequence_edit(
             elif op == "revcomp":
                 part = pm.gseq_edit_revcomp(iv)
                 alt_seq = str(pm.gseq_revcomp(ref_seq)).upper()
+                full_alt = alt_seq
                 norm_op = {
                     "op": "revcomp",
                     "chrom": chrom,
@@ -990,6 +1009,7 @@ def build_sequence_edit(
                 # Compute deterministic k-mer-preserving shuffle in pure pymisha (no torch required)
                 # and materialize as an exact implant edit so WT vs shuffled bases are visible.
                 alt_seq = str(pm.gseq_shuffle(ref_seq, k=k, seed=seed)).upper()
+                full_alt = alt_seq
                 part = pm.gseq_edit_implant(iv, [alt_seq])
                 norm_op = {
                     "op": "shuffle",
@@ -1017,6 +1037,7 @@ def build_sequence_edit(
                     part = pd.DataFrame(
                         {"chrom": [chrom], "start": [start], "end": [end], "op": ["seq"], "seq": [seq]}
                     )
+                full_alt = seq
                 norm_op = {
                     "op": "implant",
                     "chrom": chrom,
@@ -1041,6 +1062,7 @@ def build_sequence_edit(
 
         rows.append(part)
         normalized_ops.append(norm_op)
+        literal_ops.append((chrom, start, end, full_alt))
 
     edit_df = pd.concat(rows, ignore_index=True)
     return {
@@ -1049,6 +1071,7 @@ def build_sequence_edit(
         "anchor": anchor,
         "ops": normalized_ops,
         "_df": edit_df,
+        "_literal_ops": literal_ops,
     }
 
 
@@ -1060,3 +1083,271 @@ def serialize_sequence_edit(rec: dict[str, Any]) -> dict[str, Any]:
         "anchor": rec["anchor"],
         "ops": rec["ops"],
     }
+
+
+# ---------------------------------------------------------------------------
+# Predicted 2D Fragment / V-Plot support (CutHeadV4.predict_2d_vplot & custom)
+# ---------------------------------------------------------------------------
+
+
+def _find_predict_2d_fn(runner: Any) -> Any:
+    fn = getattr(runner, "predict_2d_vplot", None)
+    if callable(fn):
+        return fn
+    inner = getattr(runner, "model", None)
+    fn2 = getattr(inner, "predict_2d_vplot", None)
+    if callable(fn2):
+        return fn2
+    return None
+
+
+def inspect_model_2d_geometry(runner: Any) -> dict[str, Any]:
+    """Introspect whether a runner/model exposes 2D V-plot prediction and its length grid."""
+    if _find_predict_2d_fn(runner) is None:
+        return {"supports_2d": False}
+
+    inner = getattr(runner, "model", None)
+    phys = None
+    if inner is not None:
+        pc = getattr(inner, "physics_c", None)
+        if pc is not None and len(pc) > 0:
+            phys = pc[0]
+        else:
+            phys = getattr(inner, "physics", None)
+
+    def _pick_int(names: tuple[str, ...], default: int) -> int:
+        for obj in (runner, inner, phys):
+            if obj is None:
+                continue
+            for nm in names:
+                v = getattr(obj, nm, None)
+                if isinstance(v, (int, np.integer)) and int(v) > 0:
+                    return int(v)
+        return default
+
+    len_min = _pick_int(("vplot_len_min", "len_min", "LEN_MIN"), 40)
+    len_step = _pick_int(("vplot_len_step", "len_step", "len_bin", "LEN_BIN"), 4)
+    n_len_bins = _pick_int(("vplot_n_len_bins", "n_len_bins", "N_LEN_BINS"), 64)
+    return {
+        "supports_2d": True,
+        "vplot_len_min": len_min,
+        "vplot_len_max": len_min + n_len_bins * len_step,
+        "vplot_len_step": len_step,
+        "vplot_n_len_bins": n_len_bins,
+    }
+
+
+def _fetch_ref_padded(chrom: str, a: int, b: int, chrom_len: int) -> str:
+    """Extract reference DNA on [a, b), padding out-of-chromosome coords with 'N'."""
+    length = max(0, b - a)
+    if length == 0:
+        return ""
+    clamped_a = max(0, min(chrom_len, a))
+    clamped_b = max(clamped_a, min(chrom_len, b))
+    left_n = max(0, clamped_a - a)
+    right_n = max(0, b - clamped_b)
+    if clamped_b > clamped_a:
+        core = str(pm.gseq_extract(pm.gintervals(chrom, clamped_a, clamped_b))[0]).upper()
+    else:
+        core = ""
+    out = ("N" * left_n) + core + ("N" * right_n)
+    if len(out) < length:
+        out += "N" * (length - len(out))
+    return out[:length]
+
+
+def extract_window_ohe_batch(
+    chrom: str,
+    win_starts: list[int],
+    seq_len: int,
+    chrom_len: int,
+    *,
+    literal_ops: list[tuple[str, int, int, str]] | None = None,
+    anchor: str | None = "center",
+) -> np.ndarray:
+    """Extract a batch of ``(B, 4, seq_len)`` float32 one-hot DNA windows with optional edits.
+
+    Caller must hold the engine lock (calls ``pm.gseq_extract``).
+    """
+    chrom_ops = sorted(
+        [(s, e, alt) for (c, s, e, alt) in (literal_ops or []) if c == chrom],
+        key=lambda x: (x[0], x[1]),
+    )
+    del_pad = sum(max(0, e - s - len(alt)) for s, e, alt in chrom_ops)
+
+    batch = np.zeros((len(win_starts), 4, seq_len), dtype=np.float32)
+    for bi, ws in enumerate(win_starts):
+        we = ws + seq_len
+        touching = [op for op in chrom_ops if op[1] >= ws - del_pad and op[0] <= we + del_pad]
+        if not touching:
+            seq = _fetch_ref_padded(chrom, ws, we, chrom_len)
+        else:
+            fetch_s = ws - del_pad - 4
+            fetch_e = we + del_pad + 4
+            ref = _fetch_ref_padded(chrom, fetch_s, fetch_e, chrom_len)
+            wm = ws + (seq_len // 2)
+
+            chunks: list[str] = []
+            cur_ref = fetch_s
+            cur_ed = 0
+            ed_ws: int | None = None
+            ed_wm: int | None = None
+            ed_we: int | None = None
+
+            def _map_if_before(ref_limit: int) -> None:
+                nonlocal ed_ws, ed_wm, ed_we
+                if ed_ws is None and ws <= ref_limit:
+                    ed_ws = cur_ed + (ws - cur_ref)
+                if ed_wm is None and wm <= ref_limit:
+                    ed_wm = cur_ed + (wm - cur_ref)
+                if ed_we is None and we <= ref_limit:
+                    ed_we = cur_ed + (we - cur_ref)
+
+            for s, e, alt in touching:
+                cs = max(cur_ref, min(fetch_e, s))
+                ce = max(cs, min(fetch_e, e))
+                _map_if_before(cs)
+                if cs > cur_ref:
+                    seg = ref[cur_ref - fetch_s : cs - fetch_s]
+                    chunks.append(seg)
+                    cur_ed += len(seg)
+                op_ed_start = cur_ed
+                chunks.append(alt)
+                cur_ed += len(alt)
+                if ed_ws is None and ws < ce:
+                    ed_ws = op_ed_start
+                if ed_wm is None and wm < ce:
+                    ed_wm = op_ed_start + (len(alt) // 2)
+                if ed_we is None and we <= ce:
+                    ed_we = cur_ed
+                cur_ref = ce
+
+            _map_if_before(fetch_e)
+            if fetch_e > cur_ref:
+                chunks.append(ref[cur_ref - fetch_s : fetch_e - fetch_s])
+            spliced = "".join(chunks)
+
+            if anchor == "right" and ed_we is not None:
+                sl_s = ed_we - seq_len
+            elif anchor == "center" and ed_wm is not None:
+                sl_s = ed_wm - (seq_len // 2)
+            else:
+                sl_s = ed_ws if ed_ws is not None else (ws - fetch_s)
+            sl_e = sl_s + seq_len
+
+            left_pad = max(0, -sl_s)
+            right_pad = max(0, sl_e - len(spliced))
+            core = spliced[max(0, sl_s) : min(len(spliced), sl_e)]
+            seq = ("N" * left_pad) + core + ("N" * right_pad)
+            seq = seq[:seq_len]
+
+        raw_b = np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)
+        batch[bi] = _OHE_LUT[np.minimum(raw_b, 127)].T
+    return batch
+
+
+def run_predict_2d_vplot(
+    rec: dict[str, Any],
+    x_ohe: np.ndarray,
+    *,
+    bias_free: bool = False,
+    scale: str = "expected",
+    include_midpoints: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Run 2D fragment prediction on ``x_ohe`` of shape ``(B, 4, seq_len)``.
+
+    Returns ``(left, right, midpoints)`` where each non-None array has shape
+    ``(B, n_len_bins, out_window)`` (float32).
+    """
+    runner = rec["runner"]
+    pred_fn = _find_predict_2d_fn(runner)
+    if pred_fn is None:
+        raise ValueError(f"Model '{rec['alias']}' does not support 2D fragment predictions (predict_2d_vplot).")
+
+    params = inspect.signature(pred_fn).parameters
+    kwargs: dict[str, Any] = {}
+    if "cond" in params:
+        kwargs["cond"] = int(rec.get("cond", 0))
+    elif "c" in params:
+        kwargs["c"] = int(rec.get("cond", 0))
+    if "rc_average" in params:
+        kwargs["rc_average"] = bool(rec.get("rc_average", True))
+    if "bias_free" in params:
+        kwargs["bias_free"] = bool(bias_free)
+    if "scale" in params:
+        kwargs["scale"] = "prob" if str(scale).lower() == "prob" else "expected"
+    if "include_midpoints" in params:
+        kwargs["include_midpoints"] = bool(include_midpoints)
+    if "reduce" in params:
+        kwargs["reduce"] = "none"
+    if "batch_size" in params:
+        kwargs["batch_size"] = max(1, int(rec.get("batch_size", DEFAULT_MODEL_BATCH_SIZE)))
+
+    prev_fp = getattr(runner, "n_forward_passes", None)
+    prev_ws = getattr(runner, "n_windows_scored", None)
+    res = pred_fn(x_ohe, **kwargs)
+    if not isinstance(res, dict) or "left" not in res or "right" not in res:
+        raise RuntimeError(f"predict_2d_vplot on '{rec['alias']}' did not return 'left'/'right' arrays.")
+
+    def _norm_3d(arr: Any) -> np.ndarray:
+        a = np.asarray(arr, dtype=np.float32)
+        if a.ndim == 2:
+            a = a[None, :, :]
+        return a
+
+    left = _norm_3d(res["left"])
+    right = _norm_3d(res["right"])
+    mid = _norm_3d(res["midpoints"]) if (include_midpoints and res.get("midpoints") is not None) else None
+
+    if prev_fp is not None and getattr(runner, "n_forward_passes", None) == prev_fp:
+        try:
+            runner.n_forward_passes = int(prev_fp) + 1
+        except Exception:
+            pass
+    if prev_ws is not None and getattr(runner, "n_windows_scored", None) == prev_ws:
+        try:
+            runner.n_windows_scored = int(prev_ws) + int(x_ohe.shape[0])
+        except Exception:
+            pass
+    return left, right, mid
+
+
+def resample_2d_vplot_grid(
+    grid: np.ndarray,
+    *,
+    model_len_min: int,
+    model_len_step: int,
+    min_len: int,
+    max_len: int,
+    pos_bins: int,
+    len_bins: int,
+) -> np.ndarray:
+    """Resample a stitched ``(n_model_len, span)`` 2D map into ``(len_bins, pos_bins)``.
+
+    Conserves total predicted signal within ``[min_len, max_len)`` via exact interval-overlap
+    projection on the length axis and bin-summing on the position axis.
+    """
+    n_mlen, span = grid.shape
+    if span <= 0 or n_mlen <= 0:
+        return np.zeros((len_bins, pos_bins), dtype=np.float32)
+
+    # 1. X axis: span -> pos_bins
+    if pos_bins >= span:
+        g_x = grid.astype(np.float32, copy=False)
+        eff_pos = span
+    else:
+        eff_pos = pos_bins
+        px = np.floor(np.arange(span, dtype=np.float64) * (eff_pos / float(span))).astype(np.int64)
+        px = np.clip(px, 0, eff_pos - 1)
+        g_x = np.zeros((n_mlen, eff_pos), dtype=np.float32)
+        np.add.at(g_x, (slice(None), px), grid)
+
+    # 2. Y axis: exact overlap matrix W of shape (len_bins, n_mlen)
+    m0 = model_len_min + np.arange(n_mlen, dtype=np.float64) * float(model_len_step)
+    m1 = m0 + float(model_len_step)
+    d_edges = np.linspace(float(min_len), float(max_len), len_bins + 1, dtype=np.float64)
+    d0 = d_edges[:-1, None]
+    d1 = d_edges[1:, None]
+    ov = np.maximum(0.0, np.minimum(m1[None, :], d1) - np.maximum(m0[None, :], d0))
+    W = (ov / float(max(1, model_len_step))).astype(np.float32)
+    return W @ g_x

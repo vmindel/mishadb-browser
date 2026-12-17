@@ -91,6 +91,11 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
   - **Decoupled fetching**: Fast C++ disk tracks render immediately while live ML tracks run in a debounced, separately-cancellable fetch (`X-View-Client: <id>:ml`).
   - **Window budget guard**: Viewports needing more than `--model-max-windows` (default `128`, editable live in the Models tab) display a clickable *"Zoom in to run live model"* banner instead of stalling the server.
   - **CUDA batch sizing**: Defaults to `--model-batch-size 32` so `CutHeadV4Runner` / `CherimoyaRunner` (`pad_batch=True` on CUDA) keeps single-shape Triton compilation without padding small viewports to 128 windows.
+- **Predicted 2D Fragment / V-Plot Tracks (`CutHeadV4.predict_2d_vplot`)**:
+  - Any loaded model exposing `predict_2d_vplot` displays a **`+ 2D V-plot`** button in the **Models** tab.
+  - Tiles and LRU-caches 2D left/right cut-end and midpoint predictions across the viewport, resampling the model's trained length grid (`40–296 bp`, 4-bp bins) via exact overlap projection onto any requested Y-axis range (`20–300 bp` default) so observed `pyvplot` fragments and predicted 2D V-plots stack pixel-for-pixel.
+  - Toggle **`full` vs `no-bias`** (MNase-bias-free), **`Expected counts` vs `Probability`**, and **Contrast Gain** right from the track gutter/popover.
+  - Works with **In-Silico Sequence Edits**: click **`Δ2D`** on any edit card (or check the 2D box in **+ Perturb**) to plot both the Edited 2D V-plot and a signed diverging **`Δ 2D` (`Edited − WT`)** heatmap (red = gained cuts, blue = lost cuts).
 - **Interactive In-Silico Perturbations (`edits=`)**:
   - Click **+ Perturb** (or **`Alt+Click` any motif hit** in a Motif Hits track) to create a `shuffle` (deterministic k-mer-preserving via `pm.gseq_shuffle`), `delete`, `implant`, `insert`, or `revcomp` edit.
   - Automatically registers paired WT and Edited model vtracks (`pm.gvtrack_create(..., edits=..., anchor=...)`), plots them group-autoscaled together alongside a live `edited - wt` **Delta** track, and highlights the edited coordinates across the ruler and tracks.
@@ -126,6 +131,7 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 | `POST /api/models/{alias}/vtracks` | Register one or more heads (optionally with `edit_id`) as `pymisha` virtual tracks |
 | `POST /api/models/cache/clear` | Clear `pymisha`'s session cache (`pm.gvtrack_cache_clear()`) |
 | `POST /api/models/settings` | Update live `max_model_windows` viewport limit |
+| `POST /api/models/vplot2d` | Tile, cache, and return predicted 2D fragment maps (and signed `KO − WT` 2D deltas) |
 | `GET/POST/DELETE /api/edits` | List, create/update, or delete in-silico sequence edit sets |
 | `GET /api/fragments` | List `pyvplot` capabilities and loaded 2D fragment stores |
 | `POST /api/fragments/discover` | Scan a directory for `.frags.npz` fragment stores |

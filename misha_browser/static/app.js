@@ -72,9 +72,13 @@
     showEditBands: true,
     modelExpanded: {},
     modelPending: {},
+    model2dPending: {},
     modelAbortCtrl: null,
     modelFetchTimer: null,
     modelViewSeq: 0,
+    model2dAbortCtrl: null,
+    model2dFetchTimer: null,
+    model2dViewSeq: 0,
     mlDiscoveredRuns: [],
     data: {
       cytobands: null,
@@ -499,6 +503,19 @@
       if (t.label) o.label = t.label;
       if (t.height && t.height !== 156) o.height = t.height;
       return o;
+    } else if (t.kind === "model_2d") {
+      o.modelAlias = t.modelAlias;
+      if (t.feature && t.feature !== "cuts") o.feature = t.feature;
+      if (t.minLen != null && t.minLen !== 20) o.minLen = t.minLen;
+      if (t.maxLen != null && t.maxLen !== 300) o.maxLen = t.maxLen;
+      if (t.biasFree) o.biasFree = true;
+      if (t.scale && t.scale !== "expected") o.scale = t.scale;
+      if (t.contrast != null && t.contrast !== 1.0) o.contrast = t.contrast;
+      if (t.editId) o.editId = t.editId;
+      if (t.diffMode) o.diffMode = true;
+      if (t.label) o.label = t.label;
+      if (t.height && t.height !== 156) o.height = t.height;
+      return o;
     } else if (t.kind === "model") {
       o.modelAlias = t.modelAlias;
       o.head = t.head;
@@ -748,7 +765,9 @@
     });
     for (const tid of removedIds) {
       delete state.data.signals[tid];
+      delete state.data.fragments[tid];
       delete state.modelPending[tid];
+      delete state.model2dPending[tid];
     }
     return { removedIds, mutated };
   }
@@ -865,6 +884,79 @@
     else state.modelFetchTimer = setTimeout(run, delayMs);
   }
 
+  function scheduleModel2dFetch(tracks2d, chrom, start, end, widthPx, delayMs) {
+    if (state.model2dFetchTimer) clearTimeout(state.model2dFetchTimer);
+    if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
+    if (!tracks2d || tracks2d.length === 0) {
+      state.model2dPending = {};
+      return;
+    }
+    for (const t of tracks2d) state.model2dPending[t.id] = true;
+    updateTrackBadges();
+    redrawAll();
+
+    const run = async () => {
+      const ctrl = new AbortController();
+      state.model2dAbortCtrl = ctrl;
+      const sig = ctrl.signal;
+      state.model2dViewSeq += 1;
+      const viewHeaders = {
+        "X-View-Client": `${VIEW_CLIENT_ID}:ml2d`,
+        "X-View-Seq": String(state.model2dViewSeq),
+      };
+      const t0 = performance.now();
+      const payload = {
+        chrom,
+        start,
+        end,
+        width_px: widthPx,
+        tracks: tracks2d.map((t) => ({
+          id: t.id,
+          model_alias: t.modelAlias,
+          feature: t.feature || "cuts",
+          min_len: Number(t.minLen ?? 20),
+          max_len: Number(t.maxLen ?? 300),
+          bias_free: !!t.biasFree,
+          scale: t.scale || "expected",
+          edit_id: t.editId || null,
+          diff_mode: !!t.diffMode && !!t.editId,
+        })),
+      };
+      try {
+        const res = await apiJson("/api/models/vplot2d", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...viewHeaders },
+          body: JSON.stringify(payload),
+          signal: sig,
+        });
+        if (sig.aborted) return;
+        for (const tr of res.tracks || []) {
+          state.data.fragments[tr.id] = tr;
+          delete state.model2dPending[tr.id];
+        }
+        applyModelStats(res.model_stats);
+        const ms = Math.round(performance.now() - t0);
+        setStatus(
+          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 ML 2D ${tracks2d.length} track${tracks2d.length === 1 ? "" : "s"} in ${ms} ms`
+        );
+        updateTrackBadges();
+        redrawAll();
+      } catch (err) {
+        if (err.name === "AbortError" || err.name === "StaleError") return;
+        for (const t of tracks2d) {
+          delete state.model2dPending[t.id];
+          state.data.fragments[t.id] = { id: t.id, error: err.message };
+        }
+        updateTrackBadges();
+        redrawAll();
+        setStatus(`ML 2D query error: ${err.message}`);
+      }
+    };
+
+    if (delayMs <= 0) run();
+    else state.model2dFetchTimer = setTimeout(run, delayMs);
+  }
+
   async function fetchViewportData(immediate = true) {
     if (state.abortCtrl) state.abortCtrl.abort();
     const ctrl = new AbortController();
@@ -893,6 +985,8 @@
 
     // Decouple live ML model inference from fast C++ disk track queries so panning stays smooth!
     scheduleModelFetch(modelSignalTracks, chrom, start, end, widthPx, immediate ? 0 : 180);
+    const model2dTracks = state.tracks.filter((t) => t.kind === "model_2d");
+    scheduleModel2dFetch(model2dTracks, chrom, start, end, widthPx, immediate ? 0 : 200);
 
     const pssmHitTracks = state.tracks.filter((t) => t.kind === "pssm_hits");
     const fragTracks = state.tracks.filter((t) => t.kind === "fragments");
@@ -1134,13 +1228,14 @@
           state.selection,
           { editRanges, isPending: !!state.modelPending[t.id] }
         );
-      } else if (t.kind === "fragments") {
+      } else if (t.kind === "fragments" || t.kind === "model_2d") {
         R.drawFragmentsTrack(canvas, state.data.fragments[t.id], state.start, state.end, t, {
           theme: state.theme,
           hoverX: state.hoverX,
           hoverY: state.hoverTrackId === t.id ? state.hoverY : null,
           selection: state.selection,
           editRanges,
+          isPending: !!state.model2dPending[t.id],
         });
       } else if (t.kind === "pssm_hits") {
         state.hitBoxes[t.id] = R.drawPssmHitsTrack(
@@ -1374,6 +1469,42 @@
     return track;
   }
 
+  function addModel2dTrack(modelAlias, opts = {}) {
+    const m = state.modelMap[modelAlias];
+    const feat = opts.feature || "cuts";
+    const minLen = Number(opts.minLen ?? 20);
+    const maxLen = Number(opts.maxLen ?? 300);
+    const editId = opts.editId || null;
+    const diffMode = !!opts.diffMode && !!editId;
+    const editRec = editId ? (state.meta?.seq_edits || []).find((e) => e.id === editId) : null;
+    const defaultLabel = diffMode
+      ? `\u0394 2D ${modelAlias} (${editRec?.name || editId} - WT)`
+      : editRec
+      ? `${modelAlias} 2D [${editRec.name}]`
+      : `${modelAlias} (pred 2D)`;
+    const track = {
+      id: genId("m2d"),
+      kind: "model_2d",
+      modelAlias,
+      feature: feat,
+      minLen,
+      maxLen,
+      biasFree: !!opts.biasFree,
+      scale: opts.scale || "expected",
+      contrast: Number(opts.contrast ?? 1.0),
+      editId,
+      diffMode,
+      label: opts.label || defaultLabel,
+      description: `Predicted 2D V-plot from ${modelAlias}${m ? ` (${m.vplot_len_min ?? 40}\u2013${m.vplot_len_max ?? 296} bp)` : ""}`,
+      height: opts.height || 156,
+      color: "#a855f7",
+    };
+    state.tracks.push(track);
+    renderTrackList();
+    if (!opts.deferFetch) scheduleFetch(0);
+    return track;
+  }
+
   function addGeneTrack() {
     if (state.tracks.some((t) => t.kind === "genes")) return;
     state.tracks.unshift({
@@ -1483,6 +1614,7 @@
     delete state.data.fragments[id];
     delete state.data.pssmHits[id];
     delete state.modelPending[id];
+    delete state.model2dPending[id];
     delete state.hitBoxes[id];
     if (state.activePopoverTrackId === id) closeTrackPopover();
     renderTrackList();
@@ -1518,7 +1650,7 @@
       const row = document.createElement("div");
       row.className = "track-row";
       row.dataset.tid = t.id;
-      const maxH = t.kind === "heatmap" || t.kind === "fragments" ? 640 : 420;
+      const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" ? 640 : 420;
       row.style.height = `${Math.max(36, Math.min(maxH, safeNum(t.height, 80)))}px`;
 
       const gutter = document.createElement("div");
@@ -1529,12 +1661,14 @@
       head.className = "track-head-row";
       const titleTip = t.description ? `${t.label}\n${t.description}` : t.label;
       const hasSettings =
-        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model" || t.kind === "fragments";
+        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model" || t.kind === "fragments" || t.kind === "model_2d";
       const swatchHtml =
         t.kind === "heatmap"
           ? `<span class="hm-swatch" style="background:${HM_SWATCH_GRADIENTS[t.colormap] || HM_SWATCH_GRADIENTS.viridis}" title="Colormap: ${escapeHtml(t.colormap || "viridis")}"></span>`
           : t.kind === "fragments"
           ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#d73027 50%,#4575b4 50%)" title="2D FragmentStore (red=left, blue=right)"></span>`
+          : t.kind === "model_2d"
+          ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#a855f7 0%,#d73027 50%,#4575b4 100%)" title="Predicted 2D V-plot (${escapeHtml(t.modelAlias || "")})"></span>`
           : `<span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>`;
       head.innerHTML = `
         ${swatchHtml}
@@ -1930,6 +2064,71 @@
         cnt.id = `badge_eff_${t.id}`;
         cnt.textContent = "--";
         ctrlRow.appendChild(cnt);
+      } else if (t.kind === "model_2d") {
+        const featSel = document.createElement("select");
+        featSel.className = "mini-select";
+        featSel.title = "Predicted 2D fragment feature";
+        for (const [val, lbl] of [
+          ["cuts", "L/R cuts"],
+          ["cuts_left", "Left only"],
+          ["cuts_right", "Right only"],
+          ["midpoint", "Midpoints"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if (val === (t.feature || "cuts")) o.selected = true;
+          featSel.appendChild(o);
+        }
+        featSel.addEventListener("change", () => {
+          t.feature = featSel.value;
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(featSel);
+
+        if (t.editId) {
+          const diffBtn = document.createElement("button");
+          diffBtn.type = "button";
+          diffBtn.className = "tiny-btn";
+          diffBtn.style.cssText = "width:auto;padding:0 5px;font-size:10px;";
+          diffBtn.textContent = t.diffMode ? "\u0394" : "KO";
+          diffBtn.title = "Toggle between Edited 2D prediction and signed Delta (Edited - WT)";
+          diffBtn.addEventListener("click", () => {
+            t.diffMode = !t.diffMode;
+            renderTrackList();
+            scheduleFetch(0);
+          });
+          ctrlRow.appendChild(diffBtn);
+        } else {
+          const biasBtn = document.createElement("button");
+          biasBtn.type = "button";
+          biasBtn.className = "tiny-btn";
+          biasBtn.style.cssText = "width:auto;padding:0 5px;font-size:10px;";
+          biasBtn.textContent = t.biasFree ? "no-bias" : "full";
+          biasBtn.title = "Toggle MNase sequence bias (full in-vivo vs bias-free biophysical 2D V-plot)";
+          biasBtn.addEventListener("click", () => {
+            t.biasFree = !t.biasFree;
+            renderTrackList();
+            scheduleFetch(0);
+          });
+          ctrlRow.appendChild(biasBtn);
+        }
+
+        const lenBadge = document.createElement("span");
+        lenBadge.className = "mini-badge frag-badge";
+        lenBadge.textContent = `${t.minLen ?? 20}\u2013${t.maxLen ?? 300}bp`;
+        lenBadge.title = "Click to adjust length range, scale, contrast, or bias-free mode";
+        lenBadge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, lenBadge);
+        });
+        ctrlRow.appendChild(lenBadge);
+
+        const cnt = document.createElement("span");
+        cnt.className = "mini-badge";
+        cnt.id = `badge_eff_${t.id}`;
+        cnt.textContent = "--";
+        ctrlRow.appendChild(cnt);
       } else if (t.kind === "interval") {
         const cnt = document.createElement("span");
         cnt.className = "mini-badge";
@@ -1959,7 +2158,7 @@
         const startY = e.clientY;
         const startH = t.height;
         const onMove = (ev) => {
-          const maxH = t.kind === "heatmap" || t.kind === "fragments" ? 640 : 420;
+          const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" ? 640 : 420;
           t.height = Math.max(36, Math.min(maxH, startH + (ev.clientY - startY)));
           row.style.height = `${t.height}px`;
           redrawAll();
@@ -2049,6 +2248,30 @@
           const nfStr = nf >= 1000 ? `${(nf / 1000).toFixed(1)}k` : String(nf);
           badge.textContent = fd.mode === "density" ? `${nfStr} (2D)` : `${nfStr} frags`;
           badge.title = `${nf.toLocaleString()} fragments (${fd.min_len}\u2013${fd.max_len} bp)${fd.n_points ? ` \u2022 ${fd.n_points.toLocaleString()} unique dots` : ""}${fd.subsampled ? " (subsampled)" : ""}`;
+        }
+      } else if (t.kind === "model_2d") {
+        const fd = state.data.fragments[t.id];
+        if (state.model2dPending[t.id]) {
+          badge.textContent = "ML\u2026";
+          badge.title = "Running live 2D V-plot prediction...";
+          badge.classList.add("ml-pending");
+        } else if (!fd) {
+          badge.textContent = "...";
+        } else if (fd.mode === "zoom_in" || fd.zoom_required) {
+          badge.textContent = "zoom in";
+          badge.title = fd.message || "Zoom in to predict 2D V-plot";
+          badge.classList.add("clamped");
+        } else if (fd.error) {
+          badge.textContent = "error";
+          badge.title = fd.error;
+          badge.classList.add("err-badge");
+        } else if (fd.mode === "density_diff") {
+          badge.textContent = "\u0394 2D";
+          badge.title = `Signed 2D delta (${fd.scale}, max |delta|=${R.formatVal(fd.max_abs)})`;
+          badge.classList.add("ml-pending");
+        } else {
+          badge.textContent = fd.bias_free ? "no-bias" : "pred 2D";
+          badge.title = `Predicted 2D (${fd.scale}${fd.bias_free ? ", bias-free" : ""}, trained ${fd.model_len_min}\u2013${fd.model_len_max} bp, sum=${R.formatVal(fd.total_signal)})`;
         }
       } else if (t.kind === "genes") {
         const gd = state.data.genes;
@@ -2144,6 +2367,97 @@
           pop.querySelector("#pop-fmax").value = String(mx);
           applyLenRange();
         });
+      });
+      return;
+    }
+
+    if (t.kind === "model_2d") {
+      const m = state.modelMap[t.modelAlias];
+      const nMin = m?.vplot_len_min ?? 40;
+      const nMax = m?.vplot_len_max ?? 296;
+      pop.innerHTML = `
+        <div class="popover-title">
+          <span>${escapeHtml(t.label)}</span>
+          <button class="tiny-btn" id="pop-close">&times;</button>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Min Length (bp)</label>
+            <input id="pop-m2min" type="number" min="1" max="2000" step="4" value="${safeNum(t.minLen, 20)}" />
+          </div>
+          <div class="popover-field">
+            <label>Max Length (bp)</label>
+            <input id="pop-m2max" type="number" min="10" max="5000" step="4" value="${safeNum(t.maxLen, 300)}" />
+          </div>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Output Scale</label>
+            <select id="pop-m2scale">
+              <option value="expected" ${(t.scale || "expected") === "expected" ? "selected" : ""}>Expected counts</option>
+              <option value="prob" ${t.scale === "prob" ? "selected" : ""}>Probability</option>
+            </select>
+          </div>
+          <div class="popover-field">
+            <label>Contrast Gain</label>
+            <input id="pop-m2contrast" type="number" min="0.25" max="4" step="0.25" value="${safeNum(t.contrast, 1.0)}" />
+          </div>
+        </div>
+        <label class="check-row" style="margin-top:4px;">
+          <input id="pop-m2bias" type="checkbox" ${t.biasFree ? "checked" : ""} />
+          <span>Bias-free (remove MNase sequence bias)</span>
+        </label>
+        <div style="display:flex;gap:4px;margin-top:4px;flex-wrap:wrap;">
+          <button type="button" class="chip" data-m2preset="20,150">Sub-nuc (20\u2013150)</button>
+          <button type="button" class="chip" data-m2preset="20,300">Matched (20\u2013300)</button>
+          <button type="button" class="chip" data-m2preset="${nMin},${nMax}">Native (${nMin}\u2013${nMax})</button>
+        </div>
+        <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+          <button id="pop-m2-perturb" class="btn btn-accent btn-sm" style="width:100%" type="button">+ Perturb / Compare 2D KO on ${escapeHtml(t.modelAlias)}</button>
+        </div>`;
+
+      const rect = anchorEl.getBoundingClientRect();
+      pop.classList.remove("hidden");
+      const popRect = pop.getBoundingClientRect();
+      pop.style.top = `${Math.min(window.innerHeight - popRect.height - 12, rect.bottom + 6)}px`;
+      pop.style.left = `${Math.min(window.innerWidth - popRect.width - 12, Math.max(8, rect.left))}px`;
+
+      pop.querySelector("#pop-close").addEventListener("click", closeTrackPopover);
+      const applyM2Len = () => {
+        const mn = Math.max(1, parseInt(pop.querySelector("#pop-m2min").value, 10) || 20);
+        const mx = Math.max(mn + 8, parseInt(pop.querySelector("#pop-m2max").value, 10) || 300);
+        t.minLen = mn;
+        t.maxLen = mx;
+        renderTrackList();
+        scheduleFetch(0);
+      };
+      pop.querySelector("#pop-m2min").addEventListener("change", applyM2Len);
+      pop.querySelector("#pop-m2max").addEventListener("change", applyM2Len);
+      pop.querySelector("#pop-m2scale").addEventListener("change", (e) => {
+        t.scale = e.target.value;
+        scheduleFetch(0);
+      });
+      pop.querySelector("#pop-m2contrast").addEventListener("change", (e) => {
+        t.contrast = Math.max(0.25, Math.min(4, parseFloat(e.target.value) || 1.0));
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-m2bias").addEventListener("change", (e) => {
+        t.biasFree = e.target.checked;
+        renderTrackList();
+        scheduleFetch(0);
+      });
+      pop.querySelectorAll("[data-m2preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [mn, mx] = btn.dataset.m2preset.split(",").map((v) => parseInt(v, 10));
+          pop.querySelector("#pop-m2min").value = String(mn);
+          pop.querySelector("#pop-m2max").value = String(mx);
+          applyM2Len();
+        });
+      });
+      pop.querySelector("#pop-m2-perturb").addEventListener("click", () => {
+        closeTrackPopover();
+        openModelModal("perturb", { modelAlias: t.modelAlias, plot2d: true });
       });
       return;
     }
@@ -2539,7 +2853,7 @@
     wrap.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       if (trackId && !e.shiftKey && !e.altKey) {
-        const td = state.data.signals[trackId];
+        const td = state.data.signals[trackId] || state.data.fragments[trackId];
         if (td && (td.mode === "zoom_in" || td.zoom_required) && td.max_span) {
           e.preventDefault();
           const mid = Math.floor((state.start + state.end) / 2);
@@ -2742,7 +3056,7 @@
       return;
     }
 
-    if (t.kind === "fragments") {
+    if (t.kind === "fragments" || t.kind === "model_2d") {
       const fd = state.data.fragments[t.id];
       const hit = R.hitTestFragments(fd, coord, y, canvasH, state.start, state.end, getCanvasWidth());
       if (!hit) {
@@ -2754,14 +3068,22 @@
         `<div class="tooltip-kv"><span class="tooltip-k">Position</span><span>${escapeHtml(state.chrom)}:${R.formatCoord(Math.round(coord))}</span></div>`,
         `<div class="tooltip-kv"><span class="tooltip-k">Frag length</span><span>${hit.fragLen} bp</span></div>`,
       ];
-      if (fd?.feature === "midpoint") {
-        rows.push(`<div class="tooltip-kv"><span class="tooltip-k">Nearby mid</span><span>${hit.midCount}</span></div>`);
+      if (hit.diffVal !== undefined) {
+        const sign = hit.diffVal > 0 ? "+" : "";
+        const col = hit.diffVal > 0 ? "#f87171" : hit.diffVal < 0 ? "#38bdf8" : "#94a3b8";
+        rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:${col};">\u0394 (KO \u2212 WT)</span><span>${sign}${R.formatVal(hit.diffVal)}</span></div>`);
       } else {
-        if (fd?.feature !== "cuts_right") {
-          rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#f87171;">Left cuts</span><span>${hit.leftCount}</span></div>`);
-        }
-        if (fd?.feature !== "cuts_left") {
-          rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#60a5fa;">Right cuts</span><span>${hit.rightCount}</span></div>`);
+        const fmt = hit.isContinuous ? (v) => R.formatVal(v) : (v) => String(v);
+        const pfx = hit.predicted ? "Pred " : "";
+        if (fd?.feature === "midpoint") {
+          rows.push(`<div class="tooltip-kv"><span class="tooltip-k">${pfx ? "Pred mid" : "Nearby mid"}</span><span>${fmt(hit.midCount)}</span></div>`);
+        } else {
+          if (fd?.feature !== "cuts_right") {
+            rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#f87171;">${pfx}Left cuts</span><span>${fmt(hit.leftCount)}</span></div>`);
+          }
+          if (fd?.feature !== "cuts_left") {
+            rows.push(`<div class="tooltip-kv"><span class="tooltip-k" style="color:#60a5fa;">${pfx}Right cuts</span><span>${fmt(hit.rightCount)}</span></div>`);
+          }
         }
       }
       showTooltip(rows.join(""), clientX, clientY);
@@ -3533,6 +3855,7 @@
           <div class="ml-model-actions">
             <button type="button" class="pssm-mini-btn" data-mact="starter" title="Plot recommended heads">+ Starter</button>
             <button type="button" class="pssm-mini-btn" data-mact="hm" title="Plot recommended heads as a heatmap">+ Heatmap</button>
+            ${m.supports_2d ? '<button type="button" class="pssm-mini-btn" data-mact="vplot2d" title="Plot predicted 2D fragment cut-ends (V-plot)">+ 2D V-plot</button>' : ""}
             <button type="button" class="pssm-mini-btn" data-mact="ko" title="Create an in-silico perturbation for this model">+ Perturb</button>
           </div>`;
 
@@ -3551,7 +3874,7 @@
             syncModelIndexes();
             const { mutated } = pruneTracksReferencingVtracks(
               removedVtNames,
-              (t) => t.kind === "model" && t.modelAlias === m.alias
+              (t) => (t.kind === "model" || t.kind === "model_2d") && t.modelAlias === m.alias
             );
             renderModelsSidebar();
             if (mutated) {
@@ -3618,6 +3941,13 @@
             setStatus(`Heatmap error: ${err.message}`);
           }
         });
+        const vp2dBtn = card.querySelector('[data-mact="vplot2d"]');
+        if (vp2dBtn) {
+          vp2dBtn.addEventListener("click", () => {
+            addModel2dTrack(m.alias, { feature: "cuts" });
+            setStatus(`Added predicted 2D V-plot for ${m.alias}`);
+          });
+        }
         card.querySelector('[data-mact="ko"]').addEventListener("click", () => {
           openModelModal("perturb", { modelAlias: m.alias, head: m.recommended_heads?.[0] || m.heads?.[0]?.name });
         });
@@ -3700,15 +4030,26 @@
               : op0.op === "insert"
               ? `[insert +${op0.length_delta || 0} bp] ${op0.alt_seq || ""}`
               : `${op0.ref_seq || ""} \u2192 ${op0.alt_seq || ""}`;
+          const first2dModel = models.find((mm) => mm.supports_2d);
           card.innerHTML = `
             <div class="ml-model-head">
               <span class="ml-pill edit">${escapeHtml(op0.op || "edit")}</span>
               <span class="ml-model-alias" title="${escapeHtml(ed.name)}">${escapeHtml(ed.name)}</span>
+              ${first2dModel ? `<button type="button" class="tiny-btn" data-eact="vplot2d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot predicted Edited + signed Delta 2D V-plot for ${escapeHtml(first2dModel.alias)}">\u03942D</button>` : ""}
               <button type="button" class="tiny-btn" data-eact="jump" title="Jump to edit locus">\u2316</button>
               <button type="button" class="tiny-btn close" data-eact="del" title="Delete edit & its tracks">&times;</button>
             </div>
             <div class="ml-model-meta">${escapeHtml(coordStr)} \u2022 anchor=${escapeHtml(String(ed.anchor ?? "none"))}</div>
             <div class="ml-edit-seq" title="${escapeHtml(seqPreview)}">${escapeHtml(seqPreview)}</div>`;
+          const e2dBtn = card.querySelector('[data-eact="vplot2d"]');
+          if (e2dBtn && first2dModel) {
+            e2dBtn.addEventListener("click", () => {
+              addModel2dTrack(first2dModel.alias, { editId: ed.id, diffMode: false, deferFetch: true });
+              addModel2dTrack(first2dModel.alias, { editId: ed.id, diffMode: true, deferFetch: true });
+              scheduleFetch(0);
+              setStatus(`Added Edited + \u0394 2D V-plots for ${first2dModel.alias} [${ed.name}]`);
+            });
+          }
           card.querySelector('[data-eact="jump"]').addEventListener("click", () => {
             if (!op0.chrom) return;
             const pad = Math.max(1000, (op0.end - op0.start) * 20);
@@ -3726,7 +4067,7 @@
               syncModelIndexes();
               const { mutated } = pruneTracksReferencingVtracks(
                 removedVtNames,
-                (t) => t.kind === "model" && t.editId === ed.id
+                (t) => (t.kind === "model" || t.kind === "model_2d") && t.editId === ed.id
               );
               renderModelsSidebar();
               if (mutated) {
@@ -3817,6 +4158,8 @@
         if (h.name === wantHead) o.selected = true;
         hSel.appendChild(o);
       }
+      const p2dWrap = document.getElementById("ed-plot-2d-wrap");
+      if (p2dWrap) p2dWrap.classList.toggle("hidden", !cur?.supports_2d);
     };
     mSel.onchange = () => updateHeads();
     updateHeads(presetHead || state.modelMap[mSel.value]?.recommended_heads?.[0]);
@@ -3844,6 +4187,8 @@
     if (!onlyIfEmpty || !eEl.value.trim()) eEl.value = String(e);
     if (!onlyIfEmpty || !nEl.value.trim()) nEl.value = preset.name || `KO_${ch}_${s}`;
     populateEditModelSelectors(preset.modelAlias || null, preset.head || null);
+    const p2dChk = document.getElementById("ed-plot-2d");
+    if (p2dChk && preset.plot2d !== undefined) p2dChk.checked = !!preset.plot2d;
   }
 
   function openModelModal(tab = "load", preset = {}) {
@@ -4720,6 +5065,17 @@
         copy.dotSize = Math.max(1.2, Math.min(5, safeNum(copy.dotSize, 2.2)));
         copy.dotAlpha = Math.max(0.1, Math.min(0.95, safeNum(copy.dotAlpha, 0.48)));
         copy.label = copy.label || `${copy.fragAlias} (${copy.feature})`;
+      } else if (copy.kind === "model_2d") {
+        copy.modelAlias = String(copy.modelAlias || "");
+        copy.feature = copy.feature || "cuts";
+        copy.minLen = Math.max(1, Math.trunc(safeNum(copy.minLen, 20)));
+        copy.maxLen = Math.max(copy.minLen + 8, Math.trunc(safeNum(copy.maxLen, 300)));
+        copy.biasFree = !!copy.biasFree;
+        copy.scale = copy.scale === "prob" ? "prob" : "expected";
+        copy.contrast = Math.max(0.25, Math.min(4, safeNum(copy.contrast, 1.0)));
+        copy.editId = copy.editId || null;
+        copy.diffMode = !!copy.diffMode && !!copy.editId;
+        copy.label = copy.label || `${copy.modelAlias} (pred 2D)`;
       } else if (copy.kind === "interval") {
         if (!ivSet.has(copy.intervalName)) continue;
         copy.label = copy.label || copy.intervalName;
@@ -4746,8 +5102,8 @@
       }
       // Coerce untrusted session fields cleanly
       copy.color = safeColor(copy.color || nextColor());
-      const maxH = copy.kind === "heatmap" || copy.kind === "fragments" ? 640 : 420;
-      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" || copy.kind === "fragments" ? 156 : 80)));
+      const maxH = copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" ? 640 : 420;
+      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" ? 156 : 80)));
       if (copy.yMin !== undefined) copy.yMin = safeNum(copy.yMin, 0);
       if (copy.yMax !== undefined) copy.yMax = safeNum(copy.yMax, 10);
       if (copy.sshift !== undefined) copy.sshift = Math.trunc(safeNum(copy.sshift, 0));
@@ -5174,7 +5530,7 @@
     const activeModels = new Set();
     const activeModelVts = collectActiveModelVtracks();
     for (const t of state.tracks) {
-      if (t.kind === "model" && t.modelAlias) activeModels.add(t.modelAlias);
+      if ((t.kind === "model" || t.kind === "model_2d") && t.modelAlias) activeModels.add(t.modelAlias);
     }
     for (const mv of activeModelVts) {
       if (mv.model_alias) activeModels.add(mv.model_alias);
@@ -5285,6 +5641,22 @@
 
     if (state.end - state.start <= 5000) {
       lines.push("", "seq = pm.gseq_extract(vp)[0]");
+    }
+    const activeModel2dTracks = state.tracks.filter((t) => t.kind === "model_2d");
+    if (activeModel2dTracks.length > 0) {
+      lines.push("", "# Predicted 2D V-plots (CutHeadV4.predict_2d_vplot)");
+      const seen2d = new Set();
+      for (const mt of activeModel2dTracks) {
+        const key = `${mt.modelAlias}_${mt.biasFree ? "nb" : "full"}_${mt.scale || "expected"}`;
+        if (seen2d.has(key)) continue;
+        seen2d.add(key);
+        lines.push(
+          `# Extract 2114 bp one-hot window around locus center, then:`
+        );
+        lines.push(
+          `# vp2d_${mt.modelAlias} = runner_${mt.modelAlias}.model.predict_2d_vplot(x_ohe, rc_average=True, bias_free=${mt.biasFree ? "True" : "False"}, scale=${JSON.stringify(mt.scale || "expected")}, include_midpoints=${mt.feature === "midpoint" ? "True" : "False"})`
+        );
+      }
     }
     const activeFragTracks = state.tracks.filter((t) => t.kind === "fragments");
     if (activeFragTracks.length > 0) {
@@ -5668,7 +6040,7 @@
         syncModelIndexes();
         const { mutated } = pruneTracksReferencingVtracks(
           removedVtNames,
-          (t) => t.kind === "model" && !!t.editId
+          (t) => (t.kind === "model" || t.kind === "model_2d") && !!t.editId
         );
         renderModelsSidebar();
         if (mutated) {
@@ -6071,6 +6443,17 @@
               color: "#c084fc",
               deferFetch: true,
             });
+          }
+          const plot2d = !!document.getElementById("ed-plot-2d")?.checked && !!state.modelMap[targetModel]?.supports_2d;
+          if (plot2d) {
+            const hasWt2d = state.tracks.some(
+              (t) => t.kind === "model_2d" && t.modelAlias === targetModel && !t.editId
+            );
+            if (!hasWt2d) {
+              addModel2dTrack(targetModel, { deferFetch: true });
+            }
+            addModel2dTrack(targetModel, { editId: ed.id, diffMode: false, deferFetch: true });
+            addModel2dTrack(targetModel, { editId: ed.id, diffMode: true, deferFetch: true });
           }
           if (plotDelta && wtVt && koVt) {
             addExpressionTrack({

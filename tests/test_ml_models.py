@@ -764,3 +764,203 @@ def test_temp_model_vtracks_cleanup_rc_cache_stride_and_v080_clone(tmp_path: Pat
     out1 = r1._forward_from_base(None, base, ["O"])
     assert out0["cond_seen"] == 0 and np.all(out0["O"] == 1.0)
     assert out1["cond_seen"] == 1 and np.all(out1["O"] == 2.0)
+
+
+class Toy2DVPlotModel(ToySeqModel):
+    """ToySeqModel extended with deterministic ``predict_2d_vplot`` (64 x 4 bp len bins, 40..296 bp)."""
+
+    def __init__(self, cache_key: str = "toy_2d_v1"):
+        super().__init__(cache_key=cache_key)
+        self.seq_len = 128
+        self.bin_size = 1
+        self.out_window = 64
+        self.stride = 64
+        self.vplot_len_min = 40
+        self.vplot_len_step = 4
+        self.vplot_n_len_bins = 64
+        self.n_2d_calls = 0
+
+    def predict_2d_vplot(
+        self,
+        x_ohe: np.ndarray,
+        *,
+        cond: int = 0,
+        rc_average: bool = True,
+        bias_free: bool = False,
+        scale: str = "expected",
+        include_midpoints: bool = False,
+        reduce: str = "none",
+        batch_size: int = 32,
+    ) -> dict[str, np.ndarray]:
+        self.n_2d_calls += 1
+        arr = np.asarray(x_ohe, dtype=np.float32)  # (B, 4, 128)
+        b = arr.shape[0]
+        # Central 64 bp GC indicator drives left cuts at bin 10 (80..84 bp) and right cuts at bin 20 (120..124 bp)
+        mid = arr[:, :, 32:96]  # (B, 4, 64)
+        gc = mid[:, 1, :] + mid[:, 2, :]  # (B, 64) in {0, 1}
+        mult = 0.5 if bias_free else 1.0
+        if scale == "prob":
+            mult *= 0.01
+        left = np.zeros((b, 64, 64), dtype=np.float32)
+        right = np.zeros((b, 64, 64), dtype=np.float32)
+        left[:, 10, :] = gc * mult
+        right[:, 20, :] = gc * mult * 2.0
+        out: dict[str, np.ndarray] = {"left": left, "right": right}
+        if include_midpoints:
+            mp = np.zeros((b, 64, 64), dtype=np.float32)
+            mp[:, 15, :] = gc * mult * 1.5
+            out["midpoints"] = mp
+        return out
+
+
+def test_predicted_2d_vplot_tiling_cache_alignment_edit_delta_and_cap(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = Toy2DVPlotModel()
+    app = create_app(db_dir, initial_models={"toy2d": model}, max_model_windows=8)
+    try:
+        st, meta = asyncio.run(_req(app, "GET", "/api/meta"))
+        assert st == 200
+        mmeta = meta["models"][0]
+        assert mmeta["supports_2d"] is True
+        assert mmeta["vplot_len_min"] == 40
+        assert mmeta["vplot_len_max"] == 296
+        assert mmeta["vplot_len_step"] == 4
+
+        # 1. Query [992, 1056) across AT (0..1024) -> GC (1024..2048) boundary with 20..300 bp Y range
+        st, res = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/models/vplot2d",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 992,
+                    "end": 1056,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "p_cuts", "model_alias": "toy2d", "feature": "cuts", "min_len": 20, "max_len": 300},
+                        {"id": "p_mid", "model_alias": "toy2d", "feature": "midpoint", "min_len": 20, "max_len": 300},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        by_id = {t["id"]: t for t in res["tracks"]}
+        p_cuts = by_id["p_cuts"]
+        assert p_cuts["mode"] == "density"
+        assert p_cuts["predicted"] is True
+        assert p_cuts["is_continuous"] is True
+        assert p_cuts["pos_bins"] == 64  # exact 1 bp resolution for 64 bp span
+        assert p_cuts["len_bins"] == 70  # (300 - 20) / 4 = 70 aligned 4-bp bins!
+
+        gl = np.asarray(p_cuts["left_grid"]).reshape(70, 64)
+        gr = np.asarray(p_cuts["right_grid"]).reshape(70, 64)
+        # Rows 0..4 cover [20, 40) bp (below model_len_min=40) => exact zeros!
+        assert np.all(gl[:5, :] == 0.0)
+        assert np.all(gr[:5, :] == 0.0)
+        # Left signal at model bin 10 (80..84 bp) lands on display row 15 = (80 - 20) / 4!
+        # First 32 cols [992..1024) are AT (0.0); last 32 cols [1024..1056) are GC (1.0)
+        assert np.allclose(gl[15, :32], 0.0)
+        assert np.allclose(gl[15, 32:], 1.0)
+        # Right signal at model bin 20 (120..124 bp) lands on display row 25 = (120 - 20) / 4!
+        assert np.allclose(gr[25, :32], 0.0)
+        assert np.allclose(gr[25, 32:], 2.0)
+
+        p_mid = by_id["p_mid"]
+        gm = np.asarray(p_mid["grid"]).reshape(70, 64)
+        assert np.allclose(gm[20, 32:], 1.5)  # bin 15 (100..104 bp) -> display row 20
+
+        # 2. Re-querying a sub-window hits the 2D LRU cache => ZERO new 2D forward passes!
+        calls_before = model.n_2d_calls
+        st, _ = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/models/vplot2d",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1000,
+                    "end": 1048,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "p_cuts", "model_alias": "toy2d", "feature": "cuts", "min_len": 40, "max_len": 296},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        assert model.n_2d_calls == calls_before
+
+        # 3. In-silico edit + signed 2D Delta (KO - WT) shows exact negative delta over knocked-out GC span
+        st, ed_res = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/edits",
+                body_json={
+                    "name": "ko_2d",
+                    "anchor": "center",
+                    "ops": [{"op": "implant", "chrom": "chr1", "start": 1030, "end": 1046, "seq": "A" * 16}],
+                },
+            )
+        )
+        assert st == 200
+        ed_id = ed_res["edit"]["id"]
+        st, dres = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/models/vplot2d",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 1024,
+                    "end": 1056,
+                    "width_px": 1000,
+                    "tracks": [
+                        {"id": "d2d", "model_alias": "toy2d", "feature": "cuts", "min_len": 20, "max_len": 300, "edit_id": ed_id, "diff_mode": True},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        d2d = dres["tracks"][0]
+        assert d2d["mode"] == "density_diff"
+        dg = np.asarray(d2d["diff_grid"]).reshape(70, 32)
+        # Edited bases [1030..1046) correspond to cols 6..22: left row 15 loses 1.0, right row 25 loses 2.0
+        assert np.allclose(dg[15, 6:22], -1.0)
+        assert np.allclose(dg[25, 6:22], -2.0)
+        assert np.allclose(dg[15, :6], 0.0)
+        assert np.allclose(dg[15, 22:], 0.0)
+
+        # 4. Wide viewport exceeds 2D window cap => returns zoom_in cleanly
+        st, zres = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/models/vplot2d",
+                body_json={
+                    "chrom": "chr1",
+                    "start": 0,
+                    "end": 2048,
+                    "width_px": 1000,
+                    "tracks": [{"id": "z", "model_alias": "toy2d"}],
+                },
+            )
+        )
+        assert st == 200
+        assert zres["tracks"][0]["mode"] == "zoom_in"
+        assert zres["tracks"][0]["zoom_required"] is True
+
+        # 5. YAML export cleanly omits model_2d tracks
+        yaml_out = export_misha_browser_yaml(
+            {
+                "locus": {"chrom": "chr1", "start": 0, "end": 1000},
+                "tracks": [{"kind": "model_2d", "modelAlias": "toy2d", "label": "toy2d (pred 2D)"}],
+                "vtracks": [],
+            },
+            db_path=str(db_dir),
+            genome="ml_test",
+        )
+        assert "live ML model virtual track(s) were omitted" in yaml_out
+    finally:
+        app.state.engine.shutdown()

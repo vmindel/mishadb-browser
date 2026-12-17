@@ -41,19 +41,24 @@ from .fragments import (
     validate_fragment_path,
 )
 from .models import (
+    DEFAULT_MAX_2D_WINDOWS,
     DEFAULT_MAX_MODEL_WINDOWS,
     DEFAULT_MODEL_BATCH_SIZE,
+    MAX_2D_POS_BINS,
     MODEL_VTRACK_FUNCS,
     build_model_record,
     build_sequence_edit,
     default_model_vtrack_name,
     discover_cuthead_directory,
     estimate_model_windows,
+    extract_window_ohe_batch,
     get_ml_capabilities,
     load_cherimoya_record,
     load_cuthead_record,
     max_span_for_windows,
     pymisha_supports_models,
+    resample_2d_vplot_grid,
+    run_predict_2d_vplot,
     sanitize_alias,
     serialize_model_record,
     serialize_sequence_edit,
@@ -231,6 +236,9 @@ class MishaEngine:
         self._model_vtracks: dict[str, dict[str, Any]] = {}
         self._seq_edits: dict[str, dict[str, Any]] = {}
         self._edit_seq_counter = 0
+        self._vplot_2d_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray | None]] = OrderedDict()
+        self._vplot_2d_cache_bytes = 0
+        self._vplot_2d_cache_max_bytes = 128 * 1024 * 1024
 
         # 2D fragment stores (pyvplot.FragmentStore, .frags.npz)
         self.allow_runtime_frag_load = (
@@ -1059,6 +1067,7 @@ class MishaEngine:
 
             if rc_changed and hasattr(pm, "gvtrack_cache_clear"):
                 pm.gvtrack_cache_clear()
+            self._clear_vplot_2d_cache_locked(alias)
             self._reregister_alias_vtracks_locked(alias)
             return serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
 
@@ -1068,6 +1077,7 @@ class MishaEngine:
             if rec is None:
                 return False
             self._clear_alias_vtracks_locked(alias)
+            self._clear_vplot_2d_cache_locked(alias)
             if hasattr(pm, "gvtrack_cache_clear"):
                 pm.gvtrack_cache_clear()
         try:
@@ -1085,11 +1095,22 @@ class MishaEngine:
         with self._lock:
             if hasattr(pm, "gvtrack_cache_clear"):
                 pm.gvtrack_cache_clear()
+            self._clear_vplot_2d_cache_locked(None)
             if reset_stats:
                 for rec in self._models.values():
                     if hasattr(rec["runner"], "reset_stats"):
                         rec["runner"].reset_stats()
             return {"cleared": True, "models": self.list_models()}
+
+    def _clear_vplot_2d_cache_locked(self, alias: str | None = None) -> None:
+        if alias is None:
+            self._vplot_2d_cache.clear()
+            self._vplot_2d_cache_bytes = 0
+            return
+        for k in [key for key in self._vplot_2d_cache if key[0] == alias]:
+            L, R, M = self._vplot_2d_cache.pop(k)
+            self._vplot_2d_cache_bytes -= L.nbytes + R.nbytes + (M.nbytes if M is not None else 0)
+        self._vplot_2d_cache_bytes = max(0, self._vplot_2d_cache_bytes)
 
     def register_model_vtrack(
         self,
@@ -1214,6 +1235,7 @@ class MishaEngine:
             self._seq_edits[eid] = rec
 
             if existed:
+                self._clear_vplot_2d_cache_locked(None)
                 # Re-bind any model vtracks that reference this edit so predictions update immediately.
                 for vt_name, spec in list(self._model_vtracks.items()):
                     if spec.get("edit_id") == eid and spec["model_alias"] in self._models:
@@ -1242,6 +1264,7 @@ class MishaEngine:
                     pass
                 del self._model_vtracks[vt_name]
             del self._seq_edits[edit_id]
+            self._clear_vplot_2d_cache_locked(None)
             return True
 
     def _referenced_model_vtracks_locked(self, expr: str) -> list[str]:
@@ -3080,5 +3103,352 @@ class MishaEngine:
             "chrom": chrom,
             "start": start,
             "end": end,
+            "tracks": out_tracks,
+        }
+
+    # ------------------------------------------------------------------
+    # Predicted 2D Fragment / V-Plot Queries (CutHeadV4.predict_2d_vplot)
+    # ------------------------------------------------------------------
+
+    def _tile_predict_2d_locked(
+        self,
+        rec: dict[str, Any],
+        chrom: str,
+        start: int,
+        end: int,
+        *,
+        bias_free: bool,
+        scale: str,
+        want_midpoints: bool,
+        edit_id: str | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Tile, cache, and stitch 2D fragment predictions across [start, end) at 1 bp X resolution."""
+        alias = rec["alias"]
+        seq_len = int(rec["seq_len"])
+        out_w = int(rec["out_window"])
+        bin_size = int(rec["bin_size"])
+        out_span = int(rec["out_span"])
+        stride = int(rec["stride"])
+        flank = max(0, (seq_len - out_span) // 2)
+        chrom_len = self.chrom_sizes[chrom]
+        cond = int(rec.get("cond", 0))
+        rc_avg = bool(rec.get("rc_average", True))
+
+        edit_rec = self._seq_edits.get(edit_id) if edit_id else None
+        literal_ops = edit_rec["_literal_ops"] if edit_rec is not None else None
+        anchor = edit_rec["anchor"] if edit_rec is not None else "center"
+        edit_sig = (edit_id, anchor, tuple(literal_ops)) if edit_rec is not None else None
+
+        t0 = max(0, (start // stride) * stride)
+        tile_out_starts: list[int] = []
+        pos = t0
+        while pos < end:
+            tile_out_starts.append(pos)
+            pos += stride
+        if not tile_out_starts:
+            tile_out_starts = [t0]
+
+        base_key = (alias, id(rec["runner"]), cond, rc_avg, bool(bias_free), str(scale), chrom, edit_sig)
+        missing_starts: list[int] = []
+        for os_bp in tile_out_starts:
+            ck = (*base_key, os_bp)
+            cached = self._vplot_2d_cache.get(ck)
+            if cached is None or (want_midpoints and cached[2] is None):
+                missing_starts.append(os_bp)
+
+        if missing_starts:
+            win_starts = [os_bp - flank for os_bp in missing_starts]
+            x_ohe = extract_window_ohe_batch(
+                chrom,
+                win_starts,
+                seq_len,
+                chrom_len,
+                literal_ops=literal_ops,
+                anchor=anchor,
+            )
+            pred_L, pred_R, pred_M = run_predict_2d_vplot(
+                rec,
+                x_ohe,
+                bias_free=bias_free,
+                scale=scale,
+                include_midpoints=want_midpoints,
+            )
+            for idx, os_bp in enumerate(missing_starts):
+                ck = (*base_key, os_bp)
+                old = self._vplot_2d_cache.pop(ck, None)
+                if old is not None:
+                    self._vplot_2d_cache_bytes -= old[0].nbytes + old[1].nbytes + (old[2].nbytes if old[2] is not None else 0)
+                l_tile = np.ascontiguousarray(pred_L[idx], dtype=np.float32)
+                r_tile = np.ascontiguousarray(pred_R[idx], dtype=np.float32)
+                m_tile = np.ascontiguousarray(pred_M[idx], dtype=np.float32) if pred_M is not None else None
+                self._vplot_2d_cache[ck] = (l_tile, r_tile, m_tile)
+                self._vplot_2d_cache_bytes += l_tile.nbytes + r_tile.nbytes + (m_tile.nbytes if m_tile is not None else 0)
+                while self._vplot_2d_cache_bytes > self._vplot_2d_cache_max_bytes and len(self._vplot_2d_cache) > 1:
+                    _, ev = self._vplot_2d_cache.popitem(last=False)
+                    self._vplot_2d_cache_bytes -= ev[0].nbytes + ev[1].nbytes + (ev[2].nbytes if ev[2] is not None else 0)
+
+        first_tile = self._vplot_2d_cache[(*base_key, tile_out_starts[0])]
+        n_mlen = int(first_tile[0].shape[0])
+        span = max(1, end - start)
+        acc_L = np.zeros((n_mlen, span), dtype=np.float32)
+        acc_R = np.zeros((n_mlen, span), dtype=np.float32)
+        acc_M = np.zeros((n_mlen, span), dtype=np.float32) if want_midpoints else None
+        weight = np.zeros((1, span), dtype=np.float32)
+
+        for os_bp in tile_out_starts:
+            ck = (*base_key, os_bp)
+            l_tile, r_tile, m_tile = self._vplot_2d_cache[ck]
+            self._vplot_2d_cache.move_to_end(ck)
+            # Tile covers [os_bp, os_bp + out_span); expand bin_size > 1 if needed
+            if bin_size > 1 and l_tile.shape[1] == out_w:
+                l_bp = np.repeat(l_tile, bin_size, axis=1)
+                r_bp = np.repeat(r_tile, bin_size, axis=1)
+                m_bp = np.repeat(m_tile, bin_size, axis=1) if (m_tile is not None and acc_M is not None) else None
+            else:
+                l_bp, r_bp, m_bp = l_tile, r_tile, m_tile
+            tile_end = os_bp + l_bp.shape[1]
+            ov_s = max(start, os_bp)
+            ov_e = min(end, tile_end)
+            if ov_e <= ov_s:
+                continue
+            dst_sl = slice(ov_s - start, ov_e - start)
+            src_sl = slice(ov_s - os_bp, ov_e - os_bp)
+            acc_L[:, dst_sl] += l_bp[:, src_sl]
+            acc_R[:, dst_sl] += r_bp[:, src_sl]
+            if acc_M is not None and m_bp is not None:
+                acc_M[:, dst_sl] += m_bp[:, src_sl]
+            weight[:, dst_sl] += 1.0
+
+        inv_w = np.where(weight > 0, 1.0 / np.maximum(weight, 1.0), 0.0).astype(np.float32)
+        acc_L *= inv_w
+        acc_R *= inv_w
+        if acc_M is not None:
+            acc_M *= inv_w
+        return acc_L, acc_R, acc_M
+
+    def query_model_2d(
+        self,
+        chrom: str,
+        start: int,
+        end: int,
+        tracks: list[dict[str, Any]],
+        width_px: int = 1000,
+        view_token: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Run live predicted 2D fragment / V-plot queries for CutHeadV4 & 2D-capable models."""
+        self.check_view(view_token)
+        chrom, start, end = self.clamp_region(chrom, start, end)
+        span = max(1, end - start)
+        cap_2d = max(1, min(self.max_model_windows, max(DEFAULT_MAX_2D_WINDOWS, self.max_model_windows // 4)))
+        eff_pos_bins = max(80, min(MAX_2D_POS_BINS, min(span, max(240, int(width_px or 1000)))))
+        if span <= MAX_2D_POS_BINS:
+            eff_pos_bins = span
+
+        out_tracks: list[dict[str, Any]] = []
+        with self._lock:
+            self.check_view(view_token)
+            for spec in tracks:
+                self.check_view(view_token)
+                tid = str(spec.get("id") or "")
+                alias = str(spec.get("model_alias") or "").strip()
+                rec = self._models.get(alias)
+                if rec is None:
+                    out_tracks.append({"id": tid, "model_alias": alias, "error": f"Model '{alias}' is not loaded."})
+                    continue
+                if not rec.get("supports_2d"):
+                    out_tracks.append({"id": tid, "model_alias": alias, "error": f"Model '{alias}' does not support 2D fragment predictions."})
+                    continue
+
+                edit_id = spec.get("edit_id")
+                edit_id = str(edit_id).strip() if edit_id else None
+                if edit_id is not None and edit_id not in self._seq_edits:
+                    out_tracks.append({"id": tid, "model_alias": alias, "error": f"Sequence edit '{edit_id}' is not defined."})
+                    continue
+
+                diff_mode = bool(spec.get("diff_mode", False)) and (edit_id is not None)
+                feat = str(spec.get("feature") or "cuts").lower()
+                if feat not in ("cuts", "cuts_left", "cuts_right", "midpoint"):
+                    feat = "cuts"
+                bias_free = bool(spec.get("bias_free", False))
+                scale = "prob" if str(spec.get("scale") or "expected").lower() == "prob" else "expected"
+
+                model_lmin = int(rec.get("vplot_len_min", 40))
+                model_lstep = int(rec.get("vplot_len_step", 4))
+                model_lmax = int(rec.get("vplot_len_max", 296))
+                lo_len = max(1, int(spec.get("min_len") if spec.get("min_len") is not None else 20))
+                hi_len = max(lo_len + model_lstep, min(5000, int(spec.get("max_len") if spec.get("max_len") is not None else 300)))
+                len_bins = max(16, min(120, int(round((hi_len - lo_len) / float(max(1, model_lstep))))))
+
+                n_win = estimate_model_windows(span, int(rec["out_span"]), int(rec["stride"]))
+                needed = n_win * (2 if diff_mode else 1)
+                if needed > cap_2d:
+                    eff_cap = max(1, cap_2d // (2 if diff_mode else 1))
+                    max_span = max_span_for_windows(eff_cap, int(rec["out_span"]), int(rec["stride"]))
+                    max_span_lbl = f"{max_span / 1000:.0f} kb" if max_span >= 1000 else f"{max_span} bp"
+                    out_tracks.append(
+                        {
+                            "id": tid,
+                            "model_alias": alias,
+                            "mode": "zoom_in",
+                            "zoom_required": True,
+                            "needed_windows": int(needed),
+                            "max_windows": int(cap_2d),
+                            "max_span": int(max_span),
+                            "message": (
+                                f"Zoom in to ≤ {max_span_lbl} for predicted 2D V-plot '{alias}' "
+                                f"({needed:,} > {cap_2d:,} 2D window limit)"
+                            ),
+                        }
+                    )
+                    continue
+
+                try:
+                    want_mid = feat == "midpoint"
+                    L_main, R_main, M_main = self._tile_predict_2d_locked(
+                        rec,
+                        chrom,
+                        start,
+                        end,
+                        bias_free=bias_free,
+                        scale=scale,
+                        want_midpoints=want_mid,
+                        edit_id=edit_id,
+                    )
+
+                    def _rs(arr: np.ndarray) -> np.ndarray:
+                        return resample_2d_vplot_grid(
+                            arr,
+                            model_len_min=model_lmin,
+                            model_len_step=model_lstep,
+                            min_len=lo_len,
+                            max_len=hi_len,
+                            pos_bins=eff_pos_bins,
+                            len_bins=len_bins,
+                        )
+
+                    ndigits = 8 if scale == "prob" else 6
+                    if diff_mode:
+                        L_wt, R_wt, M_wt = self._tile_predict_2d_locked(
+                            rec,
+                            chrom,
+                            start,
+                            end,
+                            bias_free=bias_free,
+                            scale=scale,
+                            want_midpoints=want_mid,
+                            edit_id=None,
+                        )
+                        if feat == "midpoint" and M_main is not None and M_wt is not None:
+                            dgrid = _rs(M_main - M_wt)
+                        elif feat == "cuts_left":
+                            dgrid = _rs(L_main - L_wt)
+                        elif feat == "cuts_right":
+                            dgrid = _rs(R_main - R_wt)
+                        else:
+                            dgrid = _rs((L_main + R_main) - (L_wt + R_wt))
+                        abs_vals = np.abs(dgrid)
+                        nz = abs_vals[abs_vals > 1e-12]
+                        abs_p99 = float(np.percentile(nz, 99)) if len(nz) else 1e-6
+                        max_abs = float(abs_vals.max()) if abs_vals.size else 0.0
+                        out_tracks.append(
+                            {
+                                "id": tid,
+                                "model_alias": alias,
+                                "mode": "density_diff",
+                                "is_continuous": True,
+                                "predicted": True,
+                                "feature": feat,
+                                "bias_free": bias_free,
+                                "scale": scale,
+                                "edit_id": edit_id,
+                                "min_len": lo_len,
+                                "max_len": hi_len,
+                                "model_len_min": model_lmin,
+                                "model_len_max": model_lmax,
+                                "pos_bins": int(dgrid.shape[1]),
+                                "len_bins": int(dgrid.shape[0]),
+                                "diff_grid": np.round(dgrid, ndigits).ravel().tolist(),
+                                "abs_p99": max(1e-9, abs_p99),
+                                "max_abs": max_abs,
+                                "total_signal": float(dgrid.sum()),
+                            }
+                        )
+                    elif feat == "midpoint" and M_main is not None:
+                        gm = _rs(M_main)
+                        nz = gm[gm > 1e-12]
+                        p98 = float(np.percentile(nz, 98)) if len(nz) else 1e-6
+                        p99 = float(np.percentile(nz, 99)) if len(nz) else 1e-6
+                        out_tracks.append(
+                            {
+                                "id": tid,
+                                "model_alias": alias,
+                                "mode": "density",
+                                "is_continuous": True,
+                                "predicted": True,
+                                "feature": feat,
+                                "bias_free": bias_free,
+                                "scale": scale,
+                                "edit_id": edit_id,
+                                "min_len": lo_len,
+                                "max_len": hi_len,
+                                "model_len_min": model_lmin,
+                                "model_len_max": model_lmax,
+                                "pos_bins": int(gm.shape[1]),
+                                "len_bins": int(gm.shape[0]),
+                                "grid": np.round(gm, ndigits).ravel().tolist(),
+                                "max_val": float(gm.max()) if gm.size else 0.0,
+                                "p98": max(1e-9, p98),
+                                "p99": max(1e-9, p99),
+                                "total_signal": float(gm.sum()),
+                            }
+                        )
+                    else:
+                        gl = _rs(L_main)
+                        gr = _rs(R_main)
+                        comb = (gl if feat in ("cuts", "cuts_left") else 0.0) + (gr if feat in ("cuts", "cuts_right") else 0.0)
+                        nz = comb[comb > 1e-12]
+                        p98 = float(np.percentile(nz, 98)) if len(nz) else 1e-6
+                        p99 = float(np.percentile(nz, 99)) if len(nz) else 1e-6
+                        out_tracks.append(
+                            {
+                                "id": tid,
+                                "model_alias": alias,
+                                "mode": "density",
+                                "is_continuous": True,
+                                "predicted": True,
+                                "feature": feat,
+                                "bias_free": bias_free,
+                                "scale": scale,
+                                "edit_id": edit_id,
+                                "min_len": lo_len,
+                                "max_len": hi_len,
+                                "model_len_min": model_lmin,
+                                "model_len_max": model_lmax,
+                                "pos_bins": int(gl.shape[1]),
+                                "len_bins": int(gl.shape[0]),
+                                "left_grid": np.round(gl, ndigits).ravel().tolist() if feat in ("cuts", "cuts_left") else None,
+                                "right_grid": np.round(gr, ndigits).ravel().tolist() if feat in ("cuts", "cuts_right") else None,
+                                "max_val": float(comb.max()) if comb.size else 0.0,
+                                "p98": max(1e-9, p98),
+                                "p99": max(1e-9, p99),
+                                "total_signal": float(comb.sum()),
+                            }
+                        )
+                except Exception as exc:
+                    out_tracks.append({"id": tid, "model_alias": alias, "error": str(exc)})
+
+            model_stats = {
+                al: {
+                    "n_forward_passes": int(getattr(r["runner"], "n_forward_passes", 0)),
+                    "n_windows_scored": int(getattr(r["runner"], "n_windows_scored", 0)),
+                }
+                for al, r in self._models.items()
+            }
+
+        return {
+            "chrom": chrom,
+            "start": start,
+            "end": end,
+            "model_stats": model_stats,
             "tracks": out_tracks,
         }
