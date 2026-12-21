@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import tempfile
 from pathlib import Path
@@ -117,12 +118,12 @@ def normalize_pssm_df(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("PSSM must have at least 3 positions.")
     if mat.shape[0] > 60:
         raise ValueError("PSSM length exceeds maximum supported width (60 bp).")
-    if np.any(np.isnan(mat)) or np.any(mat < 0):
+    if not np.all(np.isfinite(mat)) or np.any(mat < 0):
         raise ValueError("PSSM probabilities/counts must be non-negative finite numbers.")
 
     row_sums = mat.sum(axis=1, keepdims=True)
-    if np.any(row_sums <= 0):
-        raise ValueError("Every PSSM row must have a positive sum.")
+    if not np.all(np.isfinite(row_sums)) or np.any(row_sums <= 0):
+        raise ValueError("Every PSSM row must have a finite positive sum.")
     mat = mat / row_sums
     return pd.DataFrame(mat, columns=list(BASES))
 
@@ -165,8 +166,16 @@ def pssm_consensus(df: pd.DataFrame) -> str:
     return "".join(out)
 
 
+def _validate_prior(prior: float) -> float:
+    p_val = float(prior)
+    if not math.isfinite(p_val) or not (0.0 < p_val < 0.5):
+        raise ValueError(f"PSSM prior must be finite and satisfy 0 < prior < 0.5 (got {prior!r}).")
+    return p_val
+
+
 def calibrate_pssm(df: pd.DataFrame, prior: float = 0.01) -> tuple[float, float]:
     """Compute exact (min_score, max_score) using pymisha's gseq_pwm on extreme sequences."""
+    p_val = _validate_prior(prior)
     mat = df[["A", "C", "G", "T"]].to_numpy(dtype=np.float64)
     best_seq = "".join(BASES[int(np.argmax(row))] for row in mat)
     worst_seq = "".join(BASES[int(np.argmin(row))] for row in mat)
@@ -174,7 +183,7 @@ def calibrate_pssm(df: pd.DataFrame, prior: float = 0.01) -> tuple[float, float]
         [worst_seq, best_seq],
         df,
         mode="max",
-        prior=float(prior),
+        prior=p_val,
         bidirect=False,
         strand=1,
         extend=False,
@@ -188,11 +197,19 @@ def parse_matrix_text(text: str) -> pd.DataFrame:
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not lines:
         raise ValueError("Empty matrix input.")
-    # Skip header line if it contains letters like A C G T
-    first_tokens = re.split(r"[\s,;]+", lines[0].strip())
+
+    def _is_float(tok: str) -> bool:
+        try:
+            float(tok)
+            return True
+        except ValueError:
+            return False
+
+    # Skip header line if any token is non-numeric (avoiding false positives on scientific notation like 1e-2).
+    first_tokens = [t for t in re.split(r"[\s,;]+", lines[0].strip()) if t]
     start_idx = 0
     header_cols: list[str] | None = None
-    if any(re.search(r"[A-Za-z]", tok) for tok in first_tokens):
+    if not all(_is_float(tok) for tok in first_tokens):
         up = [t.upper() for t in first_tokens]
         if all(b in up for b in BASES):
             header_cols = up
@@ -201,16 +218,28 @@ def parse_matrix_text(text: str) -> pd.DataFrame:
     rows = []
     for ln in lines[start_idx:]:
         toks = [t for t in re.split(r"[\s,;]+", ln.strip()) if t]
-        # Handle optional leading position index column (5 cols -> drop first)
-        if len(toks) == 5 and header_cols is None:
-            toks = toks[1:]
-        if len(toks) < 4:
-            raise ValueError(f"Expected 4 numeric columns per row, got: {ln}")
-        if header_cols is not None and len(toks) == len(header_cols):
+        if header_cols is None:
+            # Handle optional leading position index column (5 cols -> drop first)
+            if len(toks) == 5:
+                toks = toks[1:]
+            if len(toks) != 4:
+                raise ValueError(f"Expected 4 numeric columns per row, got: {ln}")
+            rows.append([float(toks[i]) for i in range(4)])
+        else:
+            if len(toks) == len(header_cols) + 1:
+                try:
+                    int(toks[0])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Row column count ({len(toks)}) does not match header ({len(header_cols)}): {ln}"
+                    ) from exc
+                toks = toks[1:]
+            if len(toks) != len(header_cols):
+                raise ValueError(
+                    f"Expected {len(header_cols)} numeric columns matching header, got {len(toks)}: {ln}"
+                )
             idx_map = {h: i for i, h in enumerate(header_cols)}
             rows.append([float(toks[idx_map[b]]) for b in BASES])
-        else:
-            rows.append([float(toks[i]) for i in range(4)])
 
     return normalize_pssm_df(pd.DataFrame(rows, columns=list(BASES)))
 
@@ -219,17 +248,21 @@ def parse_motif_file_text(text: str, fmt: str = "auto") -> dict[str, pd.DataFram
     """Parse JASPAR, MEME, or HOMER motif file text using pymisha's built-in readers."""
     fmt_l = fmt.lower().strip()
     if fmt_l == "auto":
+        stripped = text.lstrip()
+        first_line = stripped.splitlines()[0] if stripped else ""
         if "MEME version" in text or "letter-probability matrix" in text:
             fmt_l = "meme"
-        elif text.lstrip().startswith(">") and "\t" in text.splitlines()[0]:
+        elif stripped.startswith(">") and "\t" in first_line:
             fmt_l = "homer"
-        elif text.lstrip().startswith(">"):
+        elif stripped.startswith(">"):
             fmt_l = "jaspar"
         else:
             fmt_l = "matrix"
 
     if fmt_l == "matrix":
         return {"custom_motif": parse_matrix_text(text)}
+    if fmt_l not in ("jaspar", "meme", "homer"):
+        raise ValueError(f"Unsupported motif format: {fmt}")
 
     with tempfile.NamedTemporaryFile("w", suffix=f".{fmt_l}", delete=True) as tf:
         tf.write(text)
@@ -238,10 +271,8 @@ def parse_motif_file_text(text: str, fmt: str = "auto") -> dict[str, pd.DataFram
             raw = pm.gseq_read_jaspar(tf.name)
         elif fmt_l == "meme":
             raw = pm.gseq_read_meme(tf.name)
-        elif fmt_l == "homer":
-            raw = pm.gseq_read_homer(tf.name)
         else:
-            raise ValueError(f"Unsupported motif format: {fmt}")
+            raw = pm.gseq_read_homer(tf.name)
 
     if not raw:
         raise ValueError(f"No motifs found when parsing as {fmt_l.upper()}.")
@@ -259,15 +290,16 @@ def make_pssm_record(
     source: str = "custom",
     prior: float = 0.01,
 ) -> dict[str, Any]:
+    p_val = _validate_prior(prior)
     norm_df = normalize_pssm_df(df)
-    min_sc, max_sc = calibrate_pssm(norm_df, prior=prior)
+    min_sc, max_sc = calibrate_pssm(norm_df, prior=p_val)
     return {
         "id": pssm_id,
         "name": name,
         "source": source,
         "length": int(len(norm_df)),
         "consensus": pssm_consensus(norm_df),
-        "prior": float(prior),
+        "prior": p_val,
         "min_score": min_sc,
         "max_score": max_sc,
         "matrix": norm_df[["A", "C", "G", "T"]].round(5).values.tolist(),
@@ -314,6 +346,14 @@ def load_db_pssms(db_path: Path, prior: float = 0.01) -> dict[str, dict[str, Any
             for mid, df in parsed.items():
                 key = f"db_{p.stem}_{mid}" if len(parsed) > 1 else f"db_{mid}"
                 clean_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
+                if clean_key in found:
+                    clean_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"db_{p.stem}_{mid}")
+                if clean_key in found:
+                    base_key = clean_key
+                    k_idx = 2
+                    while f"{base_key}_{k_idx}" in found:
+                        k_idx += 1
+                    clean_key = f"{base_key}_{k_idx}"
                 found[clean_key] = make_pssm_record(
                     pssm_id=clean_key,
                     name=f"{mid} ({p.name})",

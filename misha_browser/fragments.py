@@ -168,8 +168,16 @@ def load_fragment_record(
     starts_map: dict[str, np.ndarray] = {}
     ends_map: dict[str, np.ndarray] = {}
     for c in chroms:
-        s = np.asarray(store.starts[c], dtype=np.int32)
-        e = np.asarray(store.ends[c], dtype=np.int32)
+        s_raw = np.asarray(store.starts[c])
+        e_raw = np.asarray(store.ends[c])
+        if len(s_raw):
+            min_coord = min(int(s_raw.min()), int(e_raw.min()))
+            max_coord = max(int(s_raw.max()), int(e_raw.max()))
+            coord_dtype = np.int32 if (min_coord >= -2_147_483_648 and max_coord <= 2_147_483_647) else np.int64
+        else:
+            coord_dtype = np.int32
+        s = s_raw.astype(coord_dtype, copy=False)
+        e = e_raw.astype(coord_dtype, copy=False)
         if len(s) > 1 and bool(np.any(s[1:] < s[:-1])):
             order = np.argsort(s, kind="mergesort")
             s = s[order]
@@ -194,6 +202,9 @@ def load_fragment_record(
                 if ml > max_len:
                     max_len = ml
 
+    raw_n_frags = getattr(store, "n_fragments", None)
+    n_frags_total = int(raw_n_frags) if raw_n_frags is not None else int(len(store))
+
     return {
         "alias": infer_fragment_alias(p, alias),
         "path": str(p),
@@ -201,7 +212,7 @@ def load_fragment_record(
         "ends": ends_map,
         "chroms": chroms,
         "chrom_aliases": _build_chrom_alias_map(chroms),
-        "n_fragments": int(getattr(store, "n_fragments", len(store))),
+        "n_fragments": n_frags_total,
         "n_chroms": len(chroms),
         "assay": str(assay_name),
         "is_stranded": bool(getattr(store, "is_stranded", False)),
@@ -316,11 +327,11 @@ def _dedup_points(
         return {"x": [], "y": [], "c": []}, False
 
     span = max(1, end - start)
+    y = np.maximum(0, lengths.astype(np.int64))
+    stride_y = max(65536, int(y.max()) + 1)
     if x_step <= 1.0:
         xb = np.floor(positions - start).astype(np.int64)
         xb = np.clip(xb, 0, span)
-        y = lengths.astype(np.int64)
-        stride_y = 65536
         keys = xb * stride_y + y
         uniq, counts = np.unique(keys, return_counts=True)
         ux = (uniq // stride_y) + start
@@ -329,8 +340,6 @@ def _dedup_points(
         n_xb = max(1, int(math.ceil(span / x_step)))
         xb = np.floor((positions - start) / x_step).astype(np.int64)
         xb = np.clip(xb, 0, n_xb - 1)
-        y = lengths.astype(np.int64)
-        stride_y = 65536
         keys = xb * stride_y + y
         uniq, counts = np.unique(keys, return_counts=True)
         ux_idx = uniq // stride_y
@@ -375,10 +384,12 @@ def _bin_2d_grid(
     max_len: int,
     pos_bins: int,
     len_bins: int,
+    *,
+    acc: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast vectorized 2D histogram of shape ``(len_bins, pos_bins)`` (row 0 = min_len)."""
     if len(positions) == 0:
-        return np.zeros((len_bins, pos_bins), dtype=np.int32)
+        return acc if acc is not None else np.zeros((len_bins, pos_bins), dtype=np.int32)
     span = float(max(1, end - start))
     lspan = float(max(1, max_len - min_len + 1))
     px = np.floor((positions - start) * (pos_bins / span)).astype(np.int64)
@@ -386,8 +397,11 @@ def _bin_2d_grid(
     px = np.clip(px, 0, pos_bins - 1)
     py = np.clip(py, 0, len_bins - 1)
     flat = py * pos_bins + px
-    counts = np.bincount(flat, minlength=len_bins * pos_bins)
-    return counts.reshape(len_bins, pos_bins).astype(np.int32)
+    counts = np.bincount(flat, minlength=len_bins * pos_bins).reshape(len_bins, pos_bins)
+    if acc is not None:
+        acc += counts
+        return acc
+    return counts.astype(np.int32)
 
 
 def query_fragment_window(
@@ -411,7 +425,7 @@ def query_fragment_window(
     if rmode not in ("auto", "scatter", "density"):
         rmode = "auto"
 
-    lo_len = max(1, int(min_len))
+    lo_len = max(1, min(4999, int(min_len)))
     hi_len = max(lo_len + 1, min(5000, int(max_len)))
     span = max(1, int(end) - int(start))
     use_density = rmode == "density" or (rmode == "auto" and span > AUTO_DENSITY_SPAN_BP)
@@ -465,6 +479,96 @@ def query_fragment_window(
     # Any fragment with (end - start) <= hi_len and end >= start has start >= start - hi_len.
     lo_idx = int(np.searchsorted(s_arr, max(0, start - hi_len), side="left"))
     hi_idx = int(np.searchsorted(s_arr, end, side="right"))
+
+    pos_bins = max(1, min(span, MAX_DENSITY_POS_BINS, max(200, int(width_px or 800) // 2)))
+    len_bins = max(1, min(hi_len - lo_len + 1, DEFAULT_DENSITY_LEN_BINS))
+    density_chunk = 250_000
+
+    # Large density queries stream in fixed-size chunks to bound transient memory.
+    if use_density and (hi_idx - lo_idx) > density_chunk:
+        n_frags = 0
+        if feat == "midpoint":
+            g_acc = np.zeros((len_bins, pos_bins), dtype=np.int64)
+            for c0 in range(lo_idx, hi_idx, density_chunk):
+                c1 = min(hi_idx, c0 + density_chunk)
+                sv = s_arr[c0:c1]
+                ev = e_arr[c0:c1]
+                flen = ev - sv
+                valid = (flen >= lo_len) & (flen <= hi_len)
+                if not np.any(valid):
+                    continue
+                sv = sv[valid]
+                ev = ev[valid]
+                flen = flen[valid]
+                mids = 0.5 * (sv.astype(np.float64) + ev.astype(np.float64))
+                keep_m = (mids >= start) & (mids < end)
+                if not np.any(keep_m):
+                    continue
+                m_pos = mids[keep_m]
+                m_len = flen[keep_m]
+                n_frags += int(len(m_pos))
+                _bin_2d_grid(m_pos, m_len, start, end, lo_len, hi_len, pos_bins, len_bins, acc=g_acc)
+            g = g_acc.astype(np.int32)
+            nz = g[g > 0]
+            p98 = float(np.percentile(nz, 98)) if len(nz) else 1.0
+            return {
+                "alias": record["alias"],
+                "mode": "density",
+                "feature": feat,
+                "min_len": lo_len,
+                "max_len": hi_len,
+                "n_fragments": n_frags,
+                "pos_bins": pos_bins,
+                "len_bins": len_bins,
+                "grid": g.ravel().tolist(),
+                "max_val": int(g.max()) if g.size else 0,
+                "p98": max(1.0, p98),
+            }
+
+        gl_acc = np.zeros((len_bins, pos_bins), dtype=np.int64)
+        gr_acc = np.zeros((len_bins, pos_bins), dtype=np.int64)
+        for c0 in range(lo_idx, hi_idx, density_chunk):
+            c1 = min(hi_idx, c0 + density_chunk)
+            sv = s_arr[c0:c1]
+            ev = e_arr[c0:c1]
+            flen = ev - sv
+            valid = (flen >= lo_len) & (flen <= hi_len)
+            if not np.any(valid):
+                continue
+            sv = sv[valid]
+            ev = ev[valid]
+            flen = flen[valid]
+            keep_l = (sv >= start) & (sv < end) if feat in ("cuts", "cuts_left") else np.zeros(len(sv), dtype=bool)
+            keep_r = (ev >= start) & (ev < end) if feat in ("cuts", "cuts_right") else np.zeros(len(sv), dtype=bool)
+            n_frags += int(np.count_nonzero(keep_l | keep_r))
+            if np.any(keep_l):
+                _bin_2d_grid(
+                    sv[keep_l].astype(np.float64), flen[keep_l], start, end, lo_len, hi_len, pos_bins, len_bins, acc=gl_acc
+                )
+            if np.any(keep_r):
+                _bin_2d_grid(
+                    ev[keep_r].astype(np.float64), flen[keep_r], start, end, lo_len, hi_len, pos_bins, len_bins, acc=gr_acc
+                )
+        gl = gl_acc.astype(np.int32)
+        gr = gr_acc.astype(np.int32)
+        comb = gl + gr
+        nz = comb[comb > 0]
+        p98 = float(np.percentile(nz, 98)) if len(nz) else 1.0
+        return {
+            "alias": record["alias"],
+            "mode": "density",
+            "feature": feat,
+            "min_len": lo_len,
+            "max_len": hi_len,
+            "n_fragments": n_frags,
+            "pos_bins": pos_bins,
+            "len_bins": len_bins,
+            "left_grid": gl.ravel().tolist() if feat in ("cuts", "cuts_left") else None,
+            "right_grid": gr.ravel().tolist() if feat in ("cuts", "cuts_right") else None,
+            "max_val": int(comb.max()) if comb.size else 0,
+            "p98": max(1.0, p98),
+        }
+
     sv = s_arr[lo_idx:hi_idx]
     ev = e_arr[lo_idx:hi_idx]
     flen = ev - sv
@@ -524,8 +628,6 @@ def query_fragment_window(
             }
 
     # 2D density grid mode
-    pos_bins = max(80, min(MAX_DENSITY_POS_BINS, int(min(span, max(200, int(width_px or 800) // 2)))))
-    len_bins = max(24, min(DEFAULT_DENSITY_LEN_BINS, hi_len - lo_len + 1))
 
     if feat == "midpoint":
         g = _bin_2d_grid(m_pos, m_len, start, end, lo_len, hi_len, pos_bins, len_bins)

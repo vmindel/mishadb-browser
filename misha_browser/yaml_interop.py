@@ -6,6 +6,7 @@ Schema reference: https://github.com/tanaylab/misha.browser
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from pathlib import Path
@@ -126,14 +127,96 @@ def py_expr_to_r(expr: str) -> str:
     return out
 
 
+def _rewrite_variadic_r_call(expr: str, r_name: str, py_fn: str) -> str:
+    """Rewrite R variadic ``pmax``/``pmin`` calls into nested binary NumPy calls."""
+    out: list[str] = []
+    n = len(expr)
+    name_len = len(r_name)
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if expr[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if expr[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(expr[i:j])
+            i = j
+            continue
+        if (
+            expr[i : i + name_len] == r_name
+            and (i == 0 or (not expr[i - 1].isalnum() and expr[i - 1] not in ("_", ".")))
+        ):
+            j = i + name_len
+            while j < n and expr[j].isspace():
+                j += 1
+            if j < n and expr[j] == "(":
+                depth = 1
+                k = j + 1
+                args: list[str] = []
+                arg_start = k
+                while k < n and depth > 0:
+                    ck = expr[k]
+                    if ck in ("'", '"'):
+                        q = ck
+                        k += 1
+                        while k < n:
+                            if expr[k] == "\\" and k + 1 < n:
+                                k += 2
+                                continue
+                            if expr[k] == q:
+                                k += 1
+                                break
+                            k += 1
+                        continue
+                    if ck == "(":
+                        depth += 1
+                    elif ck == ")":
+                        depth -= 1
+                        if depth == 0:
+                            args.append(expr[arg_start:k])
+                            break
+                    elif ck == "," and depth == 1:
+                        args.append(expr[arg_start:k])
+                        arg_start = k + 1
+                    k += 1
+                if depth == 0:
+                    cleaned_args: list[str] = []
+                    for a in args:
+                        a_s = a.strip()
+                        if not a_s or re.match(r"^na\.rm\s*=", a_s):
+                            continue
+                        cleaned_args.append(_rewrite_variadic_r_call(a_s, r_name, py_fn))
+                    if len(cleaned_args) >= 2:
+                        folded = cleaned_args[-1]
+                        for prev in reversed(cleaned_args[:-1]):
+                            folded = f"{py_fn}({prev}, {folded})"
+                        out.append(folded)
+                    elif len(cleaned_args) == 1:
+                        out.append(cleaned_args[0])
+                    else:
+                        out.append(expr[i : k + 1])
+                    i = k + 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def r_expr_to_py(expr: str) -> str:
     """Best-effort translation of common R misha expressions to pymisha NumPy syntax."""
     out = expr.strip()
+    out = _rewrite_variadic_r_call(out, "pmax", "np.maximum")
+    out = _rewrite_variadic_r_call(out, "pmin", "np.minimum")
     replacements = [
         (r"\bis\.na\s*\(", "np.isnan("),
         (r"\bifelse\s*\(", "np.where("),
-        (r"(?<!\.)\bpmax\s*\(", "np.maximum("),
-        (r"(?<!\.)\bpmin\s*\(", "np.minimum("),
         (r"(?<!\.)\blog2\s*\(", "np.log2("),
         (r"(?<!\.)\blog10\s*\(", "np.log10("),
         (r"(?<!\.)\blog\s*\(", "np.log("),
@@ -161,9 +244,35 @@ def _sanitize_vtrack_name(raw: str, used: set[str]) -> str:
     return cand
 
 
-def _quote_yaml11_bool_keys(yaml_text: str) -> str:
-    """Quote 'y:' keys so R's YAML 1.1 parser (yaml::read_yaml) doesn't read them as TRUE."""
-    return re.sub(r'^(\s*(?:-\s+)?)y:', r'\1"y":', yaml_text, flags=re.MULTILINE)
+_YAML11_BOOL_KEYS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false"})
+
+
+class _RCompatSafeDumper(yaml.SafeDumper):
+    """SafeDumper that quotes YAML 1.1 bool-like mapping keys for R's yaml::read_yaml()."""
+
+    def represent_mapping(self, tag: str, mapping: Any, flow_style: bool | None = None) -> yaml.MappingNode:
+        node = super().represent_mapping(tag, mapping, flow_style=flow_style)
+        for k_node, _v_node in node.value:
+            if (
+                isinstance(k_node, yaml.ScalarNode)
+                and k_node.tag == "tag:yaml.org,2002:str"
+                and k_node.value.lower() in _YAML11_BOOL_KEYS
+            ):
+                k_node.style = '"'
+        return node
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            n = int(s)
+            return n if n >= 1 else None
+    return None
 
 
 def resolve_yaml_misha_root(yaml_path: str | Path, profile: str | None = None) -> str | None:
@@ -176,11 +285,18 @@ def resolve_yaml_misha_root(yaml_path: str | Path, profile: str | None = None) -
     if env_root:
         return env_root
     profiles = data.get("profiles")
-    if isinstance(profiles, dict) and profiles:
+    if profile is not None and str(profile).strip() != "":
+        if not (isinstance(profiles, dict) and profile in profiles):
+            avail = ", ".join(sorted(str(k) for k in profiles)) if isinstance(profiles, dict) else "(none)"
+            raise ValueError(f"Profile '{profile}' not found in {p}. Available profiles: {avail}.")
+        chosen = profiles[profile]
+        if isinstance(chosen, dict) and chosen.get("misha_root"):
+            root = str(chosen["misha_root"]).strip()
+            if root and not root.startswith("<"):
+                return root
+    elif isinstance(profiles, dict) and profiles:
         chosen = None
-        if profile and profile in profiles:
-            chosen = profiles[profile]
-        elif (
+        if (
             "server" in profiles
             and isinstance(profiles["server"], dict)
             and profiles["server"].get("misha_root")
@@ -198,7 +314,9 @@ def resolve_yaml_misha_root(yaml_path: str | Path, profile: str | None = None) -
             if root and not root.startswith("<"):
                 return root
     if data.get("misha_root"):
-        return str(data["misha_root"]).strip()
+        root = str(data["misha_root"]).strip()
+        if root and not root.startswith("<"):
+            return root
     return None
 
 
@@ -227,11 +345,9 @@ def export_misha_browser_yaml(
     any_smooth = False
     for t in tracks:
         if t.get("kind") in ("track", "expr", "heatmap"):
-            b = t.get("binsize", "auto")
-            if isinstance(b, int) and b >= 1:
-                numeric_bins.append(b)
-            elif isinstance(b, str) and b.isdigit():
-                numeric_bins.append(int(b))
+            parsed_b = _parse_positive_int(t.get("binsize", "auto"))
+            if parsed_b is not None:
+                numeric_bins.append(parsed_b)
             else:
                 any_auto = True
             if int(t.get("smoothWindow") or 0) > 1:
@@ -398,10 +514,10 @@ def export_misha_browser_yaml(
                 yaml_vtracks.append(vt_entry)
 
             color = str(t.get("color") or "#38bdf8")
-            colors[ref_name] = color
+            color_conflict = ref_name in colors and colors[ref_name] != color
+            colors.setdefault(ref_name, color)
             plot_type = _STYLE_TO_PLOT_TYPE.get(str(t.get("style") or "area"), "area")
-            t_bin = t.get("binsize")
-            panel_iter = int(t_bin) if (isinstance(t_bin, int) and t_bin >= 1) or (isinstance(t_bin, str) and t_bin.isdigit()) else base_iter
+            panel_iter = _parse_positive_int(t.get("binsize")) or base_iter
             panel = {
                 "name": unique_panel_name(t.get("label") or tname.split(".")[-1]),
                 "type": "data",
@@ -412,6 +528,8 @@ def export_misha_browser_yaml(
                 "y_title": str(t.get("label") or tname),
                 "show_legend": False,
             }
+            if color_conflict:
+                panel["colors"] = {ref_name: color}
             if panel_iter != base_iter:
                 panel["iterator"] = panel_iter
             if plot_type == "area":
@@ -450,10 +568,10 @@ def export_misha_browser_yaml(
                 yaml_vtracks.append({"name": ref_name, "expression": r_expr})
 
             color = str(t.get("color") or "#38bdf8")
-            colors[ref_name] = color
+            color_conflict = ref_name in colors and colors[ref_name] != color
+            colors.setdefault(ref_name, color)
             plot_type = _STYLE_TO_PLOT_TYPE.get(str(t.get("style") or "area"), "line")
-            t_bin = t.get("binsize")
-            panel_iter = int(t_bin) if (isinstance(t_bin, int) and t_bin >= 1) or (isinstance(t_bin, str) and t_bin.isdigit()) else base_iter
+            panel_iter = _parse_positive_int(t.get("binsize")) or base_iter
             panel = {
                 "name": unique_panel_name(t.get("label") or ref_name),
                 "type": "data",
@@ -464,6 +582,8 @@ def export_misha_browser_yaml(
                 "y_title": str(t.get("label") or ref_name),
                 "show_legend": False,
             }
+            if color_conflict:
+                panel["colors"] = {ref_name: color}
             if panel_iter != base_iter:
                 panel["iterator"] = panel_iter
             if plot_type == "area":
@@ -472,6 +592,8 @@ def export_misha_browser_yaml(
                 panel["bar_width"] = max(1, round(panel_iter * 0.85))
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
                 panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
+            elif isinstance(t.get("scaleMode"), str) and t["scaleMode"].startswith("group:"):
+                panel["x_mishadb_scale_group"] = t["scaleMode"]
             sw = int(t.get("smoothWindow") or 0)
             if sw > 1:
                 panel["smooth_window"] = sw
@@ -529,6 +651,7 @@ def export_misha_browser_yaml(
                     }
                     facet_col = "row"
 
+            hm_iter = _parse_positive_int(t.get("binsize"))
             panel = {
                 "name": unique_panel_name(t.get("label") or f"heatmap_{idx + 1}"),
                 "type": "data",
@@ -544,7 +667,15 @@ def export_misha_browser_yaml(
                 "x_mishadb_scale": str(t.get("scaleMode") or "p98"),
                 "x_mishadb_transform": str(t.get("transform") or "none"),
                 "x_mishadb_source_tracks": hm_tracks,
+                "x_mishadb_hm_func": func or "auto",
+                "x_mishadb_hm_sshift": sshift,
+                "x_mishadb_hm_eshift": eshift,
+                "x_mishadb_hm_nan_as_zero": nan_as_zero,
             }
+            if hm_iter is not None:
+                panel["x_mishadb_hm_iterator"] = hm_iter
+                if hm_iter != base_iter:
+                    panel["iterator"] = hm_iter
             if hm_grouping is not None:
                 panel["grouping"] = hm_grouping
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
@@ -594,7 +725,7 @@ def export_misha_browser_yaml(
         cfg["vtracks"] = yaml_vtracks
     cfg["panels"] = panels
 
-    dumped = yaml.safe_dump(cfg, sort_keys=False, default_flow_style=False, allow_unicode=True)
+    dumped = yaml.dump(cfg, Dumper=_RCompatSafeDumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
     header = "# Exported from mishadb-browser for tanaylab/misha.browser\n"
     if omitted_models:
         header += (
@@ -606,7 +737,7 @@ def export_misha_browser_yaml(
             f"# Note: {omitted_frags} 2D pyvplot fragment track(s) were omitted "
             "(not stored in Misha DB; plot directly with pyvplot.FragmentStore.locus_vplot()).\n"
         )
-    return header + _quote_yaml11_bool_keys(dumped)
+    return header + dumped
 
 
 def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
@@ -645,8 +776,19 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         if isinstance(coords, dict) and coords.get("chrom") is not None:
             resolved = engine.resolve_chrom(str(coords["chrom"]))
             if resolved:
-                c, s, e = engine.clamp_region(resolved, int(coords.get("start", 0)), int(coords.get("end", 50_000)))
-                locus = {"chrom": c, "start": s, "end": e}
+                raw_s = coords.get("start")
+                raw_e = coords.get("end")
+                try:
+                    if raw_s is None or raw_e is None:
+                        warnings.append(
+                            f"Start coordinates ({raw_s!r}, {raw_e!r}) contained null — defaulted missing bound."
+                        )
+                    s_in = 0 if raw_s is None else int(raw_s)
+                    e_in = 50_000 if raw_e is None else int(raw_e)
+                    c, s, e = engine.clamp_region(resolved, s_in, e_in)
+                    locus = {"chrom": c, "start": s, "end": e}
+                except (TypeError, ValueError):
+                    warnings.append(f"Invalid start coordinates ({raw_s!r}, {raw_e!r}) — ignored.")
             else:
                 warnings.append(f"Start chromosome '{coords.get('chrom')}' not found in current DB.")
         elif isinstance(coords, str):
@@ -689,6 +831,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     session_vtracks: list[dict[str, Any]] = []
     vt_defs: dict[str, dict[str, Any]] = {}
     vt_expressions: dict[str, str] = {}
+    pure_vt_exprs: set[str] = set()
     vt_transforms: dict[str, list[dict[str, Any]]] = {}
 
     for vt in raw.get("vtracks") or []:
@@ -708,6 +851,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         # Pure expression vtrack (no src and no func)
         if expr and not src and not func:
             vt_expressions[vname] = r_expr_to_py(str(expr))
+            pure_vt_exprs.add(vname)
             continue
 
         # Sequence-based vtrack (kmer.*)
@@ -752,20 +896,74 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         raw_params = vt.get("params")
         if isinstance(raw_params, list) and len(raw_params) == 1:
             raw_params = raw_params[0]
+        if isinstance(raw_params, dict):
+            warnings.append(
+                f"VTrack '{vname}': dict params are not supported for func='{vt_func}' and were dropped."
+            )
+            raw_params = None
         spec = {
             "name": vname,
             "src": src_str,
             "func": vt_func,
             "sshift": sshift,
             "eshift": eshift,
-            "params": raw_params if not isinstance(raw_params, dict) else None,
+            "params": raw_params,
         }
         session_vtracks.append(spec)
         vt_defs[vname] = spec
         if expr and str(expr).strip() != vname:
             vt_expressions[vname] = r_expr_to_py(str(expr))
 
-    def resolve_color(track_name: str, panel_cfg: dict[str, Any], idx_fallback: int) -> str:
+    # Topologically expand chained references to pure-expression vtracks (with cycle detection).
+    _ident_or_str_re = re.compile(
+        r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*(?![A-Za-z0-9_.]))"""
+    )
+    expanded_pure_cache: dict[str, str] = {}
+    warned_cycles: set[tuple[str, ...]] = set()
+
+    def _expand_expr_refs(expr_str: str, owner: str | None, stack: tuple[str, ...]) -> str:
+        def _sub(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if tok[0] in ("'", '"') or tok not in pure_vt_exprs:
+                return tok
+            if tok == owner or tok in stack:
+                cycle = stack + (tok,)
+                if cycle not in warned_cycles:
+                    warned_cycles.add(cycle)
+                    warnings.append(
+                        f"Cycle detected while expanding expression vtrack chain: {' -> '.join(cycle)}."
+                    )
+                return tok
+            if tok in expanded_pure_cache:
+                return f"({expanded_pure_cache[tok]})"
+            inner_exp = _expand_expr_refs(vt_expressions[tok], tok, stack + (tok,))
+            return f"({inner_exp})"
+
+        return _ident_or_str_re.sub(_sub, expr_str)
+
+    if pure_vt_exprs:
+        for vname in list(vt_expressions):
+            start_stack = (vname,) if vname in pure_vt_exprs else ()
+            prev_len = len(warned_cycles)
+            exp_val = _expand_expr_refs(vt_expressions[vname], vname, start_stack)
+            vt_expressions[vname] = exp_val
+            if vname in pure_vt_exprs and len(warned_cycles) == prev_len:
+                expanded_pure_cache[vname] = exp_val
+
+    def _parse_height(val: Any, default: float, pname_ctx: str) -> float:
+        if val is None or val == "":
+            return default
+        try:
+            h_f = float(val)
+            if not math.isfinite(h_f) or h_f <= 0:
+                warnings.append(f"Panel '{pname_ctx}': invalid height '{val}' — using default.")
+                return default
+            return h_f
+        except (TypeError, ValueError):
+            warnings.append(f"Panel '{pname_ctx}': invalid height '{val}' — using default.")
+            return default
+
+    def resolve_color(track_name: str, panel_cfg: dict[str, Any], idx_fallback: int, single_item: bool) -> str:
         p_colors = panel_cfg.get("colors") if isinstance(panel_cfg.get("colors"), dict) else {}
         candidates = [track_name]
         # misha.browser fallback: strip trailing .k4 / .k27 or last dotted segment
@@ -775,6 +973,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         for c in candidates:
             if c in p_colors:
                 return r_color_to_hex(p_colors[c])
+        if single_item and panel_cfg.get("color"):
+            return r_color_to_hex(panel_cfg["color"])
+        for c in candidates:
             if c in global_colors:
                 return global_colors[c]
         if panel_cfg.get("color"):
@@ -833,6 +1034,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
 
     # 5. Convert panels to mishadb-browser tracks
     out_tracks: list[dict[str, Any]] = []
+    hm_generated_vts: set[str] = set()
+    used_non_hm_vts: set[str] = set()
     color_idx = 0
     group_letters = ["A", "B", "C"]
     group_cursor = 0
@@ -852,7 +1055,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     {
                         "kind": "genes",
                         "label": "Gene Models",
-                        "height": max(64, min(140, round(float(panel.get("height") or 1) * 76))),
+                        "height": max(64, min(140, round(_parse_height(panel.get("height"), 1.0, pname) * 76))),
                         "collapseIsoforms": True,
                         "color": r_color_to_hex(panel.get("color"), "#60a5fa"),
                     }
@@ -869,7 +1072,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                         "kind": "interval",
                         "intervalName": iv_name,
                         "label": pname or iv_name,
-                        "height": max(44, min(120, round(float(panel.get("height") or 1) * 54))),
+                        "height": max(44, min(120, round(_parse_height(panel.get("height"), 1.0, pname) * 54))),
                         "color": r_color_to_hex(panel.get("color"), _DEFAULT_PALETTE[color_idx % len(_DEFAULT_PALETTE)]),
                     }
                 )
@@ -887,40 +1090,92 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             raw_panel_tracks = [raw_panel_tracks]
 
         panel_smooth, panel_log, panel_z = parse_transforms(panel.get("transforms") or [])
+        if panel_smooth == 0 and panel.get("smooth_window") is not None:
+            try:
+                sw_val = int(panel["smooth_window"])
+                if sw_val > 1:
+                    panel_smooth = sw_val
+            except (TypeError, ValueError):
+                warnings.append(f"Panel '{pname}': invalid smooth_window '{panel.get('smooth_window')}' — ignored.")
+        panel_binsize: str | int = default_binsize
+        if panel.get("iterator") is not None:
+            p_iter = _parse_positive_int(panel.get("iterator"))
+            if p_iter is not None:
+                panel_binsize = p_iter
+            else:
+                warnings.append(f"Panel '{pname}': invalid iterator '{panel.get('iterator')}' — using default.")
         panel_hlines = parse_hlines(panel.get("hlines") or [])
         style = _PLOT_TYPE_TO_STYLE.get(str(panel.get("plot_type") or "line").lower(), "line")
         ylim = panel.get("ylim")
-        has_ylim = isinstance(ylim, (list, tuple)) and len(ylim) == 2
-        y_min = float(ylim[0]) if has_ylim else 0.0
-        y_max = float(ylim[1]) if has_ylim else 10.0
-        raw_h = float(panel.get("height") or 2)
+        has_ylim = False
+        y_min = 0.0
+        y_max = 10.0
+        if isinstance(ylim, (list, tuple)) and len(ylim) == 2:
+            if ylim[0] is not None and ylim[1] is not None:
+                try:
+                    y0 = float(ylim[0])
+                    y1 = float(ylim[1])
+                    if math.isfinite(y0) and math.isfinite(y1):
+                        y_min, y_max = y0, y1
+                        has_ylim = True
+                    else:
+                        warnings.append(f"Panel '{pname}': non-finite ylim {ylim!r} — using auto scale.")
+                except (TypeError, ValueError):
+                    warnings.append(f"Panel '{pname}': invalid ylim {ylim!r} — using auto scale.")
+            else:
+                warnings.append(f"Panel '{pname}': partial ylim {ylim!r} with null bound — using auto scale.")
+        raw_h = _parse_height(panel.get("height"), 2.0, pname)
         px_h = max(60, min(320, round(raw_h * 45)))
 
         # Check explicit heatmap metadata or very large multi-track panel
         is_explicit_hm = panel.get("x_mishadb_kind") == "heatmap" or str(panel.get("plot_type") or "").lower() == "heatmap"
         if is_explicit_hm:
-            src_list = panel.get("x_mishadb_source_tracks") or raw_panel_tracks
+            has_src_tracks = isinstance(panel.get("x_mishadb_source_tracks"), list) and len(panel["x_mishadb_source_tracks"]) > 0
+            src_list = panel["x_mishadb_source_tracks"] if has_src_tracks else raw_panel_tracks
             valid_hm = [
                 str(x) for x in src_list
                 if isinstance(x, str) and (x in db_tracks or x in vt_defs)
             ]
             if valid_hm:
+                hm_func = str(panel.get("x_mishadb_hm_func") or "auto")
+                hm_sshift = int(panel.get("x_mishadb_hm_sshift") or 0)
+                hm_eshift = int(panel.get("x_mishadb_hm_eshift") or 0)
+                hm_nan_zero = bool(panel.get("x_mishadb_hm_nan_as_zero", False))
+                hm_iter_raw = panel.get("x_mishadb_hm_iterator")
+                hm_binsize = _parse_positive_int(hm_iter_raw) if hm_iter_raw is not None else panel_binsize
+                if hm_binsize is None:
+                    hm_binsize = panel_binsize
+                # Fallback: recover func/shifts/nanAsZero from generated hm_* vtracks if metadata absent
+                if has_src_tracks:
+                    ref_vts = [
+                        str(x) for x in raw_panel_tracks
+                        if isinstance(x, str) and x in vt_defs and x not in valid_hm and x.startswith("hm_")
+                    ]
+                    if ref_vts:
+                        hm_generated_vts.update(ref_vts)
+                        if "x_mishadb_hm_func" not in panel:
+                            first_vt = vt_defs[ref_vts[0]]
+                            hm_func = str(first_vt.get("func") or hm_func)
+                            hm_sshift = int(first_vt.get("sshift") or 0)
+                            hm_eshift = int(first_vt.get("eshift") or 0)
+                            if ref_vts[0] in vt_expressions and "np.isnan(" in vt_expressions[ref_vts[0]]:
+                                hm_nan_zero = True
                 hm_transform = str(panel.get("x_mishadb_transform") or ("zscore" if panel_z else ("log2" if panel_log else "none")))
                 out_tracks.append(
                     {
                         "kind": "heatmap",
                         "label": str(panel.get("y_title") or pname),
                         "tracks": valid_hm,
-                        "binsize": default_binsize,
-                        "func": "auto",
+                        "binsize": hm_binsize,
+                        "func": hm_func,
                         "colormap": str(panel.get("x_mishadb_colormap") or "viridis"),
                         "scaleMode": "fixed" if has_ylim else str(panel.get("x_mishadb_scale") or "p98"),
                         "yMin": y_min,
                         "yMax": y_max,
                         "transform": hm_transform,
-                        "nanAsZero": False,
-                        "sshift": 0,
-                        "eshift": 0,
+                        "nanAsZero": hm_nan_zero,
+                        "sshift": hm_sshift,
+                        "eshift": hm_eshift,
                         "showLabels": len(valid_hm) <= 24,
                         "height": max(80, min(360, round(raw_h * 42))),
                         "color": "#38bdf8",
@@ -938,26 +1193,37 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 in_expr = entry.get("expr") or entry.get("expression")
                 in_name = str(entry.get("name") or in_expr or "expr")
                 if in_expr:
+                    exp_py = r_expr_to_py(str(in_expr))
+                    if pure_vt_exprs:
+                        exp_py = _expand_expr_refs(exp_py, None, ())
                     resolved_items.append(
-                        {"mode": "expr", "name": in_name, "expr": r_expr_to_py(str(in_expr))}
+                        {"mode": "expr", "name": in_name, "expr": exp_py}
                     )
-                elif entry.get("src") and str(entry["src"]) in db_tracks:
-                    resolved_items.append(
-                        {
-                            "mode": "track",
-                            "name": str(entry["src"]),
-                            "label": str(entry.get("name") or entry["src"]),
-                            "func": str(entry.get("func") or "avg"),
-                            "sshift": int(entry.get("sshift") or 0),
-                            "eshift": int(entry.get("eshift") or 0),
-                        }
-                    )
+                elif entry.get("src"):
+                    src_s = str(entry["src"])
+                    if src_s in db_tracks:
+                        resolved_items.append(
+                            {
+                                "mode": "track",
+                                "name": src_s,
+                                "label": str(entry.get("name") or src_s),
+                                "func": str(entry.get("func") or "avg"),
+                                "sshift": int(entry.get("sshift") or 0),
+                                "eshift": int(entry.get("eshift") or 0),
+                            }
+                        )
+                    else:
+                        warnings.append(f"Panel '{pname}': inline track '{src_s}' not found in DB — skipped.")
+                else:
+                    warnings.append(f"Panel '{pname}': skipped unrecognized inline track entry.")
                 continue
 
             tname = str(entry).strip()
             if tname in vt_expressions:
+                used_non_hm_vts.add(tname)
                 resolved_items.append({"mode": "expr", "name": tname, "expr": vt_expressions[tname]})
             elif tname in vt_defs:
+                used_non_hm_vts.add(tname)
                 # If a vtrack wraps a plain DB track without extra params, we can either plot as expr (vtrack name)
                 # or as a native track row; using expr keeps the exact vtrack name & sshift/eshift!
                 resolved_items.append({"mode": "expr", "name": tname, "expr": tname})
@@ -980,7 +1246,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     "kind": "heatmap",
                     "label": str(panel.get("y_title") or pname),
                     "tracks": hm_names,
-                    "binsize": default_binsize,
+                    "binsize": panel_binsize,
                     "func": "auto",
                     "colormap": "viridis",
                     "scaleMode": "fixed" if has_ylim else "p98",
@@ -1004,8 +1270,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             group_cursor += 1
 
         per_track_h = max(62, min(140, round(px_h / max(1, min(len(resolved_items), 3)))))
+        single_item = len(resolved_items) == 1
         for it in resolved_items:
-            col = resolve_color(it["name"], panel, color_idx)
+            col = resolve_color(it["name"], panel, color_idx, single_item)
             color_idx += 1
             vt_sw, vt_log, vt_z = parse_transforms(vt_transforms.get(it["name"]) or [])
             eff_smooth = vt_sw or panel_smooth
@@ -1016,8 +1283,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 tr_obj: dict[str, Any] = {
                     "kind": "track",
                     "track": it["name"],
-                    "label": str(panel.get("y_title")) if len(resolved_items) == 1 and panel.get("y_title") else it.get("label", it["name"]),
-                    "binsize": default_binsize,
+                    "label": str(panel.get("y_title")) if single_item and panel.get("y_title") else it.get("label", it["name"]),
+                    "binsize": panel_binsize,
                     "func": it.get("func") or "avg",
                     "style": style,
                     "color": col,
@@ -1037,8 +1304,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 tr_obj = {
                     "kind": "expr",
                     "expr": it["expr"],
-                    "label": str(panel.get("y_title")) if len(resolved_items) == 1 and panel.get("y_title") else it["name"],
-                    "binsize": default_binsize,
+                    "label": str(panel.get("y_title")) if single_item and panel.get("y_title") else it["name"],
+                    "binsize": panel_binsize,
                     "func": "expr",
                     "style": style,
                     "color": col,
@@ -1055,6 +1322,22 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     "eshift": 0,
                 }
             out_tracks.append(tr_obj)
+
+    if hm_generated_vts:
+        # Drop synthetic hm_* vtracks exported strictly for R heatmap panels if unused elsewhere.
+        orphan_hm = set()
+        for cand in hm_generated_vts:
+            if cand in used_non_hm_vts:
+                continue
+            cand_pat = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(cand)}(?![A-Za-z0-9_.])")
+            referenced_in_expr = any(
+                tr.get("kind") == "expr" and cand_pat.search(str(tr.get("expr") or ""))
+                for tr in out_tracks
+            )
+            if not referenced_in_expr:
+                orphan_hm.add(cand)
+        if orphan_hm:
+            session_vtracks = [vt for vt in session_vtracks if vt["name"] not in orphan_hm]
 
     if raw.get("vlines"):
         warnings.append(

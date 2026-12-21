@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import re
 import sys
 import threading
 import time
@@ -17,10 +19,105 @@ from .models import (
     load_model_from_python_spec,
     parse_cli_alias_path,
 )
-from .server import DEFAULT_ALLOWED_HOSTS, create_app
+from .server import create_app
 from .yaml_interop import resolve_yaml_misha_root
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+WILDCARD_HOSTS = {"0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0"}
+# Production CLI launches do not accept FastAPI TestClient's synthetic "testserver" Host.
+CLI_DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"]
+_DEVICE_RE = re.compile(r"^(?:auto|cpu|mps|cuda(?::\d+)?)$")
+_VALID_AMPS = frozenset({"auto", "bf16", "fp16", "none"})
+
+
+def _unwrap_ipv6(host: str) -> str:
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        return raw[1:-1]
+    return raw
+
+
+def _validate_port(raw: str) -> int:
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid port '{raw}': must be an integer 1..65535.") from exc
+    if not (1 <= port <= 65535):
+        raise argparse.ArgumentTypeError(f"Invalid port {port}: must be between 1 and 65535.")
+    return port
+
+
+def _validate_device(raw: str) -> str:
+    dev = raw.strip().lower()
+    if not _DEVICE_RE.match(dev):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --device '{raw}': expected auto, cpu, mps, cuda, or cuda:<n>."
+        )
+    return dev
+
+
+def _validate_amp(raw: str) -> str:
+    amp = raw.strip().lower()
+    if amp not in _VALID_AMPS:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --amp '{raw}': expected one of auto, bf16, fp16, none."
+        )
+    return amp
+
+
+def _validate_batch_size(raw: str) -> int:
+    try:
+        bs = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid --model-batch-size '{raw}': must be 1..1024.") from exc
+    if not (1 <= bs <= 1024):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --model-batch-size {bs}: must be between 1 and 1024."
+        )
+    return bs
+
+
+def _validate_max_windows(raw: str) -> int:
+    try:
+        mw = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid --model-max-windows '{raw}': must be 1..4096.") from exc
+    if not (1 <= mw <= 4096):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --model-max-windows {mw}: must be between 1 and 4096."
+        )
+    return mw
+
+
+def _validate_allowed_host(pattern: str) -> str:
+    p = pattern.strip()
+    if not p or any(c.isspace() for c in p):
+        raise ValueError(f"Invalid --allowed-host '{pattern}': must not be empty or contain whitespace.")
+    if "/" in p or "?" in p or "#" in p or "@" in p:
+        raise ValueError(f"Invalid --allowed-host '{pattern}': pass a bare hostname or IP without scheme/path.")
+    if p.startswith("["):
+        if not p.endswith("]") or "*" in p:
+            raise ValueError(
+                f"Invalid --allowed-host '{pattern}': bracketed IPv6 literal must not include a port or wildcard."
+            )
+        try:
+            ipaddress.IPv6Address(p[1:-1])
+        except ValueError as exc:
+            raise ValueError(f"Invalid --allowed-host '{pattern}': malformed IPv6 literal.") from exc
+        return p
+    if ":" in p:
+        try:
+            ipaddress.IPv6Address(p)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid --allowed-host '{pattern}': do not include ':port' (TrustedHostMiddleware matches host only)."
+            ) from exc
+        return p
+    if "*" in p[1:] or (p.startswith("*") and p != "*" and not p.startswith("*.")):
+        raise ValueError(
+            f"Invalid --allowed-host '{pattern}': wildcard must be '*' or a leading '*.example.com' prefix."
+        )
+    return p
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -57,7 +154,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--port",
-        type=int,
+        type=_validate_port,
         default=8765,
         help="Bind port (default: 8765)",
     )
@@ -131,27 +228,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ml_grp.add_argument(
         "--allow-unsafe-pickle",
         action="store_true",
-        help="Allow loading legacy pickled Cherimoya 0.2.0 .torch checkpoints",
+        help=(
+            "Allow loading legacy pickled Cherimoya 0.2.0 .torch checkpoints passed via "
+            "--cherimoya at CLI startup (not inherited by runtime HTTP loads)"
+        ),
     )
     ml_grp.add_argument(
         "--device",
+        type=_validate_device,
         default="auto",
-        help="Torch device for ML models: auto (cuda -> mps -> cpu), cuda, mps, or cpu",
+        help="Torch device for ML models: auto (cuda -> mps -> cpu), cuda, cuda:<n>, mps, or cpu",
     )
     ml_grp.add_argument(
         "--amp",
+        type=_validate_amp,
         default="auto",
         help="AMP precision on CUDA: auto (bf16/fp16), bf16, fp16, or none",
     )
     ml_grp.add_argument(
         "--model-batch-size",
-        type=int,
+        type=_validate_batch_size,
         default=DEFAULT_MODEL_BATCH_SIZE,
         help=f"Batch size for live browser inference (default: {DEFAULT_MODEL_BATCH_SIZE})",
     )
     ml_grp.add_argument(
         "--model-max-windows",
-        type=int,
+        type=_validate_max_windows,
         default=DEFAULT_MAX_MODEL_WINDOWS,
         help=f"Max model windows per viewport query before prompting to zoom in (default: {DEFAULT_MAX_MODEL_WINDOWS})",
     )
@@ -180,7 +282,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--frags-root",
         default=None,
         metavar="DIR",
-        help="Allowlisted root directory for loading .frags.npz files from the UI (defaults to --models-root)",
+        help=(
+            "Allowlisted root directory for loading .frags.npz files from the UI "
+            "(defaults to --models-root; --allow-model-load also enables runtime fragment loading)"
+        ),
     )
 
     db_grp = parser.add_argument_group("Runtime DB switching & dataset mounting")
@@ -214,30 +319,42 @@ def main(argv: list[str] | None = None) -> None:
         raw_db = "db"
 
     db_path = Path(raw_db).expanduser().resolve()
-    if not db_path.exists():
-        print(f"Error: Misha DB directory not found: {db_path}", file=sys.stderr)
+    if not db_path.is_dir():
+        print(f"Error: Misha DB directory not found or not a directory: {db_path}", file=sys.stderr)
         sys.exit(1)
 
-    allowed_hosts = DEFAULT_ALLOWED_HOSTS + list(args.allowed_host)
-    if args.host not in LOOPBACK_HOSTS:
+    validated_extra_hosts: list[str] = []
+    for raw_allowed in args.allowed_host:
+        try:
+            validated_extra_hosts.append(_validate_allowed_host(raw_allowed))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    raw_host = args.host.strip()
+    bare_host = _unwrap_ipv6(raw_host)
+    is_loopback = bare_host.lower() in LOOPBACK_HOSTS
+    is_wildcard = bare_host.lower() in WILDCARD_HOSTS
+
+    allowed_hosts = CLI_DEFAULT_ALLOWED_HOSTS + validated_extra_hosts
+    if not is_loopback:
         print(
-            f"WARNING: binding to {args.host} exposes this browser, and read access to every "
+            f"WARNING: binding to {raw_host} exposes this browser, and read access to every "
             "track in the DB, to other machines on the network. There is no authentication.",
             file=sys.stderr,
         )
-        if args.host in ("0.0.0.0", "::"):
-            if not args.allowed_host:
+        if is_wildcard:
+            if not validated_extra_hosts:
                 print(
                     "WARNING: no --allowed-host given; requests are only accepted with a localhost "
                     "Host header. Pass --allowed-host <name-or-ip> (or '*') for remote access.",
                     file=sys.stderr,
                 )
         else:
-            allowed_hosts.append(args.host)
-            if ":" in args.host and not args.host.startswith("["):
-                allowed_hosts.append(f"[{args.host}]")
+            allowed_hosts.append(bare_host)
+            if ":" in bare_host:
+                allowed_hosts.append(f"[{bare_host}]")
 
-    is_loopback = args.host in LOOPBACK_HOSTS
     allow_runtime_model_load = (
         is_loopback
         or bool(args.allow_model_load)
@@ -261,6 +378,25 @@ def main(argv: list[str] | None = None) -> None:
             "any Misha DB readable on disk.",
             file=sys.stderr,
         )
+    if not is_loopback and args.allow_model_load and not args.models_root:
+        print(
+            "WARNING: --allow-model-load without --models-root allows loading ML checkpoints "
+            "from any path readable on disk.",
+            file=sys.stderr,
+        )
+    if not is_loopback and args.allow_model_load and not args.frags_root and not args.models_root:
+        print(
+            "WARNING: --allow-model-load without --frags-root (or --models-root) also allows "
+            "loading .frags.npz fragment stores from any path readable on disk.",
+            file=sys.stderr,
+        )
+    if not is_loopback and args.allow_unsafe_pickle:
+        print(
+            "WARNING: --allow-unsafe-pickle enables arbitrary pickle deserialization for "
+            "--cherimoya checkpoints loaded at CLI startup (scoped to CLI startup only; "
+            "runtime HTTP /api/models/load requests remain blocked from unsafe pickle).",
+            file=sys.stderr,
+        )
 
     initial_model_specs: list[dict] = []
     rc_avg = not bool(args.no_rc_average)
@@ -276,13 +412,27 @@ def main(argv: list[str] | None = None) -> None:
     for raw_spec in args.cherimoya:
         alias, path_str = parse_cli_alias_path(raw_spec)
         initial_model_specs.append(
-            {"adapter": "cherimoya", "path": path_str, "alias": alias, "rc_average": rc_avg}
+            {
+                "adapter": "cherimoya",
+                "path": path_str,
+                "alias": alias,
+                "rc_average": rc_avg,
+                "allow_unsafe_pickle": bool(args.allow_unsafe_pickle),
+            }
         )
 
     initial_models: dict = {}
-    for loader_spec in args.model_loader:
+    for idx, loader_spec in enumerate(args.model_loader, start=1):
         alias, obj = load_model_from_python_spec(loader_spec)
-        initial_models[alias or f"model_{len(initial_models) + 1}"] = obj
+        resolved_alias = alias or f"model_{idx}"
+        if resolved_alias in initial_models:
+            print(
+                f"Error: duplicate --model-loader alias '{resolved_alias}'. "
+                "Provide a unique ALIAS=FILE_OR_MOD:FN for each loader.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        initial_models[resolved_alias] = obj
 
     initial_frag_stores: list[tuple[str | None, str]] = []
     for raw_spec in args.frags:
@@ -315,7 +465,8 @@ def main(argv: list[str] | None = None) -> None:
         default_model_batch_size=args.model_batch_size,
         default_model_device=args.device,
         default_model_amp=args.amp,
-        allow_unsafe_pickle=args.allow_unsafe_pickle,
+        # Never inherit CLI --allow-unsafe-pickle into runtime HTTP /api/models/load calls.
+        allow_unsafe_pickle=False,
         initial_models=initial_models or None,
         initial_model_specs=initial_model_specs or None,
         frags_root=args.frags_root,
@@ -324,7 +475,7 @@ def main(argv: list[str] | None = None) -> None:
         db_root=db_root,
     )
     # A wildcard bind address is not a usable Host header; open the loopback URL instead.
-    open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    open_host = "127.0.0.1" if is_wildcard else bare_host
     if ":" in open_host:  # IPv6 literal
         open_host = f"[{open_host}]"
     url = f"http://{open_host}:{args.port}"
@@ -336,7 +487,7 @@ def main(argv: list[str] | None = None) -> None:
             webbrowser.open(url)
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=bare_host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":

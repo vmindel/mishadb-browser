@@ -9,7 +9,7 @@ description = "IGV-style genome browser backed directly by a connected pymisha t
 requires-python = ">=3.10"
 dependencies = [
     "pymisha>=0.31.0",
-    "fastapi>=0.110.0",
+    "fastapi>=0.115.0",
     "uvicorn>=0.27.0",
     "pydantic>=2.0.0",
     "numpy>=1.20.0",

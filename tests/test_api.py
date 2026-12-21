@@ -75,12 +75,24 @@ def test_cytobands(client):
 
 
 def test_sequence(client):
-    seq = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_671_450, "end": 3_671_550}).json()
+    r_seq = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_671_450, "end": 3_671_550})
+    assert r_seq.status_code == 200
+    seq = r_seq.json()
     assert seq["too_wide"] is False and len(seq["sequence"]) == 100
-    seq_10k = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_670_000, "end": 3_680_000}).json()
+    assert seq["start"] == 3_671_450 and seq["end"] == 3_671_550
+    assert set(seq["sequence"].upper()) <= {"A", "C", "G", "T", "N"}
+
+    r_10k = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_670_000, "end": 3_680_000})
+    assert r_10k.status_code == 200
+    seq_10k = r_10k.json()
     assert seq_10k["too_wide"] is False and len(seq_10k["sequence"]) == 10_000
-    seq_wide = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_600_000, "end": 3_700_000}).json()
+    assert set(seq_10k["sequence"].upper()) <= {"A", "C", "G", "T", "N"}
+
+    r_wide = client.get("/api/sequence", params={"chrom": "chr1", "start": 3_600_000, "end": 3_700_000})
+    assert r_wide.status_code == 200
+    seq_wide = r_wide.json()
     assert seq_wide["too_wide"] is True
+    assert not seq_wide.get("sequence")
 
 
 def test_gene_models(client):
@@ -106,7 +118,7 @@ def test_intervals(client):
 
 
 def test_signals_batched(client, dense_t, sparse_t):
-    res = _signals(
+    r = _signals(
         client,
         [
             {"id": "t_auto", "kind": "track", "track": dense_t, "binsize": "auto", "func": "avg"},
@@ -116,15 +128,25 @@ def test_signals_batched(client, dense_t, sparse_t):
             {"id": "t_nan0", "kind": "expr", "expr": dense_t, "binsize": 20, "nan_as_zero": True},
             {"id": "t_bad", "kind": "expr", "expr": "nonexistent_track_xyz + 1", "binsize": 20},
         ],
-    ).json()
+    )
+    assert r.status_code == 200, r.text
+    res = r.json()
     by_id = {t["id"]: t for t in res["tracks"]}
-    assert "error" not in by_id["t_auto"] and len(by_id["t_auto"]["values"]) > 0
-    assert "error" not in by_id["t_1bp"] and by_id["t_1bp"]["effective_binsize"] == 1
+    assert "error" not in by_id["t_auto"] and by_id["t_auto"]["mode"] == "binned"
+    assert by_id["t_auto"]["effective_binsize"] >= 1
+    assert len(by_id["t_auto"]["values"]) == len(by_id["t_auto"]["starts"]) == len(by_id["t_auto"]["ends"]) > 0
+    assert "error" not in by_id["t_1bp"] and by_id["t_1bp"]["mode"] == "binned"
+    assert by_id["t_1bp"]["effective_binsize"] == 1
     assert len(by_id["t_1bp"]["values"]) == 10_000
     assert "error" not in by_id["t_native"] and by_id["t_native"]["mode"] == "sparse_native"
+    n_pts = len(by_id["t_native"]["values"])
+    assert len(by_id["t_native"]["starts"]) == n_pts and len(by_id["t_native"]["ends"]) == n_pts
     assert "error" not in by_id["t_expr"] and by_id["t_expr"]["effective_binsize"] == 20
-    assert "error" not in by_id["t_nan0"] and None not in by_id["t_nan0"]["values"]
-    assert "error" in by_id["t_bad"]
+    assert len(by_id["t_expr"]["values"]) == 500
+    assert all(v is None or v >= 0.0 for v in by_id["t_expr"]["values"])
+    assert "error" not in by_id["t_nan0"] and len(by_id["t_nan0"]["values"]) == 500
+    assert None not in by_id["t_nan0"]["values"]
+    assert isinstance(by_id["t_bad"].get("error"), str) and len(by_id["t_bad"]["error"]) > 0
 
 
 def test_zoom_clamp(client, sparse_t):
@@ -179,8 +201,13 @@ def test_search(client):
 
 
 def test_quantile_and_screen(client, dense_t):
-    q_res = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.99, "chrom": "chr19"}).json()
+    import math
+
+    qr = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.99, "chrom": "chr19"})
+    assert qr.status_code == 200, qr.text
+    q_res = qr.json()
     assert q_res["percentile"] == 0.99 and q_res["value"] is not None
+    assert math.isfinite(float(q_res["value"]))
 
     r = client.post(
         "/api/screen",
@@ -188,9 +215,13 @@ def test_quantile_and_screen(client, dense_t):
     )
     assert r.status_code == 200, r.text
     data = r.json()
-    assert data["total"] > 0 and len(data["regions"]) > 0
+    assert data["total"] >= len(data["regions"]) > 0
+    assert len(data["regions"]) <= 50
     assert data["ranked"] is True
+    for reg in data["regions"]:
+        assert reg["chrom"] == "chr19" and reg["start"] < reg["end"]
     scores = [x["score"] for x in data["regions"] if x.get("score") is not None]
+    assert len(scores) == len(data["regions"])
     assert scores == sorted(scores, reverse=True)
 
 
@@ -200,6 +231,12 @@ def test_screen_uses_session_vtracks(client, dense_t):
     try:
         r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
         assert r.status_code == 200, r.text
+        data = r.json()
+        assert isinstance(data["regions"], list)
+        assert data["total"] >= len(data["regions"])
+        assert len(data["regions"]) <= 5
+        for reg in data["regions"]:
+            assert reg["chrom"] == "chr19" and reg["start"] < reg["end"]
     finally:
         client.delete("/api/vtracks/scr_vt")
     r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
@@ -303,11 +340,23 @@ def test_pssms(client):
 def test_native_fallback_vtracks_do_not_accumulate(client, sparse_t):
     import pymisha as pm
 
-    tracks = [{"id": f"uniq_{i}", "kind": "track", "track": sparse_t, "binsize": "native"} for i in range(3)]
-    for _ in range(2):
-        _signals(client, tracks, start=3_000_000, end=3_400_000)
-    leaked = [v for v in (pm.gvtrack_ls() or []) if str(v).startswith("_mb_fb_uniq")]
-    assert leaked == []
+    first_ids = [{"id": f"round1_{i}", "kind": "track", "track": sparse_t, "binsize": "native"} for i in range(3)]
+    second_ids = [{"id": f"round2_{i}", "kind": "track", "track": sparse_t, "binsize": "native"} for i in range(3)]
+    r1 = _signals(client, first_ids, start=3_000_000, end=3_400_000)
+    assert r1.status_code == 200, r1.text
+    for tr in r1.json()["tracks"]:
+        assert "error" not in tr
+    fb_after_1 = {v for v in (pm.gvtrack_ls() or []) if str(v).startswith("_mb_fb_")}
+
+    r2 = _signals(client, second_ids, start=3_000_000, end=3_400_000)
+    assert r2.status_code == 200, r2.text
+    for tr in r2.json()["tracks"]:
+        assert "error" not in tr
+    fb_after_2 = {v for v in (pm.gvtrack_ls() or []) if str(v).startswith("_mb_fb_")}
+
+    assert fb_after_1.issubset({"_mb_fb_0", "_mb_fb_1", "_mb_fb_2"})
+    assert fb_after_2 == fb_after_1
+    assert len(fb_after_2) <= 3
 
 
 def test_reload(client, meta):

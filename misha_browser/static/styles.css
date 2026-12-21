@@ -67,6 +67,7 @@ html, body, #app {
 
 /* Top Bar */
 .topbar {
+  position: relative;
   min-height: var(--topbar-h);
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
@@ -80,34 +81,16 @@ html, body, #app {
   z-index: 30;
 }
 
+.topbar:has(.menu-popover:not(.hidden), .bookmarks-popover:not(.hidden), #bookmarks-popover:not(.hidden), .search-dropdown:not(.hidden)) {
+  z-index: 250;
+}
+
 .topbar-left, .topbar-center, .topbar-right {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-
-@media (max-width: 1360px) {
-  .topbar {
-    padding: 5px 8px;
-    gap: 5px 6px;
-  }
-  .topbar-left, .topbar-center, .topbar-right {
-    gap: 4px;
-  }
-  .locus-input {
-    width: 175px;
-  }
-}
-
-@media (max-width: 1180px) {
-  .brand-name {
-    display: none;
-  }
-  .locus-input {
-    width: 150px;
-  }
 }
 
 .brand {
@@ -185,6 +168,7 @@ html, body, #app {
   top: 33px;
   left: 0;
   width: 340px;
+  max-width: calc(100vw - 16px);
   max-height: 320px;
   overflow-y: auto;
   background: var(--bg-elev);
@@ -192,6 +176,28 @@ html, body, #app {
   border-radius: 7px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   z-index: 100;
+}
+
+@media (max-width: 1360px) {
+  .topbar {
+    padding: 5px 8px;
+    gap: 5px 6px;
+  }
+  .topbar-left, .topbar-center, .topbar-right {
+    gap: 4px;
+  }
+  .locus-input {
+    width: 175px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .brand-name {
+    display: none;
+  }
+  .locus-input {
+    width: 150px;
+  }
 }
 
 .search-item {
@@ -305,11 +311,6 @@ html, body, #app {
   background: transparent;
 }
 
-.btn-danger {
-  color: var(--danger);
-  border-color: rgba(244, 63, 94, 0.35);
-}
-
 .icon-btn.starred {
   color: #facc15;
   border-color: rgba(250, 204, 21, 0.45);
@@ -339,6 +340,7 @@ html, body, #app {
   overflow: hidden;
   border-right: none;
   opacity: 0;
+  visibility: hidden;
 }
 
 .sidebar-header {
@@ -480,7 +482,9 @@ html, body, #app {
   opacity: 0;
 }
 
-.tree-folder-head:hover .tree-folder-add {
+.tree-folder-head:hover .tree-folder-add,
+.tree-folder-head:focus-within .tree-folder-add,
+.tree-folder-add:focus-visible {
   opacity: 1;
 }
 
@@ -921,6 +925,7 @@ html, body, #app {
   top: 34px;
   right: 0;
   width: 300px;
+  max-width: calc(100vw - 16px);
 }
 
 .popover-title {
@@ -1049,6 +1054,7 @@ html, body, #app {
 
 .modal-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -1346,6 +1352,7 @@ html, body, #app {
   top: 34px;
   right: 0;
   min-width: 225px;
+  max-width: calc(100vw - 16px);
   padding: 5px;
 }
 
@@ -1575,6 +1582,19 @@ html, body, #app {
 
 .hidden {
   display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* ML Models & In-Silico Perturbation UI */
@@ -2172,6 +2192,64 @@ html, body, #app {
   background: rgba(34, 197, 94, 0.14);
 }
 
+[data-theme="light"] .form-error:not(.is-note) {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #b91c1c;
+}
+
+[data-theme="light"] .pill-sparse {
+  background: rgba(126, 34, 206, 0.12);
+  color: #7e22ce;
+}
+
+[data-theme="light"] .pill-dense {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+}
+
+[data-theme="light"] .pill-gene {
+  background: rgba(21, 128, 61, 0.12);
+  color: #15803d;
+}
+
+[data-theme="light"] .pill-iv {
+  background: rgba(180, 83, 9, 0.12);
+  color: #b45309;
+}
+
+[data-theme="light"] .ml-pill.cuda {
+  background: rgba(21, 128, 61, 0.12);
+  color: #15803d;
+}
+
+[data-theme="light"] .ml-pill.mps {
+  background: rgba(126, 34, 206, 0.12);
+  color: #7e22ce;
+}
+
+[data-theme="light"] .ml-pill.edit {
+  background: rgba(126, 34, 206, 0.14);
+  color: #7e22ce;
+}
+
+[data-theme="light"] .mini-badge.ml-pending {
+  background: rgba(126, 34, 206, 0.12);
+  color: #7e22ce;
+  border-color: rgba(126, 34, 206, 0.35);
+}
+
+[data-theme="light"] .mini-badge.frag-badge {
+  background: rgba(185, 28, 28, 0.10);
+  color: #b91c1c;
+  border-color: rgba(69, 117, 180, 0.45);
+}
+
+[data-theme="light"] .color-dot,
+[data-theme="light"] .hm-swatch {
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
 [data-theme="light"] .ml-pill.edit-count,
 [data-theme="light"] .ed-existing-hint {
   color: #0369a1;
@@ -2188,6 +2266,18 @@ html, body, #app {
 
 [data-theme="light"] .ml-pill.edit-op {
   background: rgba(126, 34, 206, 0.12);
+}
+
+@media (max-width: 600px) {
+  .vt-mode-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .form-grid-3 {
+    grid-template-columns: 1fr;
+  }
+  .hm-picker-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .db-toast {

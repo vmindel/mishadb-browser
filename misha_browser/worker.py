@@ -59,6 +59,12 @@ def warm(db_path: str, datasets: list[str], catalog_version: int) -> bool:
 def _ensure_db(db_path: str, datasets: list[str], catalog_version: int) -> None:
     ds_tuple = tuple(datasets)
     if _STATE["root"] != db_path or _STATE.get("datasets") != ds_tuple:
+        # Invalidate state before mutating pymisha globals so any partial failure
+        # forces a full clean reconnect on the next call.
+        _STATE["root"] = None
+        _STATE["datasets"] = None
+        _STATE["catalog_version"] = None
+        _STATE["vtracks"] = {}
         pm.CONFIG["multitasking"] = False
         pm.CONFIG["max_data_size"] = 50_000_000
         pm.gsetroot(db_path)
@@ -69,6 +75,7 @@ def _ensure_db(db_path: str, datasets: list[str], catalog_version: int) -> None:
         _STATE["catalog_version"] = catalog_version
         _STATE["vtracks"] = {}
     elif _STATE["catalog_version"] != catalog_version:
+        _STATE["catalog_version"] = None
         pm.gdb_reload()
         _STATE["catalog_version"] = catalog_version
 
@@ -130,6 +137,7 @@ def run_screen(
         _ensure_db(ctx["db_path"], ctx["datasets"], ctx["catalog_version"])
         _sync_vtracks(ctx["vtracks"])
 
+    max_regions = max(1, int(max_regions))
     peaks = pm.gscreen(expr, intervals=_scope(chrom, chrom_len), iterator=iterator)
     if peaks is None or len(peaks) == 0:
         return {"total": 0, "regions": [], "ranked": False, "rank_note": None}

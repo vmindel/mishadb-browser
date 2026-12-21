@@ -13,11 +13,17 @@ import pymisha as pm
 import pytest
 
 from misha_browser.cli import parse_args
-from misha_browser.fragments import _dedup_points
+from misha_browser.fragments import (
+    _bin_2d_grid,
+    _build_chrom_alias_map,
+    _dedup_points,
+    discover_fragment_files,
+    infer_fragment_alias,
+    query_fragment_window,
+    validate_fragment_path,
+)
 from misha_browser.server import create_app
 from misha_browser.yaml_interop import export_misha_browser_yaml
-
-pv = pytest.importorskip("pyvplot")
 
 
 def _build_frag_db(db_dir: Path) -> Path:
@@ -32,6 +38,7 @@ def _build_frag_db(db_dir: Path) -> Path:
 
 
 def _build_sample_store(out_path: Path, chrom: str = "chr1") -> Path:
+    pv = pytest.importorskip("pyvplot")
     # 5 synthetic fragments:
     #  - two identical 100 bp fragments at [1000, 1100) (tests deduplication count c=2)
     #  - one 50 bp fragment at [1020, 1070)
@@ -93,6 +100,7 @@ async def _req(
 
 
 def test_fragment_store_scatter_density_and_chrom_alias(tmp_path: Path):
+    pytest.importorskip("pyvplot")
     db_dir = _build_frag_db(tmp_path / "db")
     # Save store with bare chrom "1" to verify chrom normalization against DB "chr1"
     npz_path = _build_sample_store(tmp_path / "sample.frags.npz", chrom="1")
@@ -159,6 +167,7 @@ def test_fragment_store_scatter_density_and_chrom_alias(tmp_path: Path):
 
 
 def test_fragment_discover_load_unload_security_cli_and_yaml(tmp_path: Path):
+    pytest.importorskip("pyvplot")
     db_dir = _build_frag_db(tmp_path / "db")
     frags_dir = tmp_path / "frags_root"
     frags_dir.mkdir()
@@ -214,6 +223,7 @@ def test_fragment_discover_load_unload_security_cli_and_yaml(tmp_path: Path):
 
 
 def test_fragment_policy_isolation_discovery_pillar_subsample_and_empty_density(tmp_path: Path):
+    pytest.importorskip("pyvplot")
     db_dir = _build_frag_db(tmp_path / "db")
     frags_dir = tmp_path / "frags_only"
     frags_dir.mkdir()
@@ -293,3 +303,139 @@ def test_fragment_policy_isolation_discovery_pillar_subsample_and_empty_density(
     pts = set(zip(series["x"], series["y"], series["c"]))
     for px in pillar_coords:
         assert (px, 80, 25) in pts
+
+
+def test_fragment_pure_path_helpers_and_symlink_escape(tmp_path: Path):
+    root = tmp_path / "frags_root"
+    root.mkdir()
+    outside = tmp_path / "outside.frags.npz"
+    outside.write_bytes(b"fake")
+    inside = root / "sample_A.frags.npz"
+    inside.write_bytes(b"fake")
+    generic = root / "weights.npz"
+    generic.write_bytes(b"fake")
+    escape_link = root / "escape.frags.npz"
+    escape_link.symlink_to(outside)
+
+    # Alias inference and chrom map
+    assert infer_fragment_alias(inside) == "sample_A"
+    assert infer_fragment_alias(inside, "custom-1") == "custom_1"
+    cmap = _build_chrom_alias_map(["1", "chr2", "MT"])
+    assert cmap["chr1"] == "1"
+    assert cmap["2"] == "chr2"
+    assert cmap["chrmt"] == "MT"
+
+    # Discovery skips generic .npz and symlink escapes outside frags_root
+    found = discover_fragment_files(root, frags_root=root)
+    assert [f["name"] for f in found] == ["sample_A.frags.npz"]
+
+    # Validation enforces frags_root including symlinks
+    assert validate_fragment_path(str(inside), allow_runtime_load=True, frags_root=str(root)) == inside.resolve()
+    with pytest.raises(PermissionError):
+        validate_fragment_path(str(outside), allow_runtime_load=True, frags_root=str(root))
+    with pytest.raises(PermissionError):
+        validate_fragment_path(str(escape_link), allow_runtime_load=True, frags_root=str(root))
+    with pytest.raises(PermissionError):
+        validate_fragment_path(str(inside), allow_runtime_load=False, frags_root=str(root))
+
+
+def test_fragment_pure_numpy_clamping_dedup_and_chunked_density_parity():
+    # H9: y=70000 must not overflow into xb or wrap y
+    series, exceeded = _dedup_points(
+        np.array([1000.0, 1000.0, 1005.0], dtype=np.float64),
+        np.array([70000, 70000, 70005], dtype=np.int32),
+        1000,
+        1020,
+        x_step=1.0,
+        max_points=100,
+    )
+    assert exceeded is False
+    assert list(zip(series["x"], series["y"], series["c"])) == [
+        (1000, 70000, 2),
+        (1005, 70005, 1),
+    ]
+
+    # H9: query_fragment_window clamps min_len=70000 to <= 4999 cleanly
+    starts = np.array([100, 120, 150], dtype=np.int32)
+    ends = np.array([180, 220, 260], dtype=np.int32)
+    rec = {
+        "alias": "pure",
+        "starts": {"chr1": starts},
+        "ends": {"chr1": ends},
+        "chrom_aliases": {"chr1": "chr1"},
+    }
+    clamped = query_fragment_window(
+        rec,
+        "chr1",
+        0,
+        500,
+        feature="cuts",
+        min_len=70000,
+        max_len=100000,
+        render_mode="density",
+        width_px=400,
+    )
+    assert clamped["min_len"] == 4999
+    assert clamped["max_len"] == 5000
+    assert clamped["mode"] == "density"
+    assert clamped["n_fragments"] == 0
+
+    # H10: Chunked 2D binning (> 250_000 fragments) matches unchunked output bit-for-bit
+    rng = np.random.default_rng(7)
+    n = 260_000
+    s_big = np.sort(rng.integers(0, 100_000, size=n, dtype=np.int32))
+    l_big = rng.integers(30, 250, size=n, dtype=np.int32)
+    e_big = s_big + l_big
+    big_rec = {
+        "alias": "big",
+        "starts": {"chr1": s_big},
+        "ends": {"chr1": e_big},
+        "chrom_aliases": {"chr1": "chr1"},
+    }
+    q_start, q_end, lo_len, hi_len, width_px = 5_000, 95_000, 40, 220, 800
+    pos_bins = max(1, min(q_end - q_start, 600, max(200, width_px // 2)))
+    len_bins = max(1, min(hi_len - lo_len + 1, 70))
+    valid = (l_big >= lo_len) & (l_big <= hi_len)
+    sv = s_big[valid]
+    ev = e_big[valid]
+    lv = l_big[valid]
+    keep_l = (sv >= q_start) & (sv < q_end)
+    keep_r = (ev >= q_start) & (ev < q_end)
+    mid_p = (sv.astype(np.float64) + ev.astype(np.float64)) * 0.5
+    keep_m = (mid_p >= q_start) & (mid_p < q_end)
+
+    ref_l = _bin_2d_grid(sv[keep_l].astype(np.float64), lv[keep_l], q_start, q_end, lo_len, hi_len, pos_bins, len_bins)
+    ref_r = _bin_2d_grid(ev[keep_r].astype(np.float64), lv[keep_r], q_start, q_end, lo_len, hi_len, pos_bins, len_bins)
+    ref_m = _bin_2d_grid(mid_p[keep_m], lv[keep_m], q_start, q_end, lo_len, hi_len, pos_bins, len_bins)
+
+    res_cuts = query_fragment_window(
+        big_rec, "chr1", q_start, q_end, feature="cuts", min_len=lo_len, max_len=hi_len, render_mode="density", width_px=width_px
+    )
+    assert res_cuts["left_grid"] == ref_l.ravel().tolist()
+    assert res_cuts["right_grid"] == ref_r.ravel().tolist()
+    assert res_cuts["n_fragments"] == int(np.count_nonzero(keep_l | keep_r))
+
+    res_left = query_fragment_window(
+        big_rec, "chr1", q_start, q_end, feature="cuts_left", min_len=lo_len, max_len=hi_len, render_mode="density", width_px=width_px
+    )
+    assert res_left["left_grid"] == ref_l.ravel().tolist()
+    assert res_left["right_grid"] is None
+
+    res_right = query_fragment_window(
+        big_rec, "chr1", q_start, q_end, feature="cuts_right", min_len=lo_len, max_len=hi_len, render_mode="density", width_px=width_px
+    )
+    assert res_right["left_grid"] is None
+    assert res_right["right_grid"] == ref_r.ravel().tolist()
+
+    res_mid = query_fragment_window(
+        big_rec, "chr1", q_start, q_end, feature="midpoint", min_len=lo_len, max_len=hi_len, render_mode="density", width_px=width_px
+    )
+    assert res_mid["grid"] == ref_m.ravel().tolist()
+    assert res_mid["n_fragments"] == int(np.count_nonzero(keep_m))
+
+    # Empty chrom density returns consistent zero schema
+    res_empty = query_fragment_window(
+        rec, "chr9", 0, 500, feature="cuts", min_len=20, max_len=300, render_mode="density", width_px=400
+    )
+    assert res_empty["mode"] == "density"
+    assert res_empty["pos_bins"] == 0 and res_empty["len_bins"] == 0 and res_empty["n_fragments"] == 0

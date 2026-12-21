@@ -7,6 +7,7 @@ while remaining completely optional when ``torch`` or ``pymisha_nn`` is not inst
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -339,7 +340,7 @@ def max_span_for_windows(max_windows: int, out_span: int, stride: int) -> int:
     st = max(1, int(stride))
     os_bp = max(1, int(out_span))
     mw = max(1, int(max_windows))
-    return max(st, mw * st - os_bp)
+    return max(1, mw * st - os_bp)
 
 
 def inspect_cuthead_heads(runner: Any) -> list[dict[str, Any]]:
@@ -504,7 +505,7 @@ def build_model_record(
             "has_bank": bool(getattr(runner, "_has_bank", False)),
             "bank_size": int(getattr(runner, "_K", 0)),
             "requires_bias_center": bool(getattr(runner, "_requires_bias_center", False)),
-            "bias_center": getattr(runner, "fixed_bias_mean", bias_center),
+            "bias_center": getattr(runner, "fixed_bias_mean", getattr(runner, "_fixed_bias_mean", bias_center)),
             "bias_center_mode": str(
                 getattr(getattr(getattr(runner, "model", None), "mnase_bias", None), "center_mode", "unknown")
             ),
@@ -515,7 +516,7 @@ def build_model_record(
         extra_meta = {
             "track_idx": int(getattr(runner, "track_idx", 0 if track_idx is None else track_idx)),
             "group_idx": int(getattr(runner, "group_idx", 0 if group_idx is None else group_idx)),
-            "signal_groups": [int(x) for x in sgs] if sgs else None,
+            "signal_groups": [int(x) for x in sgs] if (sgs is not None and len(sgs) > 0) else None,
         }
     else:
         heads = inspect_generic_heads(runner)
@@ -650,13 +651,21 @@ def _patch_cuthead_v080_runner(runner: Any) -> Any:
             elif isinstance(base, (tuple, list)) and len(base) >= 7:
                 items = list(base)
                 changed = False
+                changed_idxs: list[int] = []
                 for idx in (0, 4, 5):
                     val = items[idx]
                     if val is not None and getattr(val, "ndim", 0) == 3:
                         items[idx] = val[:, ci]
                         changed = True
+                        changed_idxs.append(idx)
                 if changed:
-                    base = tuple(items)
+                    if hasattr(base, "_fields") and hasattr(base, "_replace"):
+                        fields = base._fields
+                        base = base._replace(**{fields[i]: items[i] for i in changed_idxs if i < len(fields)})
+                    elif isinstance(base, list):
+                        base = items
+                    else:
+                        base = tuple(items)
             return cls_from_base(self, x_t, base, heads)
 
         runner._forward_from_base = types.MethodType(_compat_from_base, runner)
@@ -665,10 +674,11 @@ def _patch_cuthead_v080_runner(runner: Any) -> Any:
     if callable(cls_dna_only):
 
         def _compat_dna_only(self: Any, x_t: Any, heads: Any) -> Any:
-            want_up = "u_P" in heads
+            head_list = list(heads)
+            want_up = "u_P" in head_list
             if not want_up or not hasattr(getattr(self.model, "local_heads", None), "dna_raw"):
-                return cls_dna_only(self, x_t, heads)
-            other_heads = [h for h in heads if h != "u_P"]
+                return cls_dna_only(self, x_t, head_list)
+            other_heads = [h for h in head_list if h != "u_P"]
             out = cls_dna_only(self, x_t, other_heads) if other_heads else {}
             import torch
 
@@ -678,14 +688,18 @@ def _patch_cuthead_v080_runner(runner: Any) -> Any:
                 u_p_all = raw_local[1]
                 local_len = int(u_p_all.shape[-1])
                 out_w = int(getattr(self, "out_window", 1000))
-                crop = max(0, (local_len - out_w) // 2)
+                if local_len < out_w:
+                    raise ValueError(
+                        f"local_heads.dna_raw() returned length {local_len} < out_window {out_w}."
+                    )
+                crop = (local_len - out_w) // 2
                 sl = slice(crop, crop + out_w)
                 if getattr(u_p_all, "ndim", 0) == 3:
                     u_p = u_p_all[:, int(self.cond), sl]
                 else:
                     u_p = u_p_all[:, sl]
                 out["u_P"] = u_p.detach().float()
-            return {h: out[h] for h in heads}
+            return {h: out[h] for h in head_list}
 
         runner._forward_dna_only = types.MethodType(_compat_dna_only, runner)
 
@@ -715,6 +729,9 @@ def load_cuthead_record(
     stride: int | None = None,
     pymisha_nn_dir: str | None = None,
     cuthead_pkg_dir: str | None = None,
+    allow_runtime_load: bool = True,
+    models_root: Path | None = None,
+    from_cli: bool = True,
 ) -> dict[str, Any]:
     """Load a CutHeadV4 checkpoint or single run directory via pymisha_nn."""
     pmnn = import_pymisha_nn(pymisha_nn_dir)
@@ -725,6 +742,14 @@ def load_cuthead_record(
 
     p = Path(path).expanduser().resolve()
     resolved_ckpt = pmnn.adapters._resolve_cuthead_checkpoint_path(str(p))
+    resolved_ckpt = str(
+        validate_checkpoint_path(
+            resolved_ckpt,
+            allow_runtime_load=allow_runtime_load,
+            models_root=models_root,
+            from_cli=from_cli,
+        )
+    )
     inferred_alias = alias
     if not inferred_alias:
         if p.is_dir():
@@ -855,11 +880,18 @@ def load_model_from_python_spec(spec: str) -> tuple[str | None, Any]:
         resolved = p.resolve()
         if not resolved.exists():
             raise FileNotFoundError(f"Model loader script not found: {resolved}")
-        spec_obj = importlib.util.spec_from_file_location(f"_mb_loader_{resolved.stem}", resolved)
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+        mod_name = f"_mb_loader_{sanitize_alias(resolved.stem)}_{digest}"
+        spec_obj = importlib.util.spec_from_file_location(mod_name, resolved)
         if spec_obj is None or spec_obj.loader is None:
             raise ImportError(f"Could not load Python module from {resolved}")
         mod = importlib.util.module_from_spec(spec_obj)
-        spec_obj.loader.exec_module(mod)
+        sys.modules[mod_name] = mod
+        try:
+            spec_obj.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            raise
         if alias is None:
             alias = sanitize_alias(resolved.stem)
     else:
@@ -870,7 +902,7 @@ def load_model_from_python_spec(spec: str) -> tuple[str | None, Any]:
     attr = getattr(mod, fn_name, None)
     if attr is None:
         raise AttributeError(f"Model loader '{mod_part}' has no attribute '{fn_name}'.")
-    obj = attr() if callable(attr) and not hasattr(attr, "score") else attr
+    obj = attr() if (inspect.isclass(attr) or (callable(attr) and not hasattr(attr, "score"))) else attr
     missing = [a for a in ("seq_len", "bin_size", "track_names", "score") if not hasattr(obj, a)]
     if missing:
         raise ValueError(
@@ -948,6 +980,10 @@ def build_sequence_edit(
             raise ValueError(f"Edit #{i + 1} start ({start}) is outside {chrom} [0, {chrom_len}].")
 
         if op == "insert":
+            if anchor is None and start == chrom_len:
+                raise ValueError(
+                    f"Insert edit #{i + 1} at chromosome end ({chrom_len}) has zero overwrite span with anchor=None."
+                )
             seq = re.sub(r"\s+", "", str(raw.get("seq") or "")).upper()
             if not seq or not _DNA_RE.match(seq):
                 raise ValueError(f"Insert edit #{i + 1} requires a non-empty DNA sequence (A/C/G/T/N).")
@@ -969,7 +1005,7 @@ def build_sequence_edit(
                 "seq": seq,
                 "ref_seq": ref_preview,
                 "alt_seq": alt_preview[:200],
-                "length_delta": len(seq),
+                "length_delta": 0 if anchor is None else len(seq),
             }
         else:
             raw_end = raw.get("end")
@@ -1004,7 +1040,7 @@ def build_sequence_edit(
                     "end": end,
                     "ref_seq": ref_seq[:200],
                     "alt_seq": "",
-                    "length_delta": -span,
+                    "length_delta": 0 if anchor is None else -span,
                 }
             elif op == "revcomp":
                 part = pm.gseq_edit_revcomp(iv)
@@ -1062,7 +1098,7 @@ def build_sequence_edit(
                     "seq": seq,
                     "ref_seq": ref_seq[:200],
                     "alt_seq": seq[:200],
-                    "length_delta": len(seq) - span,
+                    "length_delta": 0 if anchor is None else (len(seq) - span),
                 }
 
         # Check non-overlap on same chromosome (matches pymisha's edit rule).
@@ -1119,15 +1155,20 @@ def serialize_sequence_edit(rec: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _find_predict_2d_fn(runner: Any) -> Any:
+def _resolve_predict_2d_fn(runner: Any) -> tuple[Any, bool]:
+    """Return ``(predict_2d_vplot_fn, is_raw_model)``."""
     fn = getattr(runner, "predict_2d_vplot", None)
     if callable(fn):
-        return fn
+        return fn, False
     inner = getattr(runner, "model", None)
     fn2 = getattr(inner, "predict_2d_vplot", None)
     if callable(fn2):
-        return fn2
-    return None
+        return fn2, True
+    return None, False
+
+
+def _find_predict_2d_fn(runner: Any) -> Any:
+    return _resolve_predict_2d_fn(runner)[0]
 
 
 def inspect_model_2d_geometry(runner: Any) -> dict[str, Any]:
@@ -1359,7 +1400,7 @@ def run_predict_2d_vplot(
     ``(B, n_len_bins, out_window)`` (float32).
     """
     runner = rec["runner"]
-    pred_fn = _find_predict_2d_fn(runner)
+    pred_fn, is_raw_model = _resolve_predict_2d_fn(runner)
     if pred_fn is None:
         raise ValueError(f"Model '{rec['alias']}' does not support 2D fragment predictions (predict_2d_vplot).")
 
@@ -1370,25 +1411,31 @@ def run_predict_2d_vplot(
         )
 
     params = inspect.signature(pred_fn).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if bias_free and "bias_free" not in params and not has_var_kw:
+        raise ValueError("Loaded model's predict_2d_vplot does not support bias_free=True.")
+
     kwargs: dict[str, Any] = {}
-    if "cond" in params:
+    if "cond" in params or has_var_kw:
         kwargs["cond"] = int(rec.get("cond", 0))
     elif "c" in params:
         kwargs["c"] = int(rec.get("cond", 0))
-    if "rc_average" in params:
+    if "rc_average" in params or has_var_kw:
         kwargs["rc_average"] = bool(rec.get("rc_average", True))
-    if "bias_free" in params:
+    if "bias_free" in params or has_var_kw:
         kwargs["bias_free"] = bool(bias_free)
-    if "scale" in params:
+    if "scale" in params or has_var_kw:
         kwargs["scale"] = "prob" if str(scale).lower() == "prob" else "expected"
-    if "include_midpoints" in params:
+    if "include_midpoints" in params or has_var_kw:
         kwargs["include_midpoints"] = bool(include_midpoints)
     if "reduce" in params:
         kwargs["reduce"] = "none"
-    if "batch_size" in params:
+    if "batch_size" in params or has_var_kw:
         kwargs["batch_size"] = max(1, int(rec.get("batch_size", DEFAULT_MODEL_BATCH_SIZE)))
 
     fixed_bm = getattr(runner, "_fixed_bias_mean", None)
+    if (not bias_free) and (fixed_bm is not None) and ("fixed_bias_mean" in params or has_var_kw):
+        kwargs["fixed_bias_mean"] = float(fixed_bm)
     inner = getattr(runner, "model", None)
     bias_mod = getattr(inner, "mnase_bias", None)
     patch_bias = (
@@ -1415,7 +1462,31 @@ def run_predict_2d_vplot(
     prev_fp = getattr(runner, "n_forward_passes", None)
     prev_ws = getattr(runner, "n_windows_scored", None)
     try:
-        res = pred_fn(x_ohe, **kwargs)
+        use_torch_wrap = False
+        torch_mod: Any = None
+        if is_raw_model and inner is not None:
+            try:
+                import torch as _torch
+
+                if isinstance(inner, _torch.nn.Module):
+                    use_torch_wrap = True
+                    torch_mod = _torch
+            except Exception:
+                use_torch_wrap = False
+        if use_torch_wrap and torch_mod is not None:
+            import contextlib
+
+            dev = getattr(runner, "device", None)
+            if dev is None:
+                first_param = next(inner.parameters(), None)
+                dev = first_param.device if first_param is not None else "cpu"
+            x_in: Any = torch_mod.as_tensor(x_ohe, dtype=torch_mod.float32, device=dev) if isinstance(x_ohe, np.ndarray) else x_ohe
+            ac_fn = getattr(runner, "_autocast_ctx", None)
+            ac_ctx = ac_fn() if callable(ac_fn) else contextlib.nullcontext()
+            with torch_mod.inference_mode(), ac_ctx:
+                res = pred_fn(x_in, **kwargs)
+        else:
+            res = pred_fn(x_ohe, **kwargs)
     finally:
         if patch_bias:
             if had_own_fwd:
@@ -1426,6 +1497,11 @@ def run_predict_2d_vplot(
         raise RuntimeError(f"predict_2d_vplot on '{rec['alias']}' did not return 'left'/'right' arrays.")
 
     def _norm_3d(arr: Any) -> np.ndarray:
+        if hasattr(arr, "detach") and hasattr(arr, "cpu") and hasattr(arr, "numpy"):
+            t = arr.detach()
+            if hasattr(t, "float") and "bfloat16" in str(getattr(t, "dtype", "")):
+                t = t.float()
+            arr = t.cpu().numpy()
         a = np.asarray(arr, dtype=np.float32)
         if a.ndim == 2:
             a = a[None, :, :]
@@ -1458,27 +1534,20 @@ def resample_2d_vplot_grid(
     pos_bins: int,
     len_bins: int,
 ) -> np.ndarray:
-    """Resample a stitched ``(n_model_len, span)`` 2D map into ``(len_bins, pos_bins)``.
+    """Resample a stitched ``(n_model_len, span)`` 2D map into ``(len_bins, min(pos_bins, span))``.
 
     Conserves total predicted signal within ``[min_len, max_len)`` via exact interval-overlap
-    projection on the length axis and bin-summing on the position axis.
+    projection on the length axis and bin-summing on the position axis. Non-finite entries in
+    inactive length bins never poison active bins via ``0.0 * NaN``.
     """
     n_mlen, span = grid.shape
     if span <= 0 or n_mlen <= 0:
         return np.zeros((len_bins, pos_bins), dtype=np.float32)
 
-    # 1. X axis: span -> pos_bins
-    if pos_bins >= span:
-        g_x = grid.astype(np.float32, copy=False)
-        eff_pos = span
-    else:
-        eff_pos = pos_bins
-        px = np.floor(np.arange(span, dtype=np.float64) * (eff_pos / float(span))).astype(np.int64)
-        px = np.clip(px, 0, eff_pos - 1)
-        g_x = np.zeros((n_mlen, eff_pos), dtype=np.float32)
-        np.add.at(g_x, (slice(None), px), grid)
+    eff_pos = span if pos_bins >= span else pos_bins
 
-    # 2. Y axis: exact overlap matrix W of shape (len_bins, n_mlen)
+    # 1. Y axis overlap matrix W of shape (len_bins, n_mlen); restrict to active source rows first
+    #    so IEEE-754 (0.0 * NaN == NaN) never poisons active bins and inactive rows are skipped.
     m0 = model_len_min + np.arange(n_mlen, dtype=np.float64) * float(model_len_step)
     m1 = m0 + float(model_len_step)
     d_edges = np.linspace(float(min_len), float(max_len), len_bins + 1, dtype=np.float64)
@@ -1486,4 +1555,24 @@ def resample_2d_vplot_grid(
     d1 = d_edges[1:, None]
     ov = np.maximum(0.0, np.minimum(m1[None, :], d1) - np.maximum(m0[None, :], d0))
     W = (ov / float(max(1, model_len_step))).astype(np.float32)
-    return W @ g_x
+    active = W.sum(axis=0) > 0
+    if not np.any(active):
+        return np.zeros((len_bins, eff_pos), dtype=np.float32)
+
+    grid_act = np.nan_to_num(
+        np.asarray(grid[active, :], dtype=np.float32),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    # 2. X axis: span -> eff_pos
+    if pos_bins >= span:
+        g_x = grid_act
+    else:
+        px = np.floor(np.arange(span, dtype=np.float64) * (eff_pos / float(span))).astype(np.int64)
+        px = np.clip(px, 0, eff_pos - 1)
+        g_x = np.zeros((grid_act.shape[0], eff_pos), dtype=np.float32)
+        np.add.at(g_x, (slice(None), px), grid_act)
+
+    return W[:, active] @ g_x

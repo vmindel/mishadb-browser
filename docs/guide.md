@@ -9,7 +9,7 @@ Every signal track exposes its own **bin size** and **aggregation function** dir
   - On **sparse tracks** (e.g., 1 bp ChEC-seq cuts): uses `iterator=<track_name>` to stream only the stored non-empty coordinates without scanning empty bins (up to 500 kb / 50,000 points).
   - On **dense tracks**: uses the track's stored `bin_size` (e.g., `20 bp`).
 - **Explicit bin sizes** (`1 bp` through `10 kb`, or `Custom...`): Locks the track to that resolution. If `span / binsize > 25,000`, the backend automatically clamps to a safe bin size and shows an amber badge (e.g., `1bp→40bp`) until you zoom back in.
-- **Aggregators**: `sum` (default for sparse count tracks), `avg` (default for dense continuous tracks), `max`, `min`, `stdev`, `lse`.
+- **Aggregators**: `sum` (default for sparse count tracks), `avg` (default for dense continuous tracks), `max`, `min`, `stdev`, `lse` (on ML model virtual tracks, `stdev` and `stddev` are accepted as aliases and normalized to `stddev`, alongside `first` and `last`).
 
 All active tracks that resolve to the same effective bin size are combined into a **single C++ `pm.gextract(...)` pass**.
 
@@ -43,7 +43,7 @@ np.where(np.isnan(a), b, np.where(np.isnan(b), a, (a + b) / 2))
 
 Open the **Motifs** tab or click **`+ PSSM`** to scan motifs against the DB's reference genome:
 
-- **Input sources**: Built-in starter motifs, IUPAC strings (`CAGCTG`, `GGGYGKGG`), pasted 4-column A/C/G/T matrices, or uploaded/pasted **JASPAR**, **MEME**, and **HOMER** files (parsed via `pm.gseq_read_jaspar`, `pm.gseq_read_meme`, `pm.gseq_read_homer`). Any `.jaspar` / `.pfm` / `.meme` / `.motif` files inside `<GROOT>/pssms/` are auto-loaded on startup.
+- **Input sources**: Built-in starter motifs, IUPAC strings (`CAGCTG`, `GGGYGKGG`), pasted 4-column A/C/G/T matrices, or uploaded/pasted **JASPAR**, **MEME**, and **HOMER** files (parsed via `pm.gseq_read_jaspar`, `pm.gseq_read_meme`, `pm.gseq_read_homer`). Any `.jaspar` / `.pfm` / `.meme` / `.motif` files inside `<GROOT>/pssms/` are auto-loaded on startup. Re-importing via `POST /api/pssms` replaces existing `custom` motifs with the same ID while auto-suffixing (`_2`, `_3`, ...) on collisions with builtin or DB motifs; `DELETE /api/pssms/{id}` removes any motif entry matching `id` for the current session (including builtin or DB motifs, until reload).
 - **Oriented Motif Hits (`+ Hits`)**: Scans forward (`strand=+1, bidirect=False`) and reverse (`strand=-1, bidirect=False`) strands independently with `pm.gseq_pwm`, rendering oriented `+` (cyan `▶`) and `−` (rose `◀`) arrows with a live `% of consensus` threshold slider. Above `250 kb`, automatically switches to binned C++ `pwm.count` density.
 - **Continuous PWM Score (`+ Score`)**: Plots `pwm.max`, `pwm` (LSE), or `pwm.count` at any bin size (using the fast `gseq_pwm` path at `1 bp` and C++ PWM virtual tracks at coarser bins).
 
@@ -65,7 +65,7 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 - **Shareable URLs**: The URL hash automatically keeps `#chrom:start-end&v=<compressed-view>` in sync with your active tracks, virtual tracks, and display settings (and also accepts simple hand-written `#chr1:1000-2000&tracks=trackA,trackB` links). Click **Share** (or **Export ▾ → Copy shareable view link**) to copy a link that restores the exact view.
 - **`tanaylab/misha.browser` YAML Interop**:
   - **Export**: Use **Export ▾ → Export `misha.browser` YAML** (or **Copy `misha.browser` YAML**) to generate a valid [`misha.browser`](https://github.com/tanaylab/misha.browser) config (`profiles`, `start.coords`, `plot`, `vtracks`, `panels`, `colors`, `transforms`, `hlines`) for rendering publication figures with `ggplot2`.
-  - **Import**: Load existing YAML configs via **Sessions ▾ → Import `misha.browser` YAML...** or start the browser directly with `misha-browser --config path/to/config.yaml [--profile local|server]`.
+  - **Import**: Load existing YAML configs via **Sessions ▾ → Import `misha.browser` YAML...** or start the browser directly with `misha-browser --config path/to/config.yaml [--profile local|server]`. Note that `--profile` only selects which YAML profile's `misha_root` supplies `--db` (unless `--db` or `MISHA_BROWSER_SERVER_ROOT` is set); specifying a profile name that does not exist raises an error.
 - **Auto-save & JSON Presets**: Active views are automatically saved in `localStorage` per DB path. Use **Sessions ▾** to save named presets or export/import a portable `.json` session file.
 - **Export ▾**:
   - **Copy shareable view link**
@@ -79,17 +79,17 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ## 6. Live ML Model Virtual Tracks & In-Silico Perturbations
 
-With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), the **Models** sidebar tab turns trained PyTorch sequence models into live virtual tracks:
+With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), click **`+ ML Model`** or open the **Models** sidebar tab to turn trained PyTorch sequence models into live virtual tracks:
 
 - **Supported loaders**:
-  - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs`. Exposes the top predicted 1D cleavage profile group (`cuts_1d`, `cuts_left`, `cuts_right` — expected fragment-end counts/bp, `expm1(log1p_count) * prob_left/right`), plus grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
-  - **`Cherimoya`** (`--cherimoya [alias=]PATH`): `.torch` checkpoints (`profile_counts`, `profile_prob`, `profile`, `count`) loaded via safe `weights_only=True` by default (`--allow-unsafe-pickle` for trusted legacy `0.2.0` checkpoints).
+  - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs` (override source dir with `--cuthead-dir` / `CUTHEAD_PKG_DIR` and `pymisha_nn` checkout with `--pymisha-nn-dir` / `PYMISHA_NN_DIR`). Exposes the top predicted 1D cleavage profile group (`cuts_1d`, `cuts_left`, `cuts_right` — expected fragment-end counts/bp, `expm1(log1p_count) * prob_left/right`), plus grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
+  - **`Cherimoya`** (`--cherimoya [alias=]PATH`): `.torch` checkpoints (`profile_counts`, `profile_prob`, `profile`, `count`). Safe loading delegates to `pymisha_nn.CherimoyaRunner(..., allow_unsafe_pickle=...)`; passing `--allow-unsafe-pickle` enables legacy pickled `0.2.0` checkpoints **only** for CLI-loaded `--cherimoya` startup arguments (it is never inherited by runtime HTTP `POST /api/models/load` calls).
   - **Custom models** (`--model-loader [alias=]file.py:factory`): CLI-only hook accepting any object implementing `pymisha`'s model protocol (`seq_len`, `bin_size`, `track_names`, `score(codes)`).
 - **Performance & responsiveness safeguards**:
-  - **Session caching**: `ModelRunner.cache_key` caches scored windows on `pymisha`'s chromosome-origin grid, so panning within cached tiles and zooming in/out requires zero re-inference (`Clear cache` calls `pm.gvtrack_cache_clear()`).
+  - **Session caching**: `ModelRunner.cache_key` caches scored 1D windows on `pymisha`'s chromosome-origin grid, so panning within cached tiles and zooming in/out requires zero re-inference (`Clear cache` calls `pm.gvtrack_cache_clear()` and clears the 2D V-plot LRU cache). Predicted 2D V-plot caching is likewise gated on `runner.cache_key is not None` (when `cache_key` is `None`, 2D tiles bypass the cache and re-run).
   - **Shared forward passes**: Plotting multiple heads from one checkpoint (or comparing a shared head across constructs in a heatmap) runs one forward pass per window.
   - **Decoupled fetching**: Fast C++ disk tracks render immediately while live ML tracks run in a debounced, separately-cancellable fetch (`X-View-Client: <id>:ml`).
-  - **Window budget guard**: Viewports needing more than `--model-max-windows` (default `128`, editable live in the Models tab) display a clickable *"Zoom in to run live model"* banner instead of stalling the server.
+  - **Window budget guard**: 1D viewports needing more than `--model-max-windows` (default `128`, editable live in the Models tab) display a clickable *"Zoom in to run live model"* banner instead of stalling the server. Predicted 2D V-plots apply a tighter window cap: `cap_2d = max(1, min(max_model_windows, max(32, max_model_windows // 4)))`, halved in `diff_mode` (since both WT and Edited windows are evaluated).
   - **CUDA batch sizing**: Defaults to `--model-batch-size 32` so `CutHeadV4Runner` / `CherimoyaRunner` (`pad_batch=True` on CUDA) keeps single-shape Triton compilation without padding small viewports to 128 windows.
 - **Predicted 2D Fragment / V-Plot Tracks (`CutHeadV4.predict_2d_vplot`)**:
   - Any loaded model exposing `predict_2d_vplot` displays a **`+ 2D V-plot`** button in the **Models** tab.
@@ -123,24 +123,26 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 |---|---|
 | `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, ML models/edits, 2D fragment stores, PSSMs |
 | `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
-| `POST /api/db/discover` | Scan an allowlisted `--db-root` directory for Misha databases and datasets |
-| `POST /api/datasets/load` | Mount one or more extra Misha datasets (`gdataset_load`) mid-run and refresh the catalog |
-| `POST /api/datasets/unload` | Unmount a runtime-loaded Misha dataset (`gdataset_unload`) and refresh the catalog |
-| `POST /api/db/switch` | Switch the active root Misha DB (`<GROOT>`) when `--allow-db-switch` is enabled |
+| `GET /api/db` | Return runtime DB switching and dataset mounting capabilities (`db_caps`) |
+| `POST /api/db/discover` | Scan an allowlisted `--db-root` directory for Misha databases and datasets (`403` if disallowed or outside root) |
+| `POST /api/datasets/load` | Mount a single extra Misha dataset (`path`) via `gdataset_load` mid-run and refresh the catalog (`403` if disallowed or outside `--db-root`) |
+| `POST /api/datasets/unload` | Unmount a runtime-loaded Misha dataset (`gdataset_unload`) and refresh the catalog (`403` if disallowed or outside `--db-root`) |
+| `POST /api/db/switch` | Switch the active root Misha DB (`<GROOT>`); enabled on loopback by default, or on non-loopback when `--db-root` or `--allow-db-switch` is set (`403` otherwise) |
+| `GET /api/track/{track_name:path}` | Return metadata for a single track (`404` if not found) |
 | `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, `heatmap`, and `model` tracks |
 | `GET /api/models` | List ML capabilities, loaded models, model vtracks, and active sequence edits |
-| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs and `Cherimoya` `.torch` files |
-| `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, or `Cherimoya` checkpoint |
+| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs and `Cherimoya` `.torch` files (`403` if runtime loading is disabled or path escapes `--models-root`) |
+| `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, or `Cherimoya` checkpoint (`403` if disabled or outside `--models-root`; CLI `--allow-unsafe-pickle` is never inherited) |
 | `PATCH /api/models/{alias}` | Update `stride`, `rc_average`, `batch_size`, `cond`, or `track_idx` without reloading weights |
 | `DELETE /api/models/{alias}` | Unload model and remove its registered virtual tracks |
 | `POST /api/models/{alias}/vtracks` | Register one or more heads (optionally with `edit_id`) as `pymisha` virtual tracks |
-| `POST /api/models/cache/clear` | Clear `pymisha`'s session cache (`pm.gvtrack_cache_clear()`) |
+| `POST /api/models/cache/clear` | Clear `pymisha`'s session cache (`pm.gvtrack_cache_clear()`) and 2D V-plot cache |
 | `POST /api/models/settings` | Update live `max_model_windows` viewport limit |
-| `POST /api/models/vplot2d` | Tile, cache, and return predicted 2D fragment maps (and signed `KO − WT` 2D deltas) |
+| `POST /api/models/vplot2d` | Tile, cache (when `runner.cache_key is not None`), and return predicted 2D fragment maps (and signed `KO − WT` 2D deltas); enforces `cap_2d` window cap |
 | `GET/POST/DELETE /api/edits` | List, create/update, or delete in-silico sequence edit sets |
 | `GET /api/fragments` | List `pyvplot` capabilities and loaded 2D fragment stores |
-| `POST /api/fragments/discover` | Scan a directory for `.frags.npz` fragment stores |
-| `POST /api/fragments/load` | Load one or more `.frags.npz` fragment stores |
+| `POST /api/fragments/discover` | Scan a directory for `.frags.npz` fragment stores (`403` if runtime loading is disabled or path escapes `--frags-root` / `--models-root`) |
+| `POST /api/fragments/load` | Load one or more `.frags.npz` fragment stores from a file or directory (`403` if disabled or outside `--frags-root` / `--models-root`) |
 | `DELETE /api/fragments/{alias}` | Unload a 2D fragment store from memory |
 | `POST /api/fragments/query` | Query one or more 2D fragment tracks (scatter or 2D density grid) for the viewport |
 | `POST /api/config/export-yaml` | Export current browser session as a `tanaylab/misha.browser` YAML config |
@@ -150,9 +152,9 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 | `GET /api/genes` | Composite gene models grouped from `exons` |
 | `GET /api/intervals` | Interval items (or binned density when `> 3,000` items in view) |
 | `GET /api/search` | Gene symbol autocomplete & coordinate parsing |
-| `GET/POST/DELETE /api/vtracks` | List, create/overwrite, or delete session virtual tracks |
-| `GET/POST/DELETE /api/pssms` | List, import, or delete PSSMs |
-| `GET /api/pssm/hits` | Strand-resolved motif hits (or `pwm.count` density `> 250 kb`) |
+| `GET/POST/DELETE /api/vtracks` | List, create/overwrite, or delete session virtual tracks; `DELETE /api/vtracks/{name}` also deletes ML model virtual tracks (returning refreshed `model_vtracks` and `models`) |
+| `GET/POST/DELETE /api/pssms` | List, import, or delete PSSMs (`POST` replaces matching custom IDs and suffixes on builtin/DB collisions; `DELETE /api/pssms/{id}` deletes any PSSM by ID including builtin/DB) |
+| `GET /api/pssm/hits` | Strand-resolved motif hits (or `pwm.count` density `> 250 kb`); defaults to `rel_thresh=0.82` and normalizes `strand_mode` (`both`/`bidirect`, `fwd`/`+`, `rev`/`-`) |
 | `POST /api/quantile` | Compute `pm.gquantiles(..., percentiles=...)` |
 | `POST /api/screen` | Run `pm.gscreen` and rank matching regions |
 
@@ -164,6 +166,6 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 - **Slow jobs run in a worker process.** `gscreen` and `gquantiles` (which can scan a whole genome for minutes) run in a single spawned worker process with its own `gsetroot` and a synced copy of the session's virtual tracks, so panning and zooming stay responsive meanwhile. If the worker cannot be started, they run in-process as a fallback.
 - **Superseded viewport requests are skipped.** The browser tags each viewport refresh with `X-View-Client` / `X-View-Seq` headers. Requests queued behind the lock that have since been superseded by a newer refresh from the same page are answered with `409` instead of being computed.
 - **Peak ranking** scores every screened region (up to 1,000,000); beyond that, or when a rank expression yields no scores, the response carries a `rank_note` and the UI shows it instead of silently returning unranked regions.
-- **Host check:** only `localhost` Host headers are accepted by default (see README, *Security*).
-- The browser is strictly **read-only** with respect to the connected Misha DB on disk—all live expressions, virtual tracks, and custom PSSMs live in memory for the session. Custom motifs never overwrite builtin or DB motifs with the same id.
+- **Host & CSRF protection:** only `localhost` / `127.0.0.1` / `::1` `Host` headers are accepted by default via `TrustedHostMiddleware`, and state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) enforce same-origin CSRF checks via `SameOriginCSRFMiddleware` (`Origin` and `Sec-Fetch-Site`; see README, *Security*).
+- The browser is strictly **read-only** with respect to the connected Misha DB on disk—all live expressions, virtual tracks, and custom PSSMs live in memory for the session. `POST /api/pssms` never overwrites builtin or DB motifs with the same ID (it appends a numeric suffix), though `DELETE /api/pssms/{id}` can remove any motif entry by ID for the session until reload.
 - **Reload** (`POST /api/reload`) re-reads chromosomes, tracks, interval sets, annotation sets (cytoband / exons / TSS), DB motifs, and rebuilds the gene search index.

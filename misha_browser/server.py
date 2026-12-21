@@ -8,11 +8,13 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import yaml
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -24,8 +26,118 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 # Host names accepted by default. Rejecting any other Host header blocks DNS-rebinding
 # attacks, where a malicious web page points its own domain at 127.0.0.1 to reach this
-# server. "testserver" is the Host used by FastAPI's TestClient.
+# server. "testserver" is the Host used by FastAPI's TestClient (CLI production launches
+# pass CLI_DEFAULT_ALLOWED_HOSTS without "testserver").
 DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]", "testserver"]
+_UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ALLOWED_PSSM_FMTS = frozenset({"iupac", "auto", "jaspar", "meme", "homer", "matrix"})
+
+
+def _parse_host_header(raw: str) -> tuple[str | None, int | None]:
+    s = raw.strip()
+    if not s or any(ch in s for ch in ("/", "?", "#", "@", "\\")) or any(ch.isspace() for ch in s):
+        return (None, None)
+    try:
+        parsed = urlsplit(f"http://{s}")
+        port = parsed.port
+    except ValueError:
+        return (None, None)
+    host = parsed.hostname.lower() if parsed.hostname else None
+    return (host, port)
+
+
+class SameOriginCSRFMiddleware:
+    """Reject cross-site state-changing browser requests using Origin and Sec-Fetch-Site."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("method", "").upper() in _UNSAFE_HTTP_METHODS:
+            raw_headers = scope.get("headers") or ()
+            sec_fetch_sites: list[str] = []
+            origins: list[str] = []
+            hosts: list[str] = []
+            for k, v in raw_headers:
+                kl = k.decode("latin1").lower()
+                if kl == "sec-fetch-site":
+                    sec_fetch_sites.append(v.decode("latin1"))
+                elif kl == "origin":
+                    origins.append(v.decode("latin1"))
+                elif kl == "host":
+                    hosts.append(v.decode("latin1"))
+
+            if any(
+                part.strip().lower() == "cross-site"
+                for hdr in sec_fetch_sites
+                for part in hdr.split(",")
+            ):
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-site state-changing request blocked."},
+                )
+                await resp(scope, receive, send)
+                return
+
+            if origins:
+                if len(origins) != 1 or len(hosts) != 1:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                origin_raw = origins[0].strip()
+                if not origin_raw or origin_raw.lower() == "null":
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                try:
+                    parsed_origin = urlsplit(origin_raw)
+                    origin_port = parsed_origin.port
+                except ValueError:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if (
+                    parsed_origin.scheme.lower() not in ("http", "https")
+                    or not parsed_origin.hostname
+                    or parsed_origin.username is not None
+                    or parsed_origin.password is not None
+                    or parsed_origin.path not in ("", "/")
+                    or parsed_origin.query
+                    or parsed_origin.fragment
+                ):
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                origin_host = parsed_origin.hostname.lower()
+                req_host, req_port = _parse_host_header(hosts[0])
+                if req_host is None or origin_host != req_host:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if origin_port is not None and req_port is not None and origin_port != req_port:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-site state-changing request blocked."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        await self.app(scope, receive, send)
 
 
 class SignalTrackRequest(BaseModel):
@@ -39,10 +151,10 @@ class SignalTrackRequest(BaseModel):
     head: str | None = None
     edit_id: str | None = None
     vtrack_name: str | None = None
-    stride: int | None = None
+    stride: int | None = Field(default=None, ge=1)
     strand_mode: str = "bidirect"  # "bidirect" | "fwd" | "rev"
-    prior: float | None = None
-    rel_thresh: float | None = None
+    prior: float | None = Field(default=None, gt=0.0, lt=0.5, allow_inf_nan=False)
+    rel_thresh: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     binsize: str | int = "auto"  # "auto" | "native" | int >= 1
     func: str | None = None  # "avg" | "max" | "min" | "sum" | "stdev" | "lse" | "pwm.max" | "pwm" | "pwm.count"
     nan_as_zero: bool = False
@@ -55,7 +167,7 @@ class SignalsQueryRequest(BaseModel):
     start: int
     end: int
     width_px: int = Field(default=1400, ge=200, le=6000)
-    tracks: list[SignalTrackRequest] = Field(default_factory=list)
+    tracks: list[SignalTrackRequest] = Field(default_factory=list, max_length=256)
 
 
 class VTrackCreateRequest(BaseModel):
@@ -70,22 +182,32 @@ class VTrackCreateRequest(BaseModel):
 
 
 class QuantileRequest(BaseModel):
-    expr: str
-    percentile: float = Field(default=0.99, ge=0.0, le=1.0)
+    expr: str = Field(..., min_length=1)
+    percentile: float = Field(default=0.99, ge=0.0, le=1.0, allow_inf_nan=False)
     chrom: str | None = None
     nan_as_zero: bool = False
-    iterator: int | None = None
+    iterator: int | None = Field(default=None, ge=1, le=1_000_000)
 
 
 class PssmCreateRequest(BaseModel):
     fmt: str = "iupac"  # "iupac" | "auto" | "jaspar" | "meme" | "homer" | "matrix"
     content: str
     name: str | None = None
-    prior: float = Field(default=0.01, gt=0.0, lt=0.5)
+    prior: float = Field(default=0.01, gt=0.0, lt=0.5, allow_inf_nan=False)
+
+    @field_validator("fmt")
+    @classmethod
+    def _validate_fmt(cls, value: str) -> str:
+        fmt_l = str(value).strip().lower()
+        if fmt_l not in _ALLOWED_PSSM_FMTS:
+            raise ValueError(
+                f"Unsupported motif format '{value}'; expected one of {', '.join(sorted(_ALLOWED_PSSM_FMTS))}."
+            )
+        return fmt_l
 
 
 class ScreenRequest(BaseModel):
-    expr: str
+    expr: str = Field(..., min_length=1)
     chrom: str | None = None
     iterator: int = Field(default=20, ge=1, le=1_000_000)
     max_regions: int = Field(default=500, ge=1, le=2_000)
@@ -110,26 +232,26 @@ class ModelLoadRequest(BaseModel):
     alias: str | None = None
     cond: int | str = 0
     bias_center: str | float | None = None
-    track_idx: int = 0
-    group_idx: int | None = None
-    in_window: int = 2114
-    out_window: int = 1000
+    track_idx: int = Field(default=0, ge=0)
+    group_idx: int | None = Field(default=None, ge=0)
+    in_window: int = Field(default=2114, ge=1)
+    out_window: int = Field(default=1000, ge=1)
     rc_average: bool = True
     device: str | None = None
     amp_dtype: str | None = None
-    batch_size: int | None = None
-    stride: int | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=1024)
+    stride: int | None = Field(default=None, ge=1)
     names: list[str] | None = None
-    allow_unsafe_pickle: bool | None = None
+    allow_unsafe_pickle: bool = False
 
 
 class ModelUpdateRequest(BaseModel):
     rc_average: bool | None = None
-    stride: int | None = None
-    batch_size: int | None = None
+    stride: int | None = Field(default=None, ge=1)
+    batch_size: int | None = Field(default=None, ge=1, le=1024)
     cond: int | str | None = None
-    track_idx: int | None = None
-    group_idx: int | None = None
+    track_idx: int | None = Field(default=None, ge=0)
+    group_idx: int | None = Field(default=None, ge=0)
 
 
 class ModelVTrackCreateRequest(BaseModel):
@@ -186,8 +308,8 @@ class FragmentTrackQuerySpec(BaseModel):
     id: str
     alias: str
     feature: str = "cuts"
-    min_len: int = 20
-    max_len: int = 300
+    min_len: int = Field(default=20, ge=0)
+    max_len: int = Field(default=300, ge=1)
     render_mode: str = "auto"
 
 
@@ -195,16 +317,16 @@ class FragmentBatchQueryRequest(BaseModel):
     chrom: str
     start: int
     end: int
-    width_px: int = 1000
-    tracks: list[FragmentTrackQuerySpec] = Field(default_factory=list)
+    width_px: int = Field(default=1000, ge=200, le=6000)
+    tracks: list[FragmentTrackQuerySpec] = Field(default_factory=list, max_length=256)
 
 
 class Model2DTrackQuerySpec(BaseModel):
     id: str
     model_alias: str
     feature: str = "cuts"
-    min_len: int = 20
-    max_len: int = 300
+    min_len: int = Field(default=20, ge=0)
+    max_len: int = Field(default=300, ge=1)
     bias_free: bool = False
     scale: str = "expected"
     edit_id: str | None = None
@@ -215,8 +337,8 @@ class Model2DBatchQueryRequest(BaseModel):
     chrom: str
     start: int
     end: int
-    width_px: int = 1000
-    tracks: list[Model2DTrackQuerySpec] = Field(default_factory=list)
+    width_px: int = Field(default=1000, ge=200, le=6000)
+    tracks: list[Model2DTrackQuerySpec] = Field(default_factory=list, max_length=256)
 
 
 def create_app(
@@ -267,11 +389,13 @@ def create_app(
 
     initial_session: dict[str, Any] | None = None
     initial_warnings: list[str] = []
+    initial_session_db_path: str | None = None
     if initial_config is not None:
         cfg_path = Path(initial_config).expanduser().resolve()
         parsed_cfg = import_misha_browser_yaml(cfg_path.read_text(encoding="utf-8"), engine)
         initial_session = parsed_cfg["session"]
         initial_warnings = parsed_cfg["warnings"]
+        initial_session_db_path = engine.db_path
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -304,6 +428,8 @@ def create_app(
     # GZip dramatically shrinks /api/meta on large DBs (e.g. 160k tracks: ~20 MB -> ~0.6 MB)
     # as well as /api/signals and /api/genes payloads.
     app.add_middleware(GZipMiddleware, minimum_size=1000)
+    # Block cross-site state-changing browser requests (CSRF) even when Host is trusted.
+    app.add_middleware(SameOriginCSRFMiddleware)
     hosts = allowed_hosts if allowed_hosts is not None else DEFAULT_ALLOWED_HOSTS
     if "*" not in hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
@@ -321,9 +447,14 @@ def create_app(
             meta_gen = session_gen
             local_session = initial_session
             local_warnings = list(initial_warnings)
+            local_db_path = initial_session_db_path
         meta = engine.get_metadata()
         with session_lock:
-            if meta_gen == session_gen and local_session is not None:
+            if (
+                meta_gen == session_gen
+                and local_session is not None
+                and meta.get("db_path") == local_db_path
+            ):
                 meta["initial_session"] = local_session
                 meta["initial_warnings"] = local_warnings
         return meta
@@ -331,36 +462,37 @@ def create_app(
     @app.post("/api/config/export-yaml")
     def api_export_yaml(req: YamlExportRequest) -> dict[str, Any]:
         try:
+            ctx = engine.get_export_context()
             yaml_str = export_misha_browser_yaml(
                 req.session,
-                db_path=engine.db_path,
-                genome=engine.genome_name,
+                db_path=ctx["db_path"],
+                genome=ctx["genome_name"],
                 gene_sets={
-                    "exons": engine.exons_set,
-                    "tss": engine.tss_set,
-                    "label_field": engine.gene_label_col,
+                    "exons": ctx["exons_set"],
+                    "tss": ctx["tss_set"],
+                    "label_field": ctx["gene_label_col"],
                 },
-                cytoband_set=engine.cytoband_set,
+                cytoband_set=ctx["cytoband_set"],
             )
             return {
                 "yaml": yaml_str,
-                "filename": f"misha_browser_{engine.genome_name or 'view'}.yaml",
+                "filename": f"misha_browser_{ctx['genome_name'] or 'view'}.yaml",
             }
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/config/import-yaml")
     def api_import_yaml(req: YamlImportRequest) -> dict[str, Any]:
         try:
             return import_misha_browser_yaml(req.yaml, engine)
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/reload")
     def api_reload() -> dict[str, Any]:
         try:
             return engine.reload_db()
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/db")
@@ -373,9 +505,7 @@ def create_app(
             return engine.discover_dbs_in_dir(req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/datasets/load")
@@ -384,9 +514,7 @@ def create_app(
             return engine.load_dataset(req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/datasets/unload")
@@ -395,42 +523,39 @@ def create_app(
             return engine.unload_dataset(req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/db/switch")
     def api_switch_db(req: DbSwitchRequest) -> dict[str, Any]:
-        nonlocal initial_session, initial_warnings, session_gen
+        nonlocal initial_session, initial_warnings, initial_session_db_path, session_gen
         try:
             meta = engine.switch_db(req.db_path, req.datasets)
             with session_lock:
                 session_gen += 1
                 initial_session = None
                 initial_warnings = []
+                initial_session_db_path = None
                 app.state.initial_session = None
                 app.state.initial_warnings = []
             return meta
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/track/{track_name:path}")
     def api_track_info(track_name: str) -> dict[str, Any]:
         try:
             return engine.get_track_info(track_name)
-        except Exception as exc:
+        except (KeyError, FileNotFoundError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/signals")
     def api_signals(
         req: SignalsQueryRequest,
         x_view_client: str | None = Header(default=None),
-        x_view_seq: int | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
         token = view_token(x_view_client, x_view_seq)
         try:
@@ -455,7 +580,7 @@ def create_app(
         start: int = Query(...),
         end: int = Query(...),
         x_view_client: str | None = Header(default=None),
-        x_view_seq: int | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
         token = view_token(x_view_client, x_view_seq)
         try:
@@ -478,9 +603,15 @@ def create_app(
         start: int = Query(...),
         end: int = Query(...),
         collapse: bool = Query(default=True),
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
+        token = view_token(x_view_client, x_view_seq)
         try:
+            engine.check_view(token)
             return engine.query_genes(chrom, start, end, collapse_isoforms=collapse)
+        except StaleRequestError as exc:
+            raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -490,9 +621,15 @@ def create_app(
         chrom: str = Query(...),
         start: int = Query(...),
         end: int = Query(...),
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
+        token = view_token(x_view_client, x_view_seq)
         try:
+            engine.check_view(token)
             return engine.query_intervals(name, chrom, start, end)
+        except StaleRequestError as exc:
+            raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -505,7 +642,7 @@ def create_app(
             return {"query": q, "results": engine.search_genes(q, limit=limit)}
         except StaleRequestError as exc:
             raise stale(exc)
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/vtracks")
@@ -526,15 +663,20 @@ def create_app(
                 strand=req.strand,
             )
             return {"vtrack": vt, "vtracks": engine.list_vtracks()}
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/vtracks/{name}")
     def api_delete_vtrack(name: str) -> dict[str, Any]:
+        was_model_vt = any(v["name"] == name for v in engine.list_model_vtracks())
         removed = engine.delete_vtrack(name)
         if not removed:
             raise HTTPException(status_code=404, detail=f"Virtual track not found: {name}")
-        return {"deleted": name, "vtracks": engine.list_vtracks()}
+        resp: dict[str, Any] = {"deleted": name, "vtracks": engine.list_vtracks()}
+        if was_model_vt:
+            resp["model_vtracks"] = engine.list_model_vtracks()
+            resp["models"] = engine.list_models()
+        return resp
 
     @app.post("/api/quantile")
     def api_quantile(req: QuantileRequest) -> dict[str, Any]:
@@ -548,7 +690,7 @@ def create_app(
             )
         except StaleRequestError as exc:
             raise stale(exc)
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/screen")
@@ -563,7 +705,7 @@ def create_app(
             )
         except StaleRequestError as exc:
             raise stale(exc)
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/pssms")
@@ -580,7 +722,7 @@ def create_app(
                 prior=req.prior,
             )
             return {"created": created, "pssms": engine.list_pssms()}
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/pssms/{pssm_id}")
@@ -596,11 +738,11 @@ def create_app(
         chrom: str = Query(...),
         start: int = Query(...),
         end: int = Query(...),
-        rel_thresh: float = Query(default=0.82, ge=0.0, le=1.0),
-        prior: float | None = Query(default=None),
+        rel_thresh: float = Query(default=0.82, ge=0.0, le=1.0, allow_inf_nan=False),
+        prior: float | None = Query(default=None, gt=0.0, lt=0.5, allow_inf_nan=False),
         strand_mode: str = Query(default="both"),
         x_view_client: str | None = Header(default=None),
-        x_view_seq: int | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
         token = view_token(x_view_client, x_view_seq)
         try:
@@ -638,7 +780,7 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/models/load")
@@ -672,7 +814,7 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/models/cache/clear")
@@ -693,7 +835,7 @@ def create_app(
     def api_model_vplot2d(
         req: Model2DBatchQueryRequest,
         x_view_client: str | None = Header(default=None),
-        x_view_seq: int | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
         tok = view_token(x_view_client, x_view_seq)
         try:
@@ -707,7 +849,11 @@ def create_app(
             )
         except StaleRequestError as exc:
             raise stale(exc)
-        except Exception as exc:
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/models/{alias}")
@@ -727,7 +873,7 @@ def create_app(
                 "models": engine.list_models(),
                 "model_vtracks": engine.list_model_vtracks(),
             }
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/models/{alias}")
@@ -743,11 +889,13 @@ def create_app(
 
     @app.post("/api/models/{alias}/vtracks")
     def api_create_model_vtracks(alias: str, req: ModelVTrackCreateRequest) -> dict[str, Any]:
+        existing_names = {v["name"] for v in engine.list_model_vtracks()}
+        created = []
+        created_new_names: list[str] = []
         try:
             head_list = list(req.heads) if req.heads else ([req.head] if req.head else [])
             if not head_list:
                 raise ValueError("Provide 'head' or 'heads'.")
-            created = []
             for h in head_list:
                 vt = engine.register_model_vtrack(
                     model_alias=alias,
@@ -761,13 +909,23 @@ def create_app(
                     eshift=req.eshift,
                 )
                 created.append(vt)
+                vt_name = vt["name"]
+                if vt_name not in existing_names and vt_name not in created_new_names:
+                    created_new_names.append(vt_name)
             return {
                 "created": created,
                 "models": engine.list_models(),
                 "model_vtracks": engine.list_model_vtracks(),
             }
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            for nm in created_new_names:
+                try:
+                    engine.delete_vtrack(nm)
+                except Exception:
+                    pass
+            if isinstance(exc, (ValueError, RuntimeError)):
+                raise HTTPException(status_code=400, detail=str(exc))
+            raise
 
     @app.get("/api/edits")
     def api_list_edits() -> dict[str, Any]:
@@ -788,7 +946,7 @@ def create_app(
                 "models": engine.list_models(),
                 "model_vtracks": engine.list_model_vtracks(),
             }
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/edits/{edit_id}")
@@ -820,7 +978,9 @@ def create_app(
             return engine.discover_fragment_stores(req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except Exception as exc:
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/fragments/load")
@@ -838,7 +998,9 @@ def create_app(
             }
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
-        except Exception as exc:
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/fragments/{alias}")
@@ -855,7 +1017,7 @@ def create_app(
     def api_query_fragments(
         req: FragmentBatchQueryRequest,
         x_view_client: str | None = Header(default=None),
-        x_view_seq: int | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
     ) -> dict[str, Any]:
         tok = view_token(x_view_client, x_view_seq)
         try:
@@ -869,7 +1031,7 @@ def create_app(
             )
         except StaleRequestError as exc:
             raise stale(exc)
-        except Exception as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

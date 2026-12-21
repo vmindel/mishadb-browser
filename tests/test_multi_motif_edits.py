@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pymisha as pm
+import pytest
 
 from misha_browser.models import build_sequence_edit, extract_window_ohe_batch
 from misha_browser.server import create_app
@@ -289,6 +289,11 @@ def test_multi_site_append_rebind_cache_invalidation_and_removal(tmp_path: Path)
         ko_vt = ko_reg["created"][0]["name"]
 
         _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1}, [(16, 32)])
+        calls_after_site1 = m2d.n_2d_calls
+        assert calls_after_site1 >= 2  # initial KO + WT tiles computed
+        # Repeat query hits the 2D tile cache without extra model forward passes
+        _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1}, [(16, 32)])
+        assert m2d.n_2d_calls == calls_after_site1
 
         # 2. Append 2nd non-overlapping site [1104, 1120) (bin 5, cols 80..96) via edit_id
         site2 = {"op": "implant", "chrom": "chr1", "start": 1104, "end": 1120, "seq": "T" * 16}
@@ -309,6 +314,10 @@ def test_multi_site_append_rebind_cache_invalidation_and_removal(tmp_path: Path)
 
         # Existing 1D vtracks and 2D delta update immediately without re-registration
         _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1, 5}, [(16, 32), (80, 96)])
+        calls_after_site2 = m2d.n_2d_calls
+        assert calls_after_site2 > calls_after_site1  # edit update invalidated 2D cache
+        _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1, 5}, [(16, 32), (80, 96)])
+        assert m2d.n_2d_calls == calls_after_site2
 
         # 3. Append 3rd non-overlapping site [1200, 1216) (bin 11, cols 176..192)
         site3 = {"op": "implant", "chrom": "chr1", "start": 1200, "end": 1216, "seq": "A" * 16}
@@ -328,6 +337,8 @@ def test_multi_site_append_rebind_cache_invalidation_and_removal(tmp_path: Path)
         assert len(ed_res3["model_vtracks"]) == 2
 
         _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1, 5, 11}, [(16, 32), (80, 96), (176, 192)])
+        calls_after_site3 = m2d.n_2d_calls
+        assert calls_after_site3 > calls_after_site2
 
         # 4. Overlapping append returns 400 and leaves existing 3-site edit untouched
         bad_overlap = {"op": "implant", "chrom": "chr1", "start": 1110, "end": 1126, "seq": "A" * 16}
@@ -350,6 +361,7 @@ def test_multi_site_append_rebind_cache_invalidation_and_removal(tmp_path: Path)
         assert len(listed["seq_edits"]) == 1
         assert len(listed["seq_edits"][0]["ops"]) == 3
         _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1, 5, 11}, [(16, 32), (80, 96), (176, 192)])
+        assert m2d.n_2d_calls == calls_after_site3  # rejected edit left cache intact
 
         # 5. Remove site #2 ([1104, 1120)) via POST /api/edits with remaining 2 ops
         ops_rem = [_to_payload_op(ed3["ops"][0]), _to_payload_op(ed3["ops"][2])]
@@ -364,6 +376,7 @@ def test_multi_site_append_rebind_cache_invalidation_and_removal(tmp_path: Path)
         assert st == 200
         assert len(ed_res_rem["edit"]["ops"]) == 2
         _assert_1d_and_2d_delta(app, ed_id, wt_vt, ko_vt, {1, 11}, [(16, 32), (176, 192)])
+        assert m2d.n_2d_calls > calls_after_site3
     finally:
         app.state.engine.shutdown()
 
@@ -498,14 +511,11 @@ def test_center_straddling_same_length_edits_zero_shift(tmp_path: Path, monkeypa
             assert _ohe_to_strings(ohe_pm)[0] == expected, f"pymisha path shifted {label} anchor={anchor}"
 
             # Pure-Python fallback path
-            orig_mv = getattr(pm, "_model_vt", None)
-            monkeypatch.setattr(pm, "_model_vt", None)
-            try:
+            with monkeypatch.context() as mp:
+                mp.setattr(pm, "_model_vt", None)
                 ohe_py = extract_window_ohe_batch(
                     "chr1", [ws], seq_len, chrom_len, literal_ops=rec["_literal_ops"], anchor=anchor
                 )
-            finally:
-                monkeypatch.setattr(pm, "_model_vt", orig_mv)
             assert _ohe_to_strings(ohe_py)[0] == expected, f"fallback path shifted {label} anchor={anchor}"
 
     # Verify end-to-end 2D V-plot delta has exact zero shift around tile center
@@ -612,14 +622,11 @@ def test_multi_delete_insert_unsorted_1d_2d_exact_parity(tmp_path: Path, monkeyp
         assert seqs_2d == seqs_1d, f"1D vs 2D mismatch for anchor={anchor}:\n2D={seqs_2d}\n1D={seqs_1d}"
 
         # Pure-Python fallback must also match 1D pymisha identically!
-        orig_mv = getattr(pm, "_model_vt", None)
-        monkeypatch.setattr(pm, "_model_vt", None)
-        try:
+        with monkeypatch.context() as mp:
+            mp.setattr(pm, "_model_vt", None)
             ohe_fb = extract_window_ohe_batch(
                 "chr1", win_starts, seq_len, chrom_len, literal_ops=rec["_literal_ops"], anchor=anchor
             )
-        finally:
-            monkeypatch.setattr(pm, "_model_vt", orig_mv)
         seqs_fb = _ohe_to_strings(ohe_fb)
         assert seqs_fb == seqs_1d, f"1D vs fallback mismatch for anchor={anchor}:\nFB={seqs_fb}\n1D={seqs_1d}"
 
@@ -672,14 +679,11 @@ def test_anchor_none_overwrite_and_widened_overlap_rejection(tmp_path: Path, mon
     )
     assert _ohe_to_strings(ohe_pm)[0] == expected
 
-    orig_mv = getattr(pm, "_model_vt", None)
-    monkeypatch.setattr(pm, "_model_vt", None)
-    try:
+    with monkeypatch.context() as mp:
+        mp.setattr(pm, "_model_vt", None)
         ohe_fb = extract_window_ohe_batch(
             "chr1", [ws], seq_len, chrom_len, literal_ops=rec["_literal_ops"], anchor=None
         )
-    finally:
-        monkeypatch.setattr(pm, "_model_vt", orig_mv)
     assert _ohe_to_strings(ohe_fb)[0] == expected
 
     # API widened-span overlap rejection (400) for anchor=None
@@ -797,9 +801,4 @@ def test_multi_motif_ui_elements_present():
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as td:
-        base = Path(td)
-        test_multi_site_append_rebind_cache_invalidation_and_removal(base / "t1")
-        test_roundtrip_fields_preserve_full_seq_k_seed_and_ops(base / "t2")
-        test_multi_motif_ui_elements_present()
-    print("All multi-motif edit tests passed.")
+    raise SystemExit(pytest.main([__file__, "-v"]))

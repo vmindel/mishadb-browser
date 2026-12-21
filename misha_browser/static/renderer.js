@@ -88,8 +88,8 @@ window.MishaRenderer = (function () {
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(1, Math.floor(rect.width));
     const h = Math.max(1, Math.floor(rect.height));
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -188,17 +188,19 @@ window.MishaRenderer = (function () {
           cnt++;
         }
       }
-      if (cnt > 1) {
+      if (cnt >= 1) {
         const mean = sum / cnt;
         let sq = 0;
-        for (let i = 0; i < n; i++) {
-          const v = vals[i];
-          if (v !== null && v !== undefined && Number.isFinite(v)) {
-            const d = v - mean;
-            sq += d * d;
+        if (cnt > 1) {
+          for (let i = 0; i < n; i++) {
+            const v = vals[i];
+            if (v !== null && v !== undefined && Number.isFinite(v)) {
+              const d = v - mean;
+              sq += d * d;
+            }
           }
         }
-        const sd = Math.sqrt(sq / cnt);
+        const sd = cnt > 1 ? Math.sqrt(sq / cnt) : 0;
         const out = new Array(n);
         for (let i = 0; i < n; i++) {
           const v = vals[i];
@@ -282,6 +284,12 @@ window.MishaRenderer = (function () {
     return lut;
   }
 
+  function finiteNum(val, fallback) {
+    if (val === "" || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   function hexToRgb(hex) {
     const m = String(hex || "").match(/^#([0-9a-f]{6})$/i);
     if (!m) return [13, 18, 26];
@@ -296,7 +304,10 @@ window.MishaRenderer = (function () {
     const fill = theme === "light" ? "rgba(147, 51, 234, 0.14)" : "rgba(192, 132, 252, 0.16)";
     const stroke = theme === "light" ? "rgba(147, 51, 234, 0.72)" : "rgba(192, 132, 252, 0.78)";
     for (const ed of editRanges) {
-      if (ed.end < start || ed.start > end) continue;
+      const isInsert = ed.start === ed.end;
+      if (isInsert ? (ed.start < start || ed.start >= end) : (ed.end <= start || ed.start >= end)) {
+        continue;
+      }
       const x0 = ((ed.start - start) / span) * w;
       const x1 = ((ed.end - start) / span) * w;
       const cx0 = Math.max(0, Math.min(w - 2, x0));
@@ -540,7 +551,7 @@ window.MishaRenderer = (function () {
 
       if (showLetters) {
         ctx.globalAlpha = 1;
-        ctx.fillStyle = "#ffffff";
+        ctx.fillStyle = isSoftMasked && theme === "light" ? "#0f172a" : "#ffffff";
         ctx.fillText(rawCh, x0 + bw / 2, h / 2 + 0.5);
       }
     }
@@ -552,7 +563,9 @@ window.MishaRenderer = (function () {
 
   /* 4. Signal Track */
   function computeSignalBounds(trackCfg, trackData) {
-    if (!trackData || trackData.error || trackData.mode === "zoom_in") return { min: 0, max: 1 };
+    if (!trackData || trackData.error || trackData.mode === "zoom_in" || trackData.zoom_required) {
+      return { min: 0, max: 1, empty: true };
+    }
     const vals = computeTransformedValues(trackData.values || [], trackCfg);
     let lo = Infinity;
     let hi = -Infinity;
@@ -562,11 +575,13 @@ window.MishaRenderer = (function () {
       if (tv < lo) lo = tv;
       if (tv > hi) hi = tv;
     }
-    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: 0, max: 1 };
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+      return { min: 0, max: 1, empty: true };
+    }
     if (lo > 0) lo = 0;
     if (hi < 0) hi = 0;
     if (hi === lo) hi = lo + 1;
-    return { min: lo, max: hi };
+    return { min: lo, max: hi, empty: false };
   }
 
   function drawSignalTrack(canvas, start, end, trackCfg, trackData, yBounds, theme, hoverX, selection, opts = null) {
@@ -638,6 +653,13 @@ window.MishaRenderer = (function () {
     const negColor = pal.negSignal;
 
     if (n > 0) {
+      // Clip plotted signal geometry strictly to the plot region so fixed scales
+      // and edge bins never bleed onto the Y-scale pill or margins.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, padTop, w, plotH);
+      ctx.clip();
+
       // Pixel-envelope aggregation when there are many bins (> width),
       // so 1bp ChEC-seq spikes are NEVER lost to sub-pixel aliasing!
       const useEnvelope = n > w * 1.15 && style !== "points";
@@ -652,11 +674,12 @@ window.MishaRenderer = (function () {
         for (let i = 0; i < n; i++) {
           const tv = values[i];
           if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
+          if (ends[i] <= start || starts[i] >= end) continue;
           const x0 = Math.floor(((starts[i] - start) / span) * w);
-          const x1 = Math.floor(((ends[i] - start) / span) * w);
+          const x1 = Math.ceil(((ends[i] - start) / span) * w);
           const pxStart = Math.max(0, Math.min(w - 1, x0));
-          const pxEnd = Math.max(pxStart, Math.min(w - 1, x1));
-          for (let px = pxStart; px <= pxEnd; px++) {
+          const pxEnd = Math.min(w, Math.max(pxStart + 1, x1));
+          for (let px = pxStart; px < pxEnd; px++) {
             colHas[px] = 1;
             if (tv > colMax[px]) colMax[px] = tv;
             if (tv < colMin[px]) colMin[px] = tv;
@@ -688,7 +711,6 @@ window.MishaRenderer = (function () {
           ctx.stroke();
         } else {
           // Bar / Area envelope
-          ctx.fillStyle = posColor;
           for (let px = 0; px < w; px++) {
             if (!colHas[px]) continue;
             const hi = colMax[px];
@@ -709,6 +731,7 @@ window.MishaRenderer = (function () {
         for (let i = 0; i < n; i++) {
           const tv = values[i];
           if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
+          if (ends[i] <= start || starts[i] >= end) continue;
           const x0 = ((starts[i] - start) / span) * w;
           const x1 = ((ends[i] - start) / span) * w;
           const bw = Math.max(1.2, x1 - x0 - (x1 - x0 > 3 ? 0.4 : 0));
@@ -721,13 +744,19 @@ window.MishaRenderer = (function () {
           }
         }
       } else if (style === "area") {
-        // Draw filled polygon segments broken on NaN
-        ctx.save();
-        ctx.fillStyle = posColor;
-        ctx.globalAlpha = 0.28;
+        // Draw filled polygon segments broken on NaN, split-colored above/below zero
         let seg = [];
-        const flushSeg = () => {
-          if (seg.length === 0) return;
+        let segHasPos = false;
+        let segHasNeg = false;
+        const drawAreaHalf = (color, clipY, clipH) => {
+          ctx.save();
+          if (clipH !== null) {
+            ctx.beginPath();
+            ctx.rect(0, clipY, w, Math.max(0, clipH));
+            ctx.clip();
+          }
+          ctx.fillStyle = color;
+          ctx.globalAlpha = 0.28;
           ctx.beginPath();
           ctx.moveTo(seg[0][0], zeroY);
           for (let k = 0; k < seg.length; k++) ctx.lineTo(seg[k][0], seg[k][1]);
@@ -736,7 +765,7 @@ window.MishaRenderer = (function () {
           ctx.fill();
 
           ctx.globalAlpha = 0.95;
-          ctx.strokeStyle = posColor;
+          ctx.strokeStyle = color;
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           for (let k = 0; k < seg.length; k++) {
@@ -744,8 +773,21 @@ window.MishaRenderer = (function () {
             else ctx.lineTo(seg[k][0], seg[k][1]);
           }
           ctx.stroke();
-          ctx.globalAlpha = 0.28;
+          ctx.restore();
+        };
+        const flushSeg = () => {
+          if (seg.length === 0) return;
+          if (!segHasNeg) {
+            drawAreaHalf(posColor, 0, null);
+          } else if (!segHasPos) {
+            drawAreaHalf(negColor, 0, null);
+          } else {
+            if (zeroY > padTop) drawAreaHalf(posColor, padTop, zeroY - padTop);
+            if (zeroY < padTop + plotH) drawAreaHalf(negColor, zeroY, padTop + plotH - zeroY);
+          }
           seg = [];
+          segHasPos = false;
+          segHasNeg = false;
         };
 
         for (let i = 0; i < n; i++) {
@@ -756,11 +798,12 @@ window.MishaRenderer = (function () {
           }
           const mid = (starts[i] + ends[i]) / 2;
           const x = ((mid - start) / span) * w;
-          const y = Math.max(padTop, Math.min(padTop + plotH, toY(tv)));
+          const y = toY(tv);
+          if (tv >= 0) segHasPos = true;
+          else segHasNeg = true;
           seg.push([x, y]);
         }
         flushSeg();
-        ctx.restore();
       } else if (style === "line") {
         ctx.strokeStyle = posColor;
         ctx.lineWidth = 1.5;
@@ -774,7 +817,7 @@ window.MishaRenderer = (function () {
           }
           const mid = (starts[i] + ends[i]) / 2;
           const x = ((mid - start) / span) * w;
-          const y = Math.max(padTop, Math.min(padTop + plotH, toY(tv)));
+          const y = toY(tv);
           if (!penDown) {
             ctx.moveTo(x, y);
             penDown = true;
@@ -789,6 +832,7 @@ window.MishaRenderer = (function () {
           if (tv === null || tv === undefined || !Number.isFinite(tv)) continue;
           const mid = (starts[i] + ends[i]) / 2;
           const x = ((mid - start) / span) * w;
+          if (x < -3 || x > w + 3) continue;
           const y = Math.max(padTop, Math.min(padTop + plotH, toY(tv)));
           ctx.fillStyle = tv >= 0 ? posColor : negColor;
           ctx.beginPath();
@@ -796,12 +840,15 @@ window.MishaRenderer = (function () {
           ctx.fill();
         }
       }
+
+      ctx.restore();
     }
 
     // Horizontal reference lines (misha.browser hlines)
     const hlines = trackCfg.hlines;
     if (Array.isArray(hlines) && hlines.length > 0) {
       let finiteSorted = null;
+      let zStats = null;
       const getFinite = () => {
         if (finiteSorted !== null) return finiteSorted;
         const arr = [];
@@ -813,12 +860,54 @@ window.MishaRenderer = (function () {
         finiteSorted = arr;
         return arr;
       };
+      const getZStats = () => {
+        if (zStats !== null) return zStats;
+        const preZ = computeTransformedValues(trackData.values || [], Object.assign({}, trackCfg, { zscore: false }));
+        let sum = 0;
+        let cnt = 0;
+        for (let i = 0; i < preZ.length; i++) {
+          const v = preZ[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            sum += v;
+            cnt++;
+          }
+        }
+        if (cnt === 0) {
+          zStats = { valid: false, mean: 0, sd: 0 };
+          return zStats;
+        }
+        const mean = sum / cnt;
+        let sq = 0;
+        if (cnt > 1) {
+          for (let i = 0; i < preZ.length; i++) {
+            const v = preZ[i];
+            if (v !== null && v !== undefined && Number.isFinite(v)) {
+              const d = v - mean;
+              sq += d * d;
+            }
+          }
+        }
+        const sd = cnt > 1 ? Math.sqrt(sq / cnt) : 0;
+        zStats = { valid: true, mean, sd };
+        return zStats;
+      };
       ctx.save();
       ctx.font = '9.5px ui-monospace, "SF Mono", Menlo, monospace';
       for (const hl of hlines) {
         let yVal = null;
-        if (hl.y !== undefined && hl.y !== null && Number.isFinite(Number(hl.y))) {
+        if (hl.y !== "" && hl.y !== undefined && hl.y !== null && Number.isFinite(Number(hl.y))) {
           yVal = Number(hl.y);
+          if (logScale) yVal = transformValue(yVal, true);
+          if (zscore) {
+            const st = getZStats();
+            if (!st.valid) {
+              yVal = null;
+            } else if (st.sd > 1e-12) {
+              yVal = (yVal - st.mean) / st.sd;
+            } else {
+              yVal = Math.abs(yVal - st.mean) <= 1e-12 ? 0 : null;
+            }
+          }
         } else if (hl.stat) {
           const fin = getFinite();
           if (fin.length > 0) {
@@ -893,7 +982,7 @@ window.MishaRenderer = (function () {
         hi = mid - 1;
       }
     }
-    if (ans >= 0 && coord <= ends[ans]) {
+    if (ans >= 0 && coord < ends[ans]) {
       return { start: starts[ans], end: ends[ans], value: values[ans] };
     }
     return null;
@@ -918,6 +1007,45 @@ window.MishaRenderer = (function () {
       placed.push({ item, x0, x1, lane, label });
     }
     return { placed, numLanes: Math.max(1, laneEnds.length) };
+  }
+
+  function computeLaneLabelSlots(visible, w, ctx) {
+    const byLane = new Map();
+    for (const p of visible) {
+      let arr = byLane.get(p.lane);
+      if (!arr) {
+        arr = [];
+        byLane.set(p.lane, arr);
+      }
+      arr.push(p);
+    }
+    const slots = new Map();
+    for (const arr of byLane.values()) {
+      arr.sort((a, b) => a.x0 - b.x0);
+      let prevRight = -Infinity;
+      for (let i = 0; i < arr.length; i++) {
+        const p = arr[i];
+        const curEnd = Math.min(w, Math.max(p.x0 + 2, p.x1));
+        if (!p.label) {
+          prevRight = Math.max(prevRight, curEnd);
+          continue;
+        }
+        const nextLeft = i + 1 < arr.length ? Math.max(0, arr[i + 1].x0) : w;
+        const lw = ctx.measureText(p.label).width;
+        const minLeft = Math.max(2, prevRight + 4);
+        const maxRight = Math.min(w - 2, nextLeft - 4);
+        let lx = Math.max(minLeft, p.x0);
+        if (lx + lw > maxRight) lx = Math.max(minLeft, maxRight - lw);
+        const avail = maxRight - lx;
+        if (avail >= 14 && lx < maxRight) {
+          slots.set(p, { x: lx, maxW: avail });
+          prevRight = Math.max(prevRight, curEnd, lx + Math.min(lw, avail));
+        } else {
+          prevRight = Math.max(prevRight, curEnd);
+        }
+      }
+    }
+    return slots;
   }
 
   function drawGeneTrack(canvas, start, end, geneData, theme, hoverX, selection) {
@@ -946,9 +1074,17 @@ window.MishaRenderer = (function () {
     ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "top";
 
+    const visible = [];
     for (const p of placed) {
       const yBase = padTop + p.lane * laneH;
       if (yBase > h) continue;
+      if (p.x1 <= 0 || p.x0 >= w) continue;
+      visible.push(p);
+    }
+    const labelSlots = showLabels ? computeLaneLabelSlots(visible, w, ctx) : null;
+
+    for (const p of visible) {
+      const yBase = padTop + p.lane * laneH;
       const g = p.item;
       const color = g.strand > 0 ? pal.genePlus : g.strand < 0 ? pal.geneMinus : pal.geneNeutral;
       const cx0 = Math.max(0, p.x0);
@@ -980,22 +1116,27 @@ window.MishaRenderer = (function () {
       for (const ex of g.exons) {
         const ex0 = ((ex[0] - start) / span) * w;
         const ex1 = ((ex[1] - start) / span) * w;
-        if (ex1 < 0 || ex0 > w) continue;
+        if (ex1 <= 0 || ex0 >= w) continue;
         const bx = Math.max(0, ex0);
         const bw = Math.max(2, Math.min(w, ex1) - bx);
         ctx.fillRect(bx, yBase + 1, bw, 9);
       }
 
-      // Gene symbol label
-      if (showLabels && p.label) {
+      // Gene symbol label (clipped to lane bounds to avoid colliding with neighbors)
+      const slot = labelSlots ? labelSlots.get(p) : null;
+      if (slot) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(slot.x, yBase + 10, slot.maxW, 13);
+        ctx.clip();
         ctx.fillStyle = pal.text;
-        const lx = Math.max(2, Math.min(w - 50, p.x0));
-        ctx.fillText(p.label, lx, yBase + 11);
+        ctx.fillText(p.label, slot.x, yBase + 11);
+        ctx.restore();
       }
 
       hitBoxes.push({
         x0: cx0,
-        x1: Math.max(cx1, cx0 + (p.label ? p.label.length * 6.5 : 8)),
+        x1: Math.min(w, Math.max(cx1, slot ? slot.x + Math.min(ctx.measureText(p.label).width, slot.maxW) : cx0 + 8)),
         y0: yBase,
         y1: yBase + laneH - 2,
         gene: g,
@@ -1043,6 +1184,7 @@ window.MishaRenderer = (function () {
         if (!counts[i]) continue;
         const x0 = ((bStarts[i] - start) / span) * w;
         const x1 = ((bEnds[i] - start) / span) * w;
+        if (x1 <= 0 || x0 >= w) continue;
         const bh = (counts[i] / maxC) * plotH;
         ctx.fillRect(x0, padTop + plotH - bh, Math.max(1, x1 - x0), bh);
       }
@@ -1067,9 +1209,17 @@ window.MishaRenderer = (function () {
     ctx.font = "10px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "top";
 
+    const visible = [];
     for (const p of placed) {
       const y = padTop + p.lane * laneH;
       if (y > h) continue;
+      if (p.x1 <= 0 || p.x0 >= w) continue;
+      visible.push(p);
+    }
+    const labelSlots = showLabels ? computeLaneLabelSlots(visible, w, ctx) : null;
+
+    for (const p of visible) {
+      const y = padTop + p.lane * laneH;
       const it = p.item;
       let color = baseColor;
       if (it.class && CCRE_COLORS[it.class]) {
@@ -1087,15 +1237,20 @@ window.MishaRenderer = (function () {
       ctx.fillStyle = color;
       ctx.fillRect(bx, y, bw, 8);
 
-      if (showLabels && p.label) {
+      const slot = labelSlots ? labelSlots.get(p) : null;
+      if (slot) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(slot.x, y + 8, slot.maxW, 12);
+        ctx.clip();
         ctx.fillStyle = pal.textMuted;
-        const lx = Math.max(2, Math.min(w - 50, p.x0));
-        ctx.fillText(p.label, lx, y + 9);
+        ctx.fillText(p.label, slot.x, y + 9);
+        ctx.restore();
       }
 
       hitBoxes.push({
         x0: bx,
-        x1: Math.max(bx1, bx + (showLabels && p.label ? p.label.length * 5.8 : 4)),
+        x1: Math.min(w, Math.max(bx1, slot ? slot.x + Math.min(ctx.measureText(p.label).width, slot.maxW) : bx + 4)),
         y0: y,
         y1: y + laneH - 2,
         item: it,
@@ -1186,6 +1341,7 @@ window.MishaRenderer = (function () {
     for (const p of placed) {
       const y = padTop + p.lane * laneH;
       if (y + 11 > h) continue;
+      if (p.x1 <= 0 || p.x0 >= w) continue;
       const it = p.item;
       const bx0 = Math.max(0, p.x0);
       const bx1 = Math.min(w, Math.max(p.x0 + 4, p.x1));
@@ -1195,7 +1351,7 @@ window.MishaRenderer = (function () {
 
       const isPlus = it.strand >= 0;
       const fillCol = isPlus ? "#0ea5e9" : "#f43f5e";
-      const alpha = 0.42 + 0.58 * Math.max(0, Math.min(1, it.rel_score || 0.8));
+      const alpha = 0.42 + 0.58 * Math.max(0, Math.min(1, it.rel_score ?? 0.8));
 
       ctx.save();
       ctx.fillStyle = fillCol;
@@ -1434,8 +1590,8 @@ window.MishaRenderer = (function () {
     let rowBounds = null;
 
     if (scaleMode === "fixed") {
-      globalLo = Number.isFinite(Number(trackCfg.yMin)) ? Number(trackCfg.yMin) : 0;
-      globalHi = Number.isFinite(Number(trackCfg.yMax)) ? Number(trackCfg.yMax) : 10;
+      globalLo = finiteNum(trackCfg.yMin, 0);
+      globalHi = finiteNum(trackCfg.yMax, 10);
       if (globalHi <= globalLo) globalHi = globalLo + 1;
     } else if (scaleMode === "row") {
       rowBounds = new Array(nRows);
@@ -1510,12 +1666,22 @@ window.MishaRenderer = (function () {
     const span = Math.max(1, end - start);
     const imgW = Math.max(1, Math.floor(w));
 
-    // Precompute pixel-x span for each bin once across all rows
+    // Precompute pixel-x span for each bin once across all rows (culling off-screen bins)
     const binX0 = new Int32Array(nBins);
     const binX1 = new Int32Array(nBins);
     for (let i = 0; i < nBins; i++) {
+      if (ends[i] <= start || starts[i] >= end) {
+        binX0[i] = 0;
+        binX1[i] = 0;
+        continue;
+      }
       const a = Math.floor(((starts[i] - start) / span) * imgW);
       const b = Math.ceil(((ends[i] - start) / span) * imgW);
+      if (b <= 0 || a >= imgW) {
+        binX0[i] = 0;
+        binX1[i] = 0;
+        continue;
+      }
       binX0[i] = Math.max(0, Math.min(imgW - 1, a));
       binX1[i] = Math.max(binX0[i] + 1, Math.min(imgW, b));
     }
@@ -1539,10 +1705,11 @@ window.MishaRenderer = (function () {
       colHas.fill(0);
 
       for (let i = 0; i < nBins; i++) {
-        const v = row[i];
-        if (v === null || v === undefined || !Number.isFinite(v)) continue;
         const x0 = binX0[i];
         const x1 = binX1[i];
+        if (x1 <= x0) continue;
+        const v = row[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
         for (let px = x0; px < x1; px++) {
           if (!colHas[px] || (isDiverging ? Math.abs(v) > Math.abs(colVal[px]) : v > colVal[px])) {
             colVal[px] = v;
@@ -1671,7 +1838,7 @@ window.MishaRenderer = (function () {
         hi = mid - 1;
       }
     }
-    if (ans < 0 || coord > ends[ans]) return null;
+    if (ans < 0 || coord >= ends[ans]) return null;
     const rowNames = trackData.row_names || trackData.row_tracks || [];
     const rowTracks = trackData.row_tracks || rowNames;
     return {
@@ -1731,6 +1898,7 @@ window.MishaRenderer = (function () {
       ctx.fillStyle = "#f87171";
       ctx.textBaseline = "middle";
       ctx.fillText(`2D Frags error: ${fragData.error}`, 10, h / 2);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
       return;
     }
 
@@ -1773,6 +1941,10 @@ window.MishaRenderer = (function () {
     const leftCol = theme === "light" ? "#d73027" : "#ef4444";
     const rightCol = theme === "light" ? "#4575b4" : "#60a5fa";
     const midCol = theme === "light" ? "#2c3e50" : "#38bdf8";
+    const diffGainRgb = theme === "light" ? [215, 48, 39] : [248, 113, 113];
+    const diffLossRgb = theme === "light" ? [43, 131, 186] : [56, 189, 248];
+    const diffGainCol = `rgb(${diffGainRgb[0]}, ${diffGainRgb[1]}, ${diffGainRgb[2]})`;
+    const diffLossCol = `rgb(${diffLossRgb[0]}, ${diffLossRgb[1]}, ${diffLossRgb[2]})`;
 
     if (fragData.mode === "density_diff") {
       const posBins = fragData.pos_bins || 0;
@@ -1786,10 +1958,9 @@ window.MishaRenderer = (function () {
         const img = octx.createImageData(posBins, lenBins);
         const px = img.data;
         const absRef = Math.max(1e-12, fragData.abs_p99 || fragData.max_abs || 1);
-        const gain = Math.max(0.25, Math.min(4.0, Number(trackCfg.contrast ?? 1.0)));
+        const gain = Math.max(0.25, Math.min(4.0, finiteNum(trackCfg.contrast, 1.0)));
         const kLog = 6.0 * gain;
         const logDenom = Math.log1p(kLog);
-        const isLight = theme === "light";
         const eps = absRef * 0.01;
         for (let r = 0; r < lenBins; r++) {
           const dstRow = lenBins - 1 - r;
@@ -1802,15 +1973,10 @@ window.MishaRenderer = (function () {
               continue;
             }
             const t = Math.min(1, Math.log1p((av / absRef) * kLog) / logDenom);
-            if (dv > 0) {
-              px[offIdx] = isLight ? 215 : 248;
-              px[offIdx + 1] = isLight ? 48 : 113;
-              px[offIdx + 2] = isLight ? 39 : 113;
-            } else {
-              px[offIdx] = isLight ? 43 : 56;
-              px[offIdx + 1] = isLight ? 131 : 189;
-              px[offIdx + 2] = isLight ? 186 : 248;
-            }
+            const rgb = dv > 0 ? diffGainRgb : diffLossRgb;
+            px[offIdx] = rgb[0];
+            px[offIdx + 1] = rgb[1];
+            px[offIdx + 2] = rgb[2];
             px[offIdx + 3] = Math.round(35 + 220 * t);
           }
         }
@@ -1831,7 +1997,7 @@ window.MishaRenderer = (function () {
         const img = octx.createImageData(posBins, lenBins);
         const px = img.data;
         const isCont = !!fragData.is_continuous;
-        const gain = Math.max(0.25, Math.min(4.0, Number(trackCfg.contrast ?? 1.0)));
+        const gain = Math.max(0.25, Math.min(4.0, finiteNum(trackCfg.contrast, 1.0)));
         const refCont = Math.max(1e-12, fragData.p99 || fragData.p98 || fragData.max_val || 1);
         const kLog = 8.0 * gain;
         const logDenomCont = Math.log1p(kLog);
@@ -1912,9 +2078,9 @@ window.MishaRenderer = (function () {
       }
     } else {
       // Exact / deduplicated scatter mode
-      const dotSize = Math.max(1.2, Math.min(5, Number(trackCfg.dotSize || 2.2)));
+      const dotSize = Math.max(1.2, Math.min(5, finiteNum(trackCfg.dotSize, 2.2)));
       const half = dotSize / 2;
-      const baseAlpha = Math.max(0.1, Math.min(0.95, Number(trackCfg.dotAlpha ?? 0.48)));
+      const baseAlpha = Math.max(0.1, Math.min(0.95, finiteNum(trackCfg.dotAlpha, 0.48)));
 
       const drawSeriesPass = (series, color, minCount, maxCount) => {
         if (!series || !series.x || series.x.length === 0) return;
@@ -2009,8 +2175,8 @@ window.MishaRenderer = (function () {
     ctx.textBaseline = "middle";
     const items = [];
     if (fragData.mode === "density_diff") {
-      items.push({ col: leftCol, label: "+gain" });
-      items.push({ col: rightCol, label: "\u2212loss" });
+      items.push({ col: diffGainCol, label: "+gain" });
+      items.push({ col: diffLossCol, label: "\u2212loss" });
     } else if (fragData.feature === "midpoint") {
       items.push({ col: midCol, label: "mid" });
     } else {

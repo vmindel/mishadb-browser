@@ -11,7 +11,7 @@
     <!-- Top IGV-style Navigation Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle Track Explorer (B)">
+        <button id="btn-toggle-sidebar" type="button" class="icon-btn" title="Toggle Track Explorer (B)" aria-label="Toggle track explorer sidebar">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 3.5h12M2 8h12M2 12.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
         </button>
         <div class="brand">
@@ -19,18 +19,18 @@
           <span class="brand-name">Misha Browser</span>
           <button id="genome-badge" type="button" class="badge badge-genome db-badge-btn" title="Manage mounted datasets or switch root DB">...</button>
         </div>
-        <button id="btn-reload-db" class="icon-btn" title="Reload Misha DB catalog (gdb_reload)">
+        <button id="btn-reload-db" type="button" class="icon-btn" title="Reload Misha DB catalog (gdb_reload)" aria-label="Reload Misha DB catalog">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.7h-2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </div>
 
       <div class="topbar-center">
         <div class="nav-group">
-          <button id="btn-back" class="icon-btn" title="Back" disabled>&#9664;</button>
-          <button id="btn-forward" class="icon-btn" title="Forward" disabled>&#9654;</button>
+          <button id="btn-back" type="button" class="icon-btn" title="Back" aria-label="Navigate back" disabled>&#9664;</button>
+          <button id="btn-forward" type="button" class="icon-btn" title="Forward" aria-label="Navigate forward" disabled>&#9654;</button>
         </div>
 
-        <select id="chrom-select" class="chrom-select" title="Chromosome"></select>
+        <select id="chrom-select" class="chrom-select" title="Chromosome" aria-label="Chromosome"></select>
 
         <div class="search-wrap">
           <input
@@ -40,61 +40,62 @@
             placeholder="Gene symbol or chr:start-end (press /)"
             autocomplete="off"
             spellcheck="false"
+            aria-label="Locus or gene search"
           />
-          <button id="btn-go" class="btn btn-primary btn-sm">Go</button>
+          <button id="btn-go" type="button" class="btn btn-primary btn-sm">Go</button>
           <div id="search-dropdown" class="search-dropdown hidden"></div>
         </div>
 
         <div class="zoom-group">
-          <button id="btn-zoom-out" class="icon-btn" title="Zoom out 2x (-)">&#8722;</button>
+          <button id="btn-zoom-out" type="button" class="icon-btn" title="Zoom out 2x (-)" aria-label="Zoom out 2x">&#8722;</button>
           <span id="span-readout" class="span-readout">--</span>
-          <button id="btn-zoom-in" class="icon-btn" title="Zoom in 2x (+)">+</button>
-          <button id="btn-whole-chrom" class="icon-btn" title="Whole chromosome">&#10530;</button>
+          <button id="btn-zoom-in" type="button" class="icon-btn" title="Zoom in 2x (+)" aria-label="Zoom in 2x">+</button>
+          <button id="btn-whole-chrom" type="button" class="icon-btn" title="Whole chromosome" aria-label="Zoom to whole chromosome">&#10530;</button>
         </div>
 
         <div id="peak-nav-pill" class="peak-nav-pill hidden" title="Peak queue navigation ([ prev, ] next)">
-          <button id="btn-peak-prev" class="tiny-btn" title="Previous region ([)">&#9664;</button>
+          <button id="btn-peak-prev" type="button" class="tiny-btn" title="Previous region ([)" aria-label="Previous region">&#9664;</button>
           <span id="peak-nav-label" class="peak-nav-label">1 / 1</span>
-          <button id="btn-peak-next" class="tiny-btn" title="Next region (])">&#9654;</button>
+          <button id="btn-peak-next" type="button" class="tiny-btn" title="Next region (])" aria-label="Next region">&#9654;</button>
         </div>
       </div>
 
       <div class="topbar-right">
         <div class="bookmark-wrap">
-          <button id="btn-bookmark-star" class="icon-btn" title="Bookmark current locus">&#9734;</button>
-          <button id="btn-bookmarks-menu" class="btn btn-ghost btn-sm" title="Saved bookmarks">Bookmarks &#9662;</button>
+          <button id="btn-bookmark-star" type="button" class="icon-btn" title="Bookmark current locus" aria-label="Bookmark current locus">&#9734;</button>
+          <button id="btn-bookmarks-menu" type="button" class="btn btn-ghost btn-sm" title="Saved bookmarks">Bookmarks &#9662;</button>
           <div id="bookmarks-popover" class="popover hidden"></div>
         </div>
 
         <div class="menu-wrap">
-          <button id="btn-sessions-menu" class="btn btn-ghost btn-sm" title="Sessions, Presets &amp; YAML Config">Sessions &#9662;</button>
+          <button id="btn-sessions-menu" type="button" class="btn btn-ghost btn-sm" title="Sessions, Presets &amp; YAML Config">Sessions &#9662;</button>
           <div id="sessions-popover" class="popover menu-popover hidden"></div>
           <input id="session-import-input" type="file" accept=".json" style="display:none" />
           <input id="yaml-import-input" type="file" accept=".yaml,.yml" style="display:none" />
         </div>
 
-        <button id="btn-share-link" class="btn btn-ghost btn-sm" title="Copy shareable link (locus + tracks + settings)">
+        <button id="btn-share-link" type="button" class="btn btn-ghost btn-sm" title="Copy shareable link (locus + tracks + settings)">
           Share
         </button>
 
-        <button id="btn-open-db" class="btn btn-ghost btn-sm db-topbar-btn" title="Mount Misha Datasets or Switch Root DB">
+        <button id="btn-open-db" type="button" class="btn btn-ghost btn-sm db-topbar-btn" title="Mount Misha Datasets or Switch Root DB">
           + DB / Datasets
         </button>
-        <button id="btn-open-model" class="btn btn-ghost btn-sm" title="Load ML Model Checkpoint or Create In-Silico Sequence Edit">
+        <button id="btn-open-model" type="button" class="btn btn-ghost btn-sm" title="Load ML Model Checkpoint or Create In-Silico Sequence Edit">
           + ML Model
         </button>
-        <button id="btn-open-frags" class="btn btn-ghost btn-sm" title="Load 2D Fragment Store (.frags.npz from pyvplot) for cut-end V-plots">
+        <button id="btn-open-frags" type="button" class="btn btn-ghost btn-sm" title="Load 2D Fragment Store (.frags.npz from pyvplot) for cut-end V-plots">
           + 2D Frags
         </button>
-        <button id="btn-open-pssm" class="btn btn-accent btn-sm" title="Scan a PSSM / PWM motif (IUPAC, JASPAR, MEME, HOMER)">
+        <button id="btn-open-pssm" type="button" class="btn btn-accent btn-sm" title="Scan a PSSM / PWM motif (IUPAC, JASPAR, MEME, HOMER)">
           + PSSM
         </button>
-        <button id="btn-open-expr" class="btn btn-ghost btn-sm" title="Create Live Expression, Virtual Track, or Heatmap">
+        <button id="btn-open-expr" type="button" class="btn btn-ghost btn-sm" title="Create Live Expression, Virtual Track, or Heatmap">
           + Expr / VTrack
         </button>
 
         <div class="menu-wrap">
-          <button id="btn-copy-menu" class="btn btn-ghost btn-sm" title="Copy share link, DNA FASTA, pymisha code, YAML, or PNG">Export &#9662;</button>
+          <button id="btn-copy-menu" type="button" class="btn btn-ghost btn-sm" title="Copy share link, DNA FASTA, pymisha code, YAML, or PNG">Export &#9662;</button>
           <div id="copy-popover" class="popover menu-popover hidden">
             <button type="button" class="menu-item" id="act-copy-link">Copy shareable view link</button>
             <button type="button" class="menu-item" id="act-copy-locus">Copy locus coordinates</button>
@@ -108,7 +109,7 @@
           </div>
         </div>
 
-        <button id="btn-theme" class="icon-btn" title="Toggle Dark / Light theme">&#9788;</button>
+        <button id="btn-theme" type="button" class="icon-btn" title="Toggle Dark / Light theme" aria-label="Toggle dark or light theme">&#9788;</button>
       </div>
     </header>
 
@@ -125,19 +126,19 @@
           />
         </div>
 
-        <div class="sidebar-tabs">
-          <button class="stab active" data-tab="tracks">Tracks <span id="count-tracks" class="tab-count">0</span></button>
-          <button class="stab" data-tab="intervals">Intervals <span id="count-intervals" class="tab-count">0</span></button>
-          <button class="stab" data-tab="pssms">Motifs <span id="count-pssms" class="tab-count">0</span></button>
-          <button class="stab" data-tab="vtracks">VTracks <span id="count-vtracks" class="tab-count">0</span></button>
-          <button class="stab" data-tab="models">Models <span id="count-models" class="tab-count">0</span></button>
-          <button class="stab" data-tab="peaks">Peaks <span id="count-peaks" class="tab-count">0</span></button>
+        <div class="sidebar-tabs" role="tablist" aria-label="Explorer sections">
+          <button type="button" role="tab" aria-selected="true" class="stab active" data-tab="tracks">Tracks <span id="count-tracks" class="tab-count">0</span></button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="intervals">Intervals <span id="count-intervals" class="tab-count">0</span></button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="pssms">Motifs <span id="count-pssms" class="tab-count">0</span></button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="vtracks">VTracks <span id="count-vtracks" class="tab-count">0</span></button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="models">Models <span id="count-models" class="tab-count">0</span></button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="peaks">Peaks <span id="count-peaks" class="tab-count">0</span></button>
         </div>
 
         <div id="panel-tracks" class="sidebar-panel active">
           <div class="vtrack-toolbar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-            <button id="btn-new-heatmap-sidebar" class="btn btn-accent btn-sm" style="width:100%" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ Heatmap</button>
-            <button id="btn-load-frags-sidebar" class="btn btn-ghost btn-sm" style="width:100%" title="Load pyvplot .frags.npz 2D fragment store">+ 2D Frags</button>
+            <button id="btn-new-heatmap-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ Heatmap</button>
+            <button id="btn-load-frags-sidebar" type="button" class="btn btn-ghost btn-sm" style="width:100%" title="Load pyvplot .frags.npz 2D fragment store">+ 2D Frags</button>
           </div>
           <div id="frag-stores-section" class="frag-stores-section hidden">
             <div class="ml-section-hdr">
@@ -154,22 +155,22 @@
 
         <div id="panel-pssms" class="sidebar-panel">
           <div class="vtrack-toolbar">
-            <button id="btn-new-pssm-sidebar" class="btn btn-accent btn-sm" style="width:100%">+ Add / Import PSSM</button>
+            <button id="btn-new-pssm-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%">+ Add / Import PSSM</button>
           </div>
           <div id="pssm-list" class="list-container"></div>
         </div>
 
         <div id="panel-vtracks" class="sidebar-panel">
           <div class="vtrack-toolbar">
-            <button id="btn-new-vtrack-sidebar" class="btn btn-accent btn-sm" style="width:100%">+ Create Virtual Track</button>
+            <button id="btn-new-vtrack-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%">+ Create Virtual Track</button>
           </div>
           <div id="vtrack-list" class="list-container"></div>
         </div>
 
         <div id="panel-models" class="sidebar-panel">
           <div class="vtrack-toolbar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-            <button id="btn-load-model-sidebar" class="btn btn-accent btn-sm" style="width:100%" title="Load a CutHeadV4 or Cherimoya checkpoint">+ Load Model</button>
-            <button id="btn-new-edit-sidebar" class="btn btn-ghost btn-sm" style="width:100%" title="Create an in-silico sequence edit (KO / shuffle / implant)">+ Perturb</button>
+            <button id="btn-load-model-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%" title="Load a CutHeadV4 or Cherimoya checkpoint">+ Load Model</button>
+            <button id="btn-new-edit-sidebar" type="button" class="btn btn-ghost btn-sm" style="width:100%" title="Create an in-silico sequence edit (KO / shuffle / implant)">+ Perturb</button>
           </div>
           <div id="ml-status-bar" class="ml-status-bar"></div>
           <div id="model-compare-bar" class="hidden"></div>
@@ -188,17 +189,17 @@
         </div>
 
         <div id="panel-peaks" class="sidebar-panel">
-          <div class="peak-subtabs">
-            <button type="button" class="psub active" data-psub="screen">gscreen</button>
-            <button type="button" class="psub" data-psub="bed">Paste / BED</button>
+          <div class="peak-subtabs" role="tablist" aria-label="Peak region source">
+            <button type="button" role="tab" aria-selected="true" class="psub active" data-psub="screen">gscreen</button>
+            <button type="button" role="tab" aria-selected="false" class="psub" data-psub="bed">Paste / BED</button>
           </div>
 
           <div id="ppanel-screen" class="peak-subpanel active">
             <div class="peak-form-row">
-              <label>Quick threshold from track</label>
+              <label for="scr-track-select">Quick threshold from track</label>
               <div style="display:flex;gap:4px;">
                 <select id="scr-track-select" style="flex:1;height:25px;font-size:11px;"></select>
-                <select id="scr-pct" style="width:70px;height:25px;font-size:11px;">
+                <select id="scr-pct" style="width:70px;height:25px;font-size:11px;" aria-label="Threshold percentile">
                   <option value="0.99">99%</option>
                   <option value="0.995">99.5%</option>
                   <option value="0.999" selected>99.9%</option>
@@ -208,15 +209,15 @@
               </div>
             </div>
             <div class="peak-form-row">
-              <label>gscreen Expression</label>
+              <label for="scr-expr">gscreen Expression</label>
               <textarea id="scr-expr" rows="2" spellcheck="false" placeholder="e.g. mesc.checn.bw20bin.hand1_1 > 0.5" style="width:100%;padding:5px 6px;font-family:var(--font-mono);font-size:11px;"></textarea>
             </div>
             <div style="display:grid;grid-template-columns:1fr 78px;gap:5px;margin-bottom:6px;">
-              <select id="scr-scope" style="height:25px;font-size:11px;">
+              <select id="scr-scope" style="height:25px;font-size:11px;" aria-label="gscreen scope">
                 <option value="chrom" selected>Current chrom</option>
                 <option value="all">Whole genome</option>
               </select>
-              <select id="scr-iter" style="height:25px;font-size:11px;" title="gscreen iterator bin size">
+              <select id="scr-iter" style="height:25px;font-size:11px;" title="gscreen iterator bin size" aria-label="gscreen iterator bin size">
                 <option value="20" selected>20 bp</option>
                 <option value="50">50 bp</option>
                 <option value="100">100 bp</option>
@@ -230,10 +231,10 @@
           <div id="ppanel-bed" class="peak-subpanel">
             <div class="peak-form-row">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
-                <label style="margin:0;">BED lines or chr:start-end</label>
+                <label for="bed-paste-input" style="margin:0;">BED lines or chr:start-end</label>
                 <label class="btn btn-ghost btn-sm" style="height:20px;padding:0 6px;font-size:10.5px;margin:0;cursor:pointer;">
                   Upload
-                  <input id="bed-file-input" type="file" accept=".bed,.tsv,.txt,.csv" style="display:none" />
+                  <input id="bed-file-input" type="file" accept=".bed,.tsv,.txt,.csv" class="sr-only" />
                 </label>
               </div>
               <textarea id="bed-paste-input" rows="4" spellcheck="false" placeholder="chr11:57826712-57831706&#10;chr1&#9;3670000&#9;3672000&#9;Peak1" style="width:100%;padding:5px 6px;font-family:var(--font-mono);font-size:11px;"></textarea>
@@ -244,14 +245,14 @@
           <div class="peak-queue-bar">
             <span id="peak-queue-meta" class="gutter-sub">No regions loaded</span>
             <div style="display:flex;align-items:center;gap:4px;">
-              <select id="peak-pad" class="mini-select" title="Flanking padding when jumping to a region">
+              <select id="peak-pad" class="mini-select" title="Flanking padding when jumping to a region" aria-label="Flanking padding">
                 <option value="500">&plusmn;500bp</option>
                 <option value="2000" selected>&plusmn;2kb</option>
                 <option value="5000">&plusmn;5kb</option>
                 <option value="10000">&plusmn;10kb</option>
                 <option value="25000">&plusmn;25kb</option>
               </select>
-              <button type="button" id="btn-clear-peaks" class="tiny-btn close" title="Clear peak list">&times;</button>
+              <button type="button" id="btn-clear-peaks" class="tiny-btn close" title="Clear peak list" aria-label="Clear peak list">&times;</button>
             </div>
           </div>
           <div id="peak-error" class="form-error hidden" style="margin:4px 0;"></div>
@@ -320,29 +321,29 @@
   <div id="track-popover" class="popover track-popover hidden"></div>
 
   <!-- Hover Tooltip -->
-  <div id="tooltip" class="tooltip hidden"></div>
+  <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
 
   <!-- Modal: Live Expression & Virtual Track Editor -->
-  <div id="expr-modal" class="modal-backdrop hidden">
+  <div id="expr-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Expression, Virtual Track, PSSM, and Heatmap Editor">
     <div class="modal-card">
       <div class="modal-header">
-        <div class="modal-tabs">
-          <button class="mtab active" data-mtab="expr">Live Expression</button>
-          <button class="mtab" data-mtab="vtrack">Virtual Track</button>
-          <button class="mtab" data-mtab="pssm">PSSM / Motif Scan</button>
-          <button class="mtab" data-mtab="heatmap">Heatmap Row</button>
+        <div class="modal-tabs" role="tablist" aria-label="Track editor tools">
+          <button type="button" role="tab" aria-selected="true" class="mtab active" data-mtab="expr">Live Expression</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="vtrack">Virtual Track</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="pssm">PSSM / Motif Scan</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="heatmap">Heatmap Row</button>
         </div>
-        <button id="btn-close-modal" class="icon-btn">&times;</button>
+        <button id="btn-close-modal" type="button" class="icon-btn" aria-label="Close modal">&times;</button>
       </div>
 
       <!-- Tab 1: Live Expression -->
       <div id="mpanel-expr" class="modal-body active">
         <div class="form-row">
-          <label>Track Label</label>
+          <label for="expr-label">Track Label</label>
           <input id="expr-label" type="text" placeholder="e.g. log2(Hand1 + 1) - log2(Hand1+Hoxa11 + 1)" />
         </div>
         <div class="form-row">
-          <label>Misha Python/NumPy Expression</label>
+          <label for="expr-formula">Misha Python/NumPy Expression</label>
           <textarea id="expr-formula" rows="3" spellcheck="false" placeholder="np.log2(track_a + 1) - np.log2(track_b + 1)"></textarea>
           <div class="form-hint">
             Element-wise NumPy expressions: <code>np.log2(x + 1)</code>, <code>np.where(np.isnan(x), 0, x)</code>, <code>np.maximum(a, b)</code>, <code>&amp;</code>, <code>|</code>. Avoid R functions (<code>ifelse</code>, <code>is.na</code>) or array reducers (<code>np.mean(x)</code>).
@@ -350,7 +351,7 @@
         </div>
 
         <div class="form-row">
-          <label>Insert Track / VTrack into Formula</label>
+          <label for="expr-insert-select">Insert Track / VTrack into Formula</label>
           <div class="insert-bar">
             <select id="expr-insert-select"></select>
             <button id="btn-expr-insert" class="btn btn-ghost btn-sm" type="button">Insert</button>
@@ -370,7 +371,7 @@
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Bin Size</label>
+            <label for="expr-binsize">Bin Size</label>
             <select id="expr-binsize">
               <option value="auto" selected>Auto (pixel)</option>
               <option value="1">1 bp</option>
@@ -383,7 +384,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Style</label>
+            <label for="expr-style">Style</label>
             <select id="expr-style">
               <option value="area" selected>Area</option>
               <option value="bar">Bar</option>
@@ -392,7 +393,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Color</label>
+            <label for="expr-color">Color</label>
             <input id="expr-color" type="color" value="#38bdf8" />
           </div>
         </div>
@@ -433,7 +434,7 @@
         <!-- Source Picker (Tracks or Intervals) -->
         <div id="vt-src-section" class="form-row">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <label id="vt-src-label" style="margin:0;">Source Track</label>
+            <label id="vt-src-label" for="vt-src-search" style="margin:0;">Source Track</label>
             <span id="vt-src-selected-pill" class="vt-selected-pill">None selected</span>
           </div>
           <input id="vt-src-search" type="search" placeholder="Filter source tracks..." autocomplete="off" />
@@ -445,11 +446,11 @@
         <div id="vt-kmer-section" class="hidden">
           <div class="form-grid-2">
             <div class="form-row">
-              <label>k-mer Sequence (A/C/G/T)</label>
+              <label for="vt-kmer">k-mer Sequence (A/C/G/T)</label>
               <input id="vt-kmer" type="text" value="CG" placeholder="e.g. CG, G, GATC" spellcheck="false" />
             </div>
             <div class="form-row">
-              <label>Strand</label>
+              <label for="vt-strand">Strand</label>
               <select id="vt-strand">
                 <option value="0" selected>Both strands (0)</option>
                 <option value="1">Forward (+1, avoids palindrome 2x)</option>
@@ -468,11 +469,11 @@
         <!-- Function + Name -->
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Function (func)</label>
+            <label for="vt-func">Function (func)</label>
             <select id="vt-func"></select>
           </div>
           <div class="form-row">
-            <label>Virtual Track Name <span class="label-hint">(auto-filled, editable)</span></label>
+            <label for="vt-name">Virtual Track Name <span class="label-hint">(auto-filled, editable)</span></label>
             <input id="vt-name" type="text" placeholder="e.g. hand1_sum_500bp" spellcheck="false" />
           </div>
         </div>
@@ -491,11 +492,11 @@
           </div>
           <div class="form-grid-2">
             <div class="form-row" style="margin-bottom:0;">
-              <label style="font-weight:500;">Upstream (sshift, bp)</label>
+              <label for="vt-sshift" style="font-weight:500;">Upstream (sshift, bp)</label>
               <input id="vt-sshift" type="number" value="0" step="100" />
             </div>
             <div class="form-row" style="margin-bottom:0;">
-              <label style="font-weight:500;">Downstream (eshift, bp)</label>
+              <label for="vt-eshift" style="font-weight:500;">Downstream (eshift, bp)</label>
               <input id="vt-eshift" type="number" value="0" step="100" />
             </div>
           </div>
@@ -519,11 +520,11 @@
       <div id="mpanel-pssm" class="modal-body">
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Motif Name</label>
+            <label for="pssm-name">Motif Name</label>
             <input id="pssm-name" type="text" placeholder="e.g. HAND1_Ebox or MY_MOTIF" spellcheck="false" />
           </div>
           <div class="form-row">
-            <label>Input Format</label>
+            <label for="pssm-fmt">Input Format</label>
             <select id="pssm-fmt">
               <option value="iupac" selected>IUPAC Consensus (e.g. CAGCTG)</option>
               <option value="auto">Paste JASPAR / MEME / HOMER / Matrix</option>
@@ -537,10 +538,10 @@
 
         <div class="form-row">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <label style="margin:0;">Motif Sequence or Matrix</label>
+            <label for="pssm-content" style="margin:0;">Motif Sequence or Matrix</label>
             <label class="btn btn-ghost btn-sm" style="height:22px;padding:0 7px;font-size:11px;margin:0;cursor:pointer;">
               Upload file...
-              <input id="pssm-file-input" type="file" accept=".jaspar,.pfm,.meme,.motif,.txt,.tsv,.csv" style="display:none" />
+              <input id="pssm-file-input" type="file" accept=".jaspar,.pfm,.meme,.motif,.txt,.tsv,.csv" class="sr-only" />
             </label>
           </div>
           <textarea id="pssm-content" rows="4" spellcheck="false" placeholder="CAGCTG  (or paste JASPAR / MEME / HOMER / A C G T probabilities)">CAGCTG</textarea>
@@ -555,7 +556,7 @@
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Track View</label>
+            <label for="pssm-view-mode">Track View</label>
             <select id="pssm-view-mode">
               <option value="hits" selected>Oriented Motif Hits</option>
               <option value="score">Continuous PWM Score</option>
@@ -563,11 +564,11 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Prior</label>
-            <input id="pssm-prior" type="number" value="0.01" step="0.005" min="0.0001" max="0.4" />
+            <label for="pssm-prior">Prior</label>
+            <input id="pssm-prior" type="number" min="0.0001" max="0.4999" step="any" value="0.01" />
           </div>
           <div class="form-row">
-            <label>Hit Threshold (<span id="pssm-thresh-label">85%</span>)</label>
+            <label for="pssm-thresh">Hit Threshold (<span id="pssm-thresh-label">85%</span>)</label>
             <input id="pssm-thresh" type="range" min="55" max="100" value="85" step="1" style="width:100%;margin-top:6px;" />
           </div>
         </div>
@@ -582,13 +583,13 @@
       <!-- Tab 4: Multi-Track Heatmap Row -->
       <div id="mpanel-heatmap" class="modal-body">
         <div class="form-row">
-          <label>Heatmap Label</label>
+          <label for="hm-label">Heatmap Label</label>
           <input id="hm-label" type="text" placeholder="e.g. Gastrulation ATAC Metacells" />
         </div>
 
         <div class="form-row">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <label style="margin:0;">Match DB Tracks / VTracks <span class="label-hint">(substring or /regex/)</span></label>
+            <label for="hm-filter" style="margin:0;">Match DB Tracks / VTracks <span class="label-hint">(substring or /regex/)</span></label>
             <span id="hm-match-count" class="vt-selected-pill">0 matching</span>
           </div>
           <div class="insert-bar" style="margin-bottom:5px;">
@@ -610,7 +611,7 @@
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Colormap</label>
+            <label for="hm-colormap">Colormap</label>
             <select id="hm-colormap">
               <option value="viridis" selected>Viridis</option>
               <option value="magma">Magma</option>
@@ -621,7 +622,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Transform</label>
+            <label for="hm-transform">Transform</label>
             <select id="hm-transform">
               <option value="none" selected>Raw</option>
               <option value="log2">log2(|x| + 1)</option>
@@ -629,7 +630,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Color Scale</label>
+            <label for="hm-scale">Color Scale</label>
             <select id="hm-scale">
               <option value="p98" selected>Auto (0–98th %ile)</option>
               <option value="auto">Auto (min–max)</option>
@@ -640,7 +641,7 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Bin Size</label>
+            <label for="hm-binsize">Bin Size</label>
             <select id="hm-binsize">
               <option value="auto" selected>Auto (pixel)</option>
               <option value="20">20 bp</option>
@@ -651,7 +652,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Aggregator (func)</label>
+            <label for="hm-func">Aggregator (func)</label>
             <select id="hm-func">
               <option value="auto" selected>Auto (sum sparse / avg dense)</option>
               <option value="sum">sum</option>
@@ -672,22 +673,22 @@
   </div>
 
   <!-- Modal: ML Model Loader & In-Silico Perturbation -->
-  <div id="model-modal" class="modal-backdrop hidden">
+  <div id="model-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="ML Models, In-Silico Perturbation, and 2D Fragments">
     <div class="modal-card">
       <div class="modal-header">
-        <div class="modal-tabs">
-          <button class="mtab active" data-mltab="load">Load Checkpoint</button>
-          <button class="mtab" data-mltab="perturb">In-Silico Perturbation</button>
-          <button class="mtab" data-mltab="frags">2D Fragments</button>
+        <div class="modal-tabs" role="tablist" aria-label="Model and fragment tools">
+          <button type="button" role="tab" aria-selected="true" class="mtab active" data-mltab="load">Load Checkpoint</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mltab="perturb">In-Silico Perturbation</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mltab="frags">2D Fragments</button>
         </div>
-        <button id="btn-close-model-modal" class="icon-btn">&times;</button>
+        <button id="btn-close-model-modal" type="button" class="icon-btn" aria-label="Close model modal">&times;</button>
       </div>
 
       <!-- Tab 1: Load ML Checkpoint -->
       <div id="mlpanel-load" class="modal-body active">
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Model Adapter</label>
+            <label for="ml-adapter">Model Adapter</label>
             <select id="ml-adapter">
               <option value="cuthead" selected>CutHeadV4 (.best.pt or run dir)</option>
               <option value="cuthead_runs">CutHeadV4 Run Ladder (parent dir)</option>
@@ -695,14 +696,14 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Model Alias <span class="label-hint">(optional, auto-inferred)</span></label>
+            <label for="ml-alias">Model Alias <span class="label-hint">(optional, auto-inferred)</span></label>
             <input id="ml-alias" type="text" placeholder="e.g. klf5, ar_wt" spellcheck="false" />
           </div>
         </div>
 
         <div class="form-row">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <label style="margin:0;">Checkpoint File or Run Directory Path</label>
+            <label for="ml-path" style="margin:0;">Checkpoint File or Run Directory Path</label>
             <button type="button" id="btn-ml-scan" class="btn btn-ghost btn-sm" style="height:22px;padding:0 7px;font-size:11px;">Scan Dir</button>
           </div>
           <input id="ml-path" type="text" placeholder="/Volumes/barkailab/.../best.pt or run_root/" spellcheck="false" />
@@ -711,7 +712,7 @@
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Device</label>
+            <label for="ml-device">Device</label>
             <select id="ml-device">
               <option value="auto" selected>Auto (cuda &rarr; mps &rarr; cpu)</option>
               <option value="cuda">CUDA GPU</option>
@@ -720,7 +721,7 @@
             </select>
           </div>
           <div class="form-row">
-            <label>AMP Precision</label>
+            <label for="ml-amp">AMP Precision</label>
             <select id="ml-amp">
               <option value="auto" selected>Auto (bf16 on CUDA)</option>
               <option value="bf16">bf16</option>
@@ -729,30 +730,30 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Batch Size</label>
+            <label for="ml-batch">Batch Size</label>
             <input id="ml-batch" type="number" min="1" max="512" value="32" />
           </div>
         </div>
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Stride (bp) <span class="label-hint">(blank = full span)</span></label>
+            <label for="ml-stride">Stride (bp) <span class="label-hint">(blank = full span)</span></label>
             <input id="ml-stride" type="number" min="1" placeholder="1000" />
           </div>
           <div class="form-row" id="ml-cuthead-cond-wrap">
-            <label>Condition (cond)</label>
+            <label for="ml-cond">Condition (cond)</label>
             <input id="ml-cond" type="text" value="0" placeholder="0 or name" />
           </div>
           <div class="form-row" id="ml-cuthead-bc-wrap">
-            <label>Bias Center <span class="label-hint">(legacy optional)</span></label>
+            <label for="ml-bias-center">Bias Center <span class="label-hint">(legacy optional)</span></label>
             <input id="ml-bias-center" type="text" placeholder="None / float" />
           </div>
           <div class="form-row hidden" id="ml-cheri-track-wrap">
-            <label>Track Index</label>
+            <label for="ml-track-idx">Track Index</label>
             <input id="ml-track-idx" type="number" min="0" value="0" />
           </div>
           <div class="form-row hidden" id="ml-cheri-group-wrap">
-            <label>Group Index <span class="label-hint">(optional)</span></label>
+            <label for="ml-group-idx">Group Index <span class="label-hint">(optional)</span></label>
             <input id="ml-group-idx" type="number" min="0" placeholder="auto" />
           </div>
         </div>
@@ -785,11 +786,11 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Edit Label</label>
+            <label for="ed-name">Edit Label</label>
             <input id="ed-name" type="text" placeholder="e.g. KLF5_motif_KO" spellcheck="false" />
           </div>
           <div class="form-row">
-            <label>Operation</label>
+            <label for="ed-op">Operation</label>
             <select id="ed-op">
               <option value="shuffle" selected>Shuffle (k-mer preserving KO)</option>
               <option value="delete">Delete span</option>
@@ -802,15 +803,15 @@
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Chromosome</label>
+            <label for="ed-chrom">Chromosome</label>
             <input id="ed-chrom" type="text" spellcheck="false" />
           </div>
           <div class="form-row">
-            <label>Start (0-based)</label>
+            <label for="ed-start">Start (0-based)</label>
             <input id="ed-start" type="number" min="0" />
           </div>
           <div class="form-row" id="ed-end-wrap">
-            <label>End (half-open)</label>
+            <label for="ed-end">End (half-open)</label>
             <input id="ed-end" type="number" min="1" />
           </div>
         </div>
@@ -823,7 +824,7 @@
 
         <div id="ed-shuffle-opts" class="form-grid-2">
           <div class="form-row">
-            <label>Preserve k-mer (k)</label>
+            <label for="ed-k">Preserve k-mer (k)</label>
             <select id="ed-k">
               <option value="1">1 (mononucleotide)</option>
               <option value="2" selected>2 (dinucleotide)</option>
@@ -831,19 +832,19 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Random Seed</label>
+            <label for="ed-seed">Random Seed</label>
             <input id="ed-seed" type="number" value="60427" />
           </div>
         </div>
 
         <div id="ed-seq-opts" class="form-row hidden">
-          <label>DNA Sequence (A/C/G/T/N)</label>
+          <label for="ed-seq">DNA Sequence (A/C/G/T/N)</label>
           <textarea id="ed-seq" rows="2" spellcheck="false" placeholder="e.g. GGGTGTGG or AAAAAAAAAA"></textarea>
         </div>
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label>Length-Change Anchor</label>
+            <label for="ed-anchor">Length-Change Anchor</label>
             <select id="ed-anchor">
               <option value="center" selected>center</option>
               <option value="left">left</option>
@@ -852,11 +853,11 @@
             </select>
           </div>
           <div class="form-row">
-            <label>Target Model</label>
+            <label for="ed-model-select">Target Model</label>
             <select id="ed-model-select"></select>
           </div>
           <div class="form-row">
-            <label>Target Head</label>
+            <label for="ed-head-select">Target Head</label>
             <select id="ed-head-select"></select>
           </div>
         </div>
@@ -885,7 +886,7 @@
       <div id="mlpanel-frags" class="modal-body">
         <div class="form-row">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <label style="margin:0;">FragmentStore File or Directory Path (<code>.frags.npz</code>)</label>
+            <label for="frag-path" style="margin:0;">FragmentStore File or Directory Path (<code>.frags.npz</code>)</label>
             <button type="button" id="btn-frag-scan" class="btn btn-ghost btn-sm" style="height:22px;padding:0 7px;font-size:11px;">Scan Dir</button>
           </div>
           <input id="frag-path" type="text" placeholder="/Volumes/barkailab/vovam/runs/frags/yeast_FL.frags.npz" spellcheck="false" />
@@ -894,11 +895,11 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Store Alias <span class="label-hint">(optional, auto-inferred)</span></label>
+            <label for="frag-alias">Store Alias <span class="label-hint">(optional, auto-inferred)</span></label>
             <input id="frag-alias" type="text" placeholder="e.g. yeast_FL, mAR_dLBD" spellcheck="false" />
           </div>
           <div class="form-row">
-            <label>Default Feature</label>
+            <label for="frag-feature">Default Feature</label>
             <select id="frag-feature">
               <option value="cuts" selected>Cut ends (left=red, right=blue)</option>
               <option value="midpoint">Fragment midpoints</option>
@@ -910,11 +911,11 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label>Min Fragment Length (bp)</label>
+            <label for="frag-min-len">Min Fragment Length (bp)</label>
             <input id="frag-min-len" type="number" min="1" max="2000" value="20" />
           </div>
           <div class="form-row">
-            <label>Max Fragment Length (bp)</label>
+            <label for="frag-max-len">Max Fragment Length (bp)</label>
             <input id="frag-max-len" type="number" min="10" max="5000" value="300" />
           </div>
         </div>
@@ -934,14 +935,14 @@
   </div>
 
   <!-- Modal: Runtime Dataset Mounting & Root DB Switching -->
-  <div id="db-modal" class="modal-backdrop hidden">
+  <div id="db-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Manage Mounted Datasets and Root DB">
     <div class="modal-card db-modal-card">
       <div class="modal-header">
-        <div class="modal-tabs">
-          <button type="button" class="mtab active" data-dbtab="datasets">Mount Datasets</button>
-          <button type="button" class="mtab" data-dbtab="switch">Switch Root DB</button>
+        <div class="modal-tabs" role="tablist" aria-label="Database actions">
+          <button type="button" role="tab" aria-selected="true" class="mtab active" data-dbtab="datasets">Mount Datasets</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-dbtab="switch">Switch Root DB</button>
         </div>
-        <button type="button" id="btn-close-db-modal" class="icon-btn">&times;</button>
+        <button type="button" id="btn-close-db-modal" class="icon-btn" aria-label="Close database modal">&times;</button>
       </div>
 
       <!-- Tab 1: Mount / Unload Same-Genome Datasets -->
@@ -962,7 +963,7 @@
 
         <div class="form-row">
           <div class="db-section-head">
-            <label style="margin:0;">Dataset Directory Path</label>
+            <label for="db-ds-path" style="margin:0;">Dataset Directory Path</label>
             <button type="button" id="btn-db-ds-scan" class="btn btn-ghost btn-sm db-scan-btn">Scan Dir</button>
           </div>
           <input id="db-ds-path" type="text" placeholder="/path/to/dataset_or_parent_dir" spellcheck="false" />
@@ -994,7 +995,7 @@
 
         <div class="form-row">
           <div class="db-section-head">
-            <label style="margin:0;">New Root DB Directory</label>
+            <label for="db-sw-path" style="margin:0;">New Root DB Directory</label>
             <button type="button" id="btn-db-sw-scan" class="btn btn-ghost btn-sm db-scan-btn">Scan Dir</button>
           </div>
           <input id="db-sw-path" type="text" placeholder="/path/to/misha_db_or_parent_dir" spellcheck="false" />
@@ -1002,7 +1003,7 @@
         </div>
 
         <div class="form-row">
-          <label>Optional Extra Datasets <span class="label-hint">(comma or newline separated)</span></label>
+          <label for="db-sw-datasets">Optional Extra Datasets <span class="label-hint">(comma or newline separated)</span></label>
           <textarea id="db-sw-datasets" rows="2" spellcheck="false" placeholder="/path/to/extra_dataset_1&#10;/path/to/extra_dataset_2"></textarea>
         </div>
 
