@@ -530,3 +530,30 @@ def test_color_and_expression_helpers():
     assert r_color_to_hex("#123456") == "#123456"
     assert py_expr_to_r("np.log2(np.where(np.isnan(a), 0, a) + 1)") == "log2(ifelse(is.na(a), 0, a) + 1)"
     assert r_expr_to_py("pmax(log2(ifelse(is.na(a), 0, a) + 1), 0)") == "np.maximum(np.log2(np.where(np.isnan(a), 0, a) + 1), 0)"
+
+
+def test_interval_colour_columns_described():
+    """Interval sets report which columns the UI can colour by (categories vs numeric range)."""
+    df = pd.DataFrame(
+        {
+            "chrom": ["chr1"] * 5,
+            "start": [0, 10, 20, 30, 40],
+            "end": [5, 15, 25, 35, 45],
+            "class": ["pELS", "dELS", "PLS", "dELS", None],
+            "strand": [1, -1, 1, 1, -1],
+            "score": [0.5, np.inf, 2.0, np.nan, 9.0],
+            "name": [f"peak_{i}" for i in range(5)],
+            "empty": [None] * 5,
+        }
+    )
+    cols = {c["name"]: c for c in MishaEngine._describe_interval_columns(df)}
+    assert set(cols) == {"class", "strand", "score", "name"}
+    assert cols["class"] == {"name": "class", "kind": "cat", "values": ["PLS", "dELS", "pELS"]}
+    assert cols["strand"] == {"name": "strand", "kind": "cat", "values": ["-1", "1"]}
+    assert cols["score"]["kind"] == "num"
+    assert 0.5 <= cols["score"]["lo"] < cols["score"]["hi"] <= 9.0
+    json.dumps(list(cols.values()), allow_nan=False)
+
+    # Free-text id columns with many distinct values are not offered as categories
+    many = pd.DataFrame({"start": range(100), "end": range(1, 101), "id": [f"id{i}" for i in range(100)]})
+    assert MishaEngine._describe_interval_columns(many) == []

@@ -86,6 +86,8 @@ MAX_SEQUENCE_SPAN = 50_000
 MAX_PSSM_HITS_SPAN = 250_000
 MAX_PSSM_HITS_RETURNED = 1_500
 INTERVAL_CACHE_LIMIT = 24
+INTERVAL_COLOR_CATEGORIES = 40  # max distinct text values for a column to be offered as a colour category
+INTERVAL_COLOR_INT_CATEGORIES = 12  # integer columns with at most this many distinct values are categories
 GENE_CACHE_LIMIT = 12
 VIEW_CLIENT_LIMIT = 256
 # Exons of one transcript name further apart than this are treated as separate loci.
@@ -3282,6 +3284,45 @@ class MishaEngine:
     # Interval sets (cached per chrom with O(log N) prefix_max_end slicing)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _describe_interval_columns(df: pd.DataFrame) -> list[dict[str, Any]]:
+        """Describe the non-coordinate columns an interval track can be coloured by.
+
+        ``cat`` columns carry their sorted distinct values (so colours stay stable while
+        panning); ``num`` columns carry a robust 2nd-98th percentile range for a gradient.
+        Free-text columns with too many distinct values (names, ids) are not offered.
+        """
+        out: list[dict[str, Any]] = []
+        for col in df.columns:
+            if col in ("chrom", "start", "end"):
+                continue
+            try:
+                ser = df[col].dropna()
+                if len(ser) == 0:
+                    continue
+                is_bool = pd.api.types.is_bool_dtype(ser)
+                if not is_bool and pd.api.types.is_numeric_dtype(ser):
+                    vals = ser.to_numpy(dtype=np.float64)
+                    vals = vals[np.isfinite(vals)]
+                    if len(vals) == 0:
+                        continue
+                    if pd.api.types.is_integer_dtype(ser):
+                        uniq = np.unique(vals)
+                        if len(uniq) <= INTERVAL_COLOR_INT_CATEGORIES:
+                            out.append({"name": str(col), "kind": "cat", "values": [str(int(v)) for v in uniq]})
+                            continue
+                    lo, hi = (float(v) for v in np.percentile(vals, [2, 98]))
+                    if not hi > lo:
+                        lo, hi = float(vals.min()), float(vals.max())
+                    out.append({"name": str(col), "kind": "num", "lo": lo, "hi": hi})
+                else:
+                    uniq = pd.unique(ser.astype(str))
+                    if len(uniq) <= INTERVAL_COLOR_CATEGORIES:
+                        out.append({"name": str(col), "kind": "cat", "values": sorted(str(v) for v in uniq)})
+            except Exception:
+                continue
+        return out
+
     def _load_interval_chrom(self, name: str, chrom: str) -> dict[str, Any]:
         key = (name, chrom)
         with self._cache_lock:
@@ -3302,6 +3343,7 @@ class MishaEngine:
                 "starts": np.empty(0, dtype=np.int64),
                 "ends": np.empty(0, dtype=np.int64),
                 "prefix_max_end": np.empty(0, dtype=np.int64),
+                "columns": [],
             }
         else:
             if not {"start", "end"}.issubset(df.columns):
@@ -3315,6 +3357,7 @@ class MishaEngine:
                 "starts": starts,
                 "ends": ends,
                 "prefix_max_end": prefix_max_end,
+                "columns": self._describe_interval_columns(df),
             }
 
         with self._cache_lock:
@@ -3331,6 +3374,7 @@ class MishaEngine:
         entry = self._load_interval_chrom(name, chrom)
         starts = entry["starts"]
         ends = entry["ends"]
+        columns = entry.get("columns", [])
         if len(starts) == 0:
             return {
                 "name": name,
@@ -3340,6 +3384,7 @@ class MishaEngine:
                 "mode": "items",
                 "total": 0,
                 "items": [],
+                "columns": columns,
             }
 
         hi = int(np.searchsorted(starts, end, side="left"))
@@ -3353,6 +3398,7 @@ class MishaEngine:
                 "mode": "items",
                 "total": 0,
                 "items": [],
+                "columns": columns,
             }
 
         mask = ends[lo:hi] > start
@@ -3375,6 +3421,7 @@ class MishaEngine:
                 "bin_ends": edges[1:].astype(np.int64).tolist(),
                 "counts": counts.astype(int).tolist(),
                 "max_count": int(counts.max()) if len(counts) else 0,
+                "columns": columns,
             }
 
         sub = entry["df"].iloc[indices]
@@ -3412,6 +3459,7 @@ class MishaEngine:
             "mode": "items",
             "total": total,
             "items": items,
+            "columns": columns,
         }
 
     # ------------------------------------------------------------------

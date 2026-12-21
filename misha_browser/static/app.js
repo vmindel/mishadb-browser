@@ -156,6 +156,11 @@
     btnCopyMenu: document.getElementById("btn-copy-menu"),
     copyPopover: document.getElementById("copy-popover"),
     btnTheme: document.getElementById("btn-theme"),
+    btnAddMenu: document.getElementById("btn-add-menu"),
+    addPopover: document.getElementById("add-popover"),
+    btnHelp: document.getElementById("btn-help"),
+    helpModal: document.getElementById("help-modal"),
+    sidebarTitle: document.getElementById("sidebar-title"),
     sidebarSearch: document.getElementById("sidebar-search"),
     trackTree: document.getElementById("track-tree"),
     intervalList: document.getElementById("interval-list"),
@@ -302,6 +307,13 @@
     if (Number.isNaN(n)) return String(b);
     if (n >= 1000 && n % 1000 === 0) return `${n / 1000}kb`;
     return `${n}bp`;
+  }
+
+  /* Top-bar dropdown menus: only one is open at a time */
+  function closeTopMenus(except = null) {
+    for (const pop of [el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover]) {
+      if (pop && pop !== except) pop.classList.add("hidden");
+    }
   }
 
   /* Theme */
@@ -543,6 +555,7 @@
     } else if (t.kind === "interval") {
       o.intervalName = t.intervalName;
       if (t.color) o.color = t.color;
+      if (t.colorBy && t.colorBy !== "auto") o.colorBy = t.colorBy;
       if (t.height && t.height !== 54) o.height = t.height;
       return o;
     } else if (t.kind === "fragments") {
@@ -1920,6 +1933,79 @@
     redrawAll();
   }
 
+  /* Drag a track by its grip to reorder: a marker line shows where it will land. */
+  function beginTrackDrag(e, trackId, row) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const container = el.tracksContainer;
+    const rows = Array.from(container.querySelectorAll(".track-row"));
+    const fromIdx = state.tracks.findIndex((t) => t.id === trackId);
+    if (fromIdx < 0 || rows.length < 2 || rows.length !== state.tracks.length) return;
+
+    closeTrackPopover();
+    const marker = document.createElement("div");
+    marker.className = "track-drop-marker";
+    container.appendChild(marker);
+    row.classList.add("drag-source");
+    document.body.classList.add("is-reordering");
+
+    let insertAt = fromIdx;
+    let lastY = e.clientY;
+    const place = () => {
+      insertAt = rows.length;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i].getBoundingClientRect();
+        if (lastY < r.top + r.height / 2) {
+          insertAt = i;
+          break;
+        }
+      }
+      const cRect = container.getBoundingClientRect();
+      const edge =
+        insertAt < rows.length
+          ? rows[insertAt].getBoundingClientRect().top
+          : rows[rows.length - 1].getBoundingClientRect().bottom;
+      marker.style.top = `${Math.max(0, edge - cRect.top + container.scrollTop - 1)}px`;
+    };
+    const onMove = (ev) => {
+      lastY = ev.clientY;
+      const cRect = container.getBoundingClientRect();
+      if (lastY < cRect.top + 28) container.scrollTop -= 16;
+      else if (lastY > cRect.bottom - 28) container.scrollTop += 16;
+      place();
+    };
+    const finish = (commit) => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("keydown", onKey, true);
+      marker.remove();
+      row.classList.remove("drag-source");
+      document.body.classList.remove("is-reordering");
+      if (!commit) return;
+      // Re-resolve by id: the track list may have changed while dragging.
+      const cur = state.tracks.findIndex((t) => t.id === trackId);
+      if (cur !== fromIdx || rows.length !== state.tracks.length) return;
+      const target = insertAt > fromIdx ? insertAt - 1 : insertAt;
+      if (target === fromIdx) return;
+      markUserEdited();
+      const [item] = state.tracks.splice(fromIdx, 1);
+      state.tracks.splice(target, 0, item);
+      renderTrackList();
+      redrawAll();
+    };
+    const onUp = () => finish(true);
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        finish(false);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    window.addEventListener("keydown", onKey, true);
+    place();
+  }
+
   /* Render Track Rows DOM */
   function renderTrackList() {
     scheduleAutoSave();
@@ -1928,8 +2014,25 @@
       container.innerHTML = `
         <div class="empty-tracks">
           <h3>No tracks loaded</h3>
-          <p>Select tracks or interval sets from the left explorer, or click <strong>+ Expr / VTrack</strong> to plot a live misha formula.</p>
+          <p>Pick tracks or interval sets in the explorer on the left, or create one from the <strong>+ Add</strong> menu.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-accent btn-sm" data-empty-act="browse">Browse tracks</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-empty-act="expr">Live expression</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-empty-act="pssm">Motif scan</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-empty-act="defaults">Load starter tracks</button>
+          </div>
         </div>`;
+      container.querySelector('[data-empty-act="browse"]').addEventListener("click", () => {
+        document.querySelector('.stab[data-tab="tracks"]')?.click();
+        el.sidebarSearch.focus();
+      });
+      container.querySelector('[data-empty-act="expr"]').addEventListener("click", () => openModal("expr"));
+      container.querySelector('[data-empty-act="pssm"]').addEventListener("click", () => openModal("pssm"));
+      container.querySelector('[data-empty-act="defaults"]').addEventListener("click", () => {
+        loadDefaultStarterTracks();
+        renderTrackList();
+        scheduleFetch(0);
+      });
       return;
     }
 
@@ -1959,6 +2062,7 @@
           ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#a855f7 0%,#d73027 50%,#4575b4 100%)" title="Predicted 2D V-plot (${escapeHtml(t.modelAlias || "")})"></span>`
           : `<span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>`;
       head.innerHTML = `
+        <span class="track-grip" title="Drag to reorder" aria-hidden="true"><svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor"><circle cx="1.2" cy="2" r="1.1"/><circle cx="4.8" cy="2" r="1.1"/><circle cx="1.2" cy="6" r="1.1"/><circle cx="4.8" cy="6" r="1.1"/><circle cx="1.2" cy="10" r="1.1"/><circle cx="4.8" cy="10" r="1.1"/></svg></span>
         ${swatchHtml}
         <span class="track-title" title="${escapeHtml(titleTip)}">${escapeHtml(t.label)}</span>
         <div class="track-actions">
@@ -1986,6 +2090,7 @@
         });
       }
 
+      head.querySelector(".track-grip").addEventListener("mousedown", (e) => beginTrackDrag(e, t.id, row));
       head.querySelector('[data-act="up"]').addEventListener("click", () => moveTrack(t.id, -1));
       head.querySelector('[data-act="down"]').addEventListener("click", () => moveTrack(t.id, 1));
       head.querySelector('[data-act="remove"]').addEventListener("click", () => removeTrack(t.id));
@@ -2441,6 +2546,20 @@
         cnt.textContent = "--";
         ctrlRow.appendChild(cnt);
       } else if (t.kind === "interval") {
+        const colSel = document.createElement("select");
+        colSel.className = "mini-select";
+        colSel.id = `ivcolor_${t.id}`;
+        colSel.title = "Colour intervals by a column of the interval set";
+        colSel.setAttribute("aria-label", "Colour intervals by");
+        colSel.addEventListener("change", () => {
+          t.colorBy = colSel.value;
+          markUserEdited();
+          redrawAll();
+          scheduleAutoSave();
+        });
+        ctrlRow.appendChild(colSel);
+        syncIntervalColorSelect(t, colSel);
+
         const cnt = document.createElement("span");
         cnt.className = "mini-badge";
         cnt.id = `badge_eff_${t.id}`;
@@ -2491,8 +2610,37 @@
     updateTrackBadges();
   }
 
+  /* Fill an interval track's "colour by" dropdown from the columns the server reports for the set. */
+  function syncIntervalColorSelect(t, sel = document.getElementById(`ivcolor_${t.id}`)) {
+    if (!sel) return;
+    const idata = state.data.intervals[t.intervalName];
+    const cols = ((idata && idata.columns) || []).filter((c) => c.kind === "cat" || c.kind === "num");
+    const cur = t.colorBy || "auto";
+    const auto = R.resolveIntervalColorBy(idata, { colorBy: "auto" });
+    const opts = [
+      ["auto", auto ? `Colour: auto (${auto.name})` : "Colour: auto"],
+      ["none", "Single colour"],
+      ...cols.map((c) => [c.name, `by ${c.name}`]),
+    ];
+    // Keep a saved choice selectable before the first response for this set arrives.
+    if (!opts.some(([v]) => v === cur)) opts.push([cur, `by ${cur}`]);
+    const sig = JSON.stringify(opts);
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = "";
+      for (const [value, label] of opts) {
+        const o = document.createElement("option");
+        o.value = value;
+        o.textContent = label;
+        sel.appendChild(o);
+      }
+    }
+    sel.value = cur;
+  }
+
   function updateTrackBadges() {
     for (const t of state.tracks) {
+      if (t.kind === "interval") syncIntervalColorSelect(t);
       const badge = document.getElementById(`badge_eff_${t.id}`);
       if (!badge) continue;
       badge.classList.remove("clamped", "err-badge", "ml-pending");
@@ -6108,6 +6256,7 @@
           continue;
         }
         copy.label = copy.label || copy.intervalName;
+        copy.colorBy = typeof copy.colorBy === "string" && copy.colorBy ? copy.colorBy.slice(0, 128) : "auto";
       } else if (copy.kind === "genes") {
         if (!state.meta?.has_genes) {
           droppedCount += 1;
@@ -6822,8 +6971,9 @@
   function bindEvents() {
     el.btnToggleSidebar.addEventListener("click", () => {
       el.sidebar.classList.toggle("collapsed");
-      setTimeout(redrawAll, 160);
+      redrawAll();
     });
+    setupColumnResizers();
 
     el.btnReloadDb.addEventListener("click", async () => {
       setStatus("Reloading Misha DB...");
@@ -6947,6 +7097,8 @@
 
     el.btnBookmarksMenu.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeTopMenus(el.bookmarksPopover);
+      closeTrackPopover();
       renderBookmarksPopover();
       el.bookmarksPopover.classList.toggle("hidden");
     });
@@ -6956,8 +7108,8 @@
 
     el.btnSessionsMenu.addEventListener("click", (e) => {
       e.stopPropagation();
-      el.copyPopover.classList.add("hidden");
-      el.bookmarksPopover.classList.add("hidden");
+      closeTopMenus(el.sessionsPopover);
+      closeTrackPopover();
       renderSessionsPopover();
       el.sessionsPopover.classList.toggle("hidden");
     });
@@ -6996,9 +7148,30 @@
 
     el.btnCopyMenu.addEventListener("click", (e) => {
       e.stopPropagation();
-      el.sessionsPopover.classList.add("hidden");
-      el.bookmarksPopover.classList.add("hidden");
+      closeTopMenus(el.copyPopover);
+      closeTrackPopover();
       el.copyPopover.classList.toggle("hidden");
+    });
+
+    // "+ Add" menu: one entry point for everything that creates a track or loads data
+    el.btnAddMenu.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeTopMenus(el.addPopover);
+      closeTrackPopover();
+      el.addPopover.classList.toggle("hidden");
+    });
+    el.addPopover.addEventListener("click", (e) => {
+      if (e.target.closest(".menu-item")) el.addPopover.classList.add("hidden");
+    });
+    document.getElementById("act-add-vtrack").addEventListener("click", () => openModal("vtrack"));
+    document.getElementById("act-add-heatmap").addEventListener("click", () => openHeatmapModal(null));
+    document.getElementById("act-add-edit").addEventListener("click", () => openModelModal("perturb"));
+
+    // Shortcuts dialog
+    el.btnHelp.addEventListener("click", () => el.helpModal.classList.remove("hidden"));
+    document.getElementById("btn-close-help").addEventListener("click", () => el.helpModal.classList.add("hidden"));
+    el.helpModal.addEventListener("click", (e) => {
+      if (e.target === el.helpModal) el.helpModal.classList.add("hidden");
     });
 
     document.getElementById("act-copy-link").addEventListener("click", () => {
@@ -7160,12 +7333,29 @@
     });
 
     // Sidebar tabs & debounced search (keeps 160k-track DBs responsive while typing)
+    // The rail stays visible when the explorer is collapsed: clicking a section opens it,
+    // clicking the section that is already open collapses the explorer (user clicks only,
+    // so code that calls .click() to reveal a section never hides it).
     document.querySelectorAll(".stab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".stab").forEach((b) => b.classList.toggle("active", b === btn));
+      btn.addEventListener("click", (e) => {
+        const wasCollapsed = el.sidebar.classList.contains("collapsed");
+        if (e.isTrusted && !wasCollapsed && btn.classList.contains("active")) {
+          el.sidebar.classList.add("collapsed");
+          redrawAll();
+          return;
+        }
+        document.querySelectorAll(".stab").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+          b.setAttribute("aria-selected", b === btn ? "true" : "false");
+        });
         document.querySelectorAll(".sidebar-panel").forEach((p) => {
           p.classList.toggle("active", p.id === `panel-${btn.dataset.tab}`);
         });
+        if (el.sidebarTitle) el.sidebarTitle.textContent = btn.dataset.label || btn.dataset.tab;
+        if (wasCollapsed) {
+          el.sidebar.classList.remove("collapsed");
+          redrawAll();
+        }
       });
     });
     el.sidebarSearch.addEventListener("input", () => {
@@ -8078,10 +8268,21 @@
       if (!el.copyPopover.contains(e.target) && e.target !== el.btnCopyMenu) {
         el.copyPopover.classList.add("hidden");
       }
+      if (!el.addPopover.contains(e.target) && e.target !== el.btnAddMenu) {
+        el.addPopover.classList.add("hidden");
+      }
     });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!el.helpModal.classList.contains("hidden")) {
+          el.helpModal.classList.add("hidden");
+          return;
+        }
+        if ([el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover].some((pop) => !pop.classList.contains("hidden"))) {
+          closeTopMenus();
+          return;
+        }
         const dbModal = document.getElementById("db-modal");
         if (dbModal && !dbModal.classList.contains("hidden")) {
           closeDbModal();
@@ -8120,6 +8321,8 @@
         stepPeak(1);
       } else if (e.key.toLowerCase() === "b") {
         el.btnToggleSidebar.click();
+      } else if (e.key === "?") {
+        el.helpModal.classList.toggle("hidden");
       }
     });
 
@@ -8140,6 +8343,73 @@
     attachCanvasInteractions(el.canvasRuler.parentElement, null);
     attachCanvasInteractions(el.canvasSequence.parentElement, null);
     setupIdeogramInteraction();
+  }
+
+  /* Drag the explorer edge or the track label column edge to resize; widths persist per browser. */
+  function setupColumnResizers() {
+    const KEY = "mb_layout";
+    const root = document.documentElement;
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(KEY) || "{}") || {};
+    } catch (_) {
+      saved = {};
+    }
+    const persist = () => {
+      try {
+        localStorage.setItem(KEY, JSON.stringify(saved));
+      } catch (_) {
+        /* storage full or disabled: the layout just won't persist */
+      }
+    };
+    const specs = [
+      { handle: document.getElementById("sidebar-resizer"), cssVar: "--sidebar-w", key: "sidebarW", min: 240, max: 640, originEl: el.sidebar },
+      { handle: document.getElementById("gutter-resizer"), cssVar: "--gutter-w", key: "gutterW", min: 150, max: 480, originEl: document.querySelector(".browser-main") },
+    ];
+    for (const spec of specs) {
+      if (!spec.handle || !spec.originEl) continue;
+      const clamp = (v) => Math.max(spec.min, Math.min(spec.max, Math.round(v)));
+      const stored = Number(saved[spec.key]);
+      if (Number.isFinite(stored) && stored > 0) root.style.setProperty(spec.cssVar, `${clamp(stored)}px`);
+
+      spec.handle.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const originX = spec.originEl.getBoundingClientRect().left;
+        let raf = 0;
+        spec.handle.classList.add("dragging");
+        document.body.classList.add("is-col-resizing");
+        const onMove = (ev) => {
+          saved[spec.key] = clamp(ev.clientX - originX);
+          root.style.setProperty(spec.cssVar, `${saved[spec.key]}px`);
+          if (!raf) {
+            raf = requestAnimationFrame(() => {
+              raf = 0;
+              redrawAll();
+            });
+          }
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          spec.handle.classList.remove("dragging");
+          document.body.classList.remove("is-col-resizing");
+          persist();
+          redrawAll();
+          scheduleFetch(0);
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+
+      spec.handle.addEventListener("dblclick", () => {
+        delete saved[spec.key];
+        root.style.removeProperty(spec.cssVar);
+        persist();
+        redrawAll();
+        scheduleFetch(0);
+      });
+    }
   }
 
   function resolveChromName(chrom) {
@@ -8644,9 +8914,7 @@
     closeModelModal();
     closeModal();
     hideTooltip();
-    el.bookmarksPopover.classList.add("hidden");
-    el.sessionsPopover.classList.add("hidden");
-    el.copyPopover.classList.add("hidden");
+    closeTopMenus();
     hideSearchDropdown();
 
     state.meta = meta;

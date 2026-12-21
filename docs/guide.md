@@ -17,7 +17,7 @@ All active tracks that resolve to the same effective bin size are combined into 
 
 ## 2. Virtual Tracks & Live Expressions
 
-### Virtual Track Builder (`+ Expr / VTrack → Virtual Track` or track `⚙ → + Derive Virtual Track`)
+### Virtual Track Builder (`+ Add → Virtual track` or track `⚙ → + Derive Virtual Track`)
 Virtual tracks run in C++ via `pm.gvtrack_create(...)` and remain available across the session for both direct plotting and composition inside Live Expressions:
 
 1. **Signal Window**: Aggregate a DB track (`sum`, `avg`, `max`, `min`, `stdev`, `lse`) over symmetric flanking chips (`±100 bp` to `±5 kb`) or custom asymmetric `sshift` / `eshift` offsets.
@@ -41,7 +41,7 @@ np.where(np.isnan(a), b, np.where(np.isnan(b), a, (a + b) / 2))
 
 ## 3. PSSM / PWM Motif Scanning
 
-Open the **Motifs** tab or click **`+ PSSM`** to scan motifs against the DB's reference genome:
+Open the **Motifs** tab or click **`+ Add → Motif scan (PSSM)`** to scan motifs against the DB's reference genome:
 
 - **Input sources**: Built-in starter motifs, IUPAC strings (`CAGCTG`, `GGGYGKGG`), pasted 4-column A/C/G/T matrices, or uploaded/pasted **JASPAR**, **MEME**, and **HOMER** files (parsed via `pm.gseq_read_jaspar`, `pm.gseq_read_meme`, `pm.gseq_read_homer`). Any `.jaspar` / `.pfm` / `.meme` / `.motif` files inside `<GROOT>/pssms/` are auto-loaded on startup. Re-importing via `POST /api/pssms` replaces existing `custom` motifs with the same ID while auto-suffixing (`_2`, `_3`, ...) on collisions with builtin or DB motifs; `DELETE /api/pssms/{id}` removes any motif entry matching `id` for the current session (including builtin or DB motifs, until reload).
 - **Oriented Motif Hits (`+ Hits`)**: Scans forward (`strand=+1, bidirect=False`) and reverse (`strand=-1, bidirect=False`) strands independently with `pm.gseq_pwm`, rendering oriented `+` (cyan `▶`) and `−` (rose `◀`) arrows with a live `% of consensus` threshold slider. Above `250 kb`, automatically switches to binned C++ `pwm.count` density.
@@ -64,10 +64,10 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 - **Multi-Track Heatmaps**: Hover any sidebar folder (`2–200` tracks) and click **`+ hm`**, or click **`+ New Multi-Track Heatmap`** to pick tracks by substring or `/regex/`. All rows in a heatmap are extracted in one batched `pm.gextract(...)` pass sharing a single coordinate array. Configure colormap (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), scaling (`0–98th %ile`, `min–max`, `per-row`, or `fixed`), and `log2` / per-row `z-score` transforms in the track `⚙` popover. `Alt+Click` any heatmap row to pop it out as a full wiggle track below.
 - **Shareable URLs**: The URL hash automatically keeps `#chrom:start-end&v=<compressed-view>` in sync with your active tracks, virtual tracks, and display settings (and also accepts simple hand-written `#chr1:1000-2000&tracks=trackA,trackB` links). Click **Share** (or **Export ▾ → Copy shareable view link**) to copy a link that restores the exact view.
 - **`tanaylab/misha.browser` YAML Interop**:
-  - **Export**: Use **Export ▾ → Export `misha.browser` YAML** (or **Copy `misha.browser` YAML**) to generate a valid [`misha.browser`](https://github.com/tanaylab/misha.browser) config (`profiles`, `start.coords`, `plot`, `vtracks`, `panels`, `colors`, `transforms`, `hlines`) for rendering publication figures with `ggplot2`.
+  - **Export**: Use the **▾** menu next to **Share** → **Download → `misha.browser` YAML file** (or **Copy → `misha.browser` YAML**) to generate a valid [`misha.browser`](https://github.com/tanaylab/misha.browser) config (`profiles`, `start.coords`, `plot`, `vtracks`, `panels`, `colors`, `transforms`, `hlines`) for rendering publication figures with `ggplot2`.
   - **Import**: Load existing YAML configs via **Sessions ▾ → Import `misha.browser` YAML...** or start the browser directly with `misha-browser --config path/to/config.yaml [--profile local|server]`. Note that `--profile` only selects which YAML profile's `misha_root` supplies `--db` (unless `--db` or `MISHA_BROWSER_SERVER_ROOT` is set); specifying a profile name that does not exist raises an error.
 - **Auto-save & JSON Presets**: Active views are automatically saved in `localStorage` per DB path. Use **Sessions ▾** to save named presets or export/import a portable `.json` session file.
-- **Export ▾**:
+- **Share ▾** (the caret next to **Share**):
   - **Copy shareable view link**
   - **Copy locus coordinates**
   - **Copy DNA sequence (FASTA)** (up to `50 kb`)
@@ -79,7 +79,7 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 
 ## 6. Live ML Model Virtual Tracks & In-Silico Perturbations
 
-With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), click **`+ ML Model`** or open the **Models** sidebar tab to turn trained PyTorch sequence models into live virtual tracks:
+With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), click **`+ Add → ML model`** or open the **Models** sidebar tab to turn trained PyTorch sequence models into live virtual tracks:
 
 - **Supported loaders**:
   - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs` (override source dir with `--cuthead-dir` / `CUTHEAD_PKG_DIR` and `pymisha_nn` checkout with `--pymisha-nn-dir` / `PYMISHA_NN_DIR`). Exposes the top predicted 1D cleavage profile group (`cuts_1d`, `cuts_left`, `cuts_right` — expected fragment-end counts/bp, `expm1(log1p_count) * prob_left/right`), plus grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
@@ -107,7 +107,7 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
 
 When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you can plot 2D paired-end fragment cut-end and V-plot tracks directly from `.frags.npz` `FragmentStore` files alongside your Misha DB tracks:
 
-- **Loading**: Pass `--frags [alias=]path.frags.npz` or `--frags-dir DIR` on startup, or click **`+ 2D Frags`** in the top bar / Tracks sidebar to scan a directory and load stores at runtime.
+- **Loading**: Pass `--frags [alias=]path.frags.npz` or `--frags-dir DIR` on startup, or click **`+ Add → 2D fragments`** in the top bar / Tracks sidebar to scan a directory and load stores at runtime.
 - **Independent lock & zero DB changes**: Fragment queries run under a dedicated `_frag_lock` via `np.searchsorted` on sorted `int32` coordinate arrays, so they never block `pymisha` C++ queries and require no Misha DB writes. Chromosome names are matched across exact, case-insensitive, and `chr`-prefixed/stripped aliases.
 - **Visual modes**:
   - **Cut ends (`L/R cuts`, `Left only`, `Right only`)**: Left cut-ends (`start`) in red, right cut-ends (`end`) in blue, Y-axis = fragment length (`20–300 bp` default; presets `20–150`, `20–300`, `20–500` in the track `⚙` popover).

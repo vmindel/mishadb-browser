@@ -61,51 +61,78 @@
       </div>
 
       <div class="topbar-right">
-        <div class="bookmark-wrap">
+        <div class="bookmark-wrap btn-group">
           <button id="btn-bookmark-star" type="button" class="icon-btn" title="Bookmark current locus" aria-label="Bookmark current locus">&#9734;</button>
-          <button id="btn-bookmarks-menu" type="button" class="btn btn-ghost btn-sm" title="Saved bookmarks">Bookmarks &#9662;</button>
+          <button id="btn-bookmarks-menu" type="button" class="btn btn-ghost btn-sm" title="Saved bookmarks" aria-haspopup="true">Bookmarks &#9662;</button>
           <div id="bookmarks-popover" class="popover hidden"></div>
         </div>
 
         <div class="menu-wrap">
-          <button id="btn-sessions-menu" type="button" class="btn btn-ghost btn-sm" title="Sessions, Presets &amp; YAML Config">Sessions &#9662;</button>
+          <button id="btn-sessions-menu" type="button" class="btn btn-ghost btn-sm" title="Sessions, Presets &amp; YAML Config" aria-haspopup="true">Sessions &#9662;</button>
           <div id="sessions-popover" class="popover menu-popover hidden"></div>
-          <input id="session-import-input" type="file" accept=".json" style="display:none" />
-          <input id="yaml-import-input" type="file" accept=".yaml,.yml" style="display:none" />
+          <input id="session-import-input" type="file" accept=".json" class="sr-only" tabindex="-1" />
+          <input id="yaml-import-input" type="file" accept=".yaml,.yml" class="sr-only" tabindex="-1" />
         </div>
 
-        <button id="btn-share-link" type="button" class="btn btn-ghost btn-sm" title="Copy shareable link (locus + tracks + settings)">
-          Share
-        </button>
+        <div class="menu-wrap btn-group">
+          <button id="btn-share-link" type="button" class="btn btn-ghost btn-sm" title="Copy shareable link (locus + tracks + settings)">Share</button>
+          <button id="btn-copy-menu" type="button" class="btn btn-ghost btn-sm btn-caret" title="Copy locus, DNA FASTA, pymisha code, YAML, or download PNG" aria-label="More export options" aria-haspopup="true">&#9662;</button>
+          <div id="copy-popover" class="popover menu-popover hidden">
+            <div class="menu-label">Copy</div>
+            <button type="button" class="menu-item" id="act-copy-link">Shareable view link</button>
+            <button type="button" class="menu-item" id="act-copy-locus">Locus coordinates</button>
+            <button type="button" class="menu-item" id="act-copy-fasta">DNA sequence <span class="menu-hint">FASTA &le; 50 kb</span></button>
+            <button type="button" class="menu-item" id="act-copy-code">pymisha Python snippet</button>
+            <button type="button" class="menu-item" id="act-copy-yaml">misha.browser YAML</button>
+            <div class="menu-sep"></div>
+            <div class="menu-label">Download</div>
+            <button type="button" class="menu-item" id="act-export-yaml">misha.browser YAML file</button>
+            <button type="button" class="menu-item" id="act-export-png">Viewport PNG</button>
+          </div>
+        </div>
 
-        <button id="btn-open-db" type="button" class="btn btn-ghost btn-sm db-topbar-btn" title="Mount Misha Datasets or Switch Root DB">
-          + DB / Datasets
-        </button>
-        <button id="btn-open-model" type="button" class="btn btn-ghost btn-sm" title="Load ML Model Checkpoint or Create In-Silico Sequence Edit">
-          + ML Model
-        </button>
-        <button id="btn-open-frags" type="button" class="btn btn-ghost btn-sm" title="Load 2D Fragment Store (.frags.npz from pyvplot) for cut-end V-plots">
-          + 2D Frags
-        </button>
-        <button id="btn-open-pssm" type="button" class="btn btn-accent btn-sm" title="Scan a PSSM / PWM motif (IUPAC, JASPAR, MEME, HOMER)">
-          + PSSM
-        </button>
-        <button id="btn-open-expr" type="button" class="btn btn-ghost btn-sm" title="Create Live Expression, Virtual Track, or Heatmap">
-          + Expr / VTrack
-        </button>
+        <span class="topbar-divider" aria-hidden="true"></span>
 
         <div class="menu-wrap">
-          <button id="btn-copy-menu" type="button" class="btn btn-ghost btn-sm" title="Copy share link, DNA FASTA, pymisha code, YAML, or PNG">Export &#9662;</button>
-          <div id="copy-popover" class="popover menu-popover hidden">
-            <button type="button" class="menu-item" id="act-copy-link">Copy shareable view link</button>
-            <button type="button" class="menu-item" id="act-copy-locus">Copy locus coordinates</button>
-            <button type="button" class="menu-item" id="act-copy-fasta">Copy DNA sequence (FASTA &le; 50 kb)</button>
-            <button type="button" class="menu-item" id="act-copy-code">Copy pymisha Python snippet</button>
+          <button id="btn-add-menu" type="button" class="btn btn-primary btn-sm" title="Add a track, motif, model, fragment store or dataset" aria-haspopup="true">+ Add &#9662;</button>
+          <div id="add-popover" class="popover menu-popover add-popover hidden">
+            <div class="menu-label">Derived tracks</div>
+            <button id="btn-open-expr" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Live expression</span>
+              <span class="mi-sub">NumPy formula over tracks and virtual tracks</span>
+            </button>
+            <button id="act-add-vtrack" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Virtual track</span>
+              <span class="mi-sub">Signal window, feature distance, interval cover, k-mer</span>
+            </button>
+            <button id="act-add-heatmap" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Heatmap row</span>
+              <span class="mi-sub">Stack many tracks (e.g. metacells) into one row</span>
+            </button>
             <div class="menu-sep"></div>
-            <button type="button" class="menu-item" id="act-export-yaml">Export misha.browser YAML</button>
-            <button type="button" class="menu-item" id="act-copy-yaml">Copy misha.browser YAML</button>
+            <div class="menu-label">Sequence &amp; models</div>
+            <button id="btn-open-pssm" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Motif scan (PSSM)</span>
+              <span class="mi-sub">IUPAC, JASPAR, MEME or HOMER &rarr; hits / score</span>
+            </button>
+            <button id="btn-open-model" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">ML model</span>
+              <span class="mi-sub">Load a CutHeadV4 or Cherimoya checkpoint</span>
+            </button>
+            <button id="act-add-edit" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">In-silico edit</span>
+              <span class="mi-sub">Shuffle, delete, implant or insert sequence</span>
+            </button>
             <div class="menu-sep"></div>
-            <button type="button" class="menu-item" id="act-export-png">Download viewport PNG</button>
+            <div class="menu-label">Data</div>
+            <button id="btn-open-frags" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">2D fragments</span>
+              <span class="mi-sub">pyvplot .frags.npz cut-end / V-plot track</span>
+            </button>
+            <button id="btn-open-db" type="button" class="menu-item menu-item-rich db-topbar-btn">
+              <span class="mi-title">Datasets / root DB</span>
+              <span class="mi-sub">Mount extra datasets or switch the Misha DB</span>
+            </button>
           </div>
         </div>
 
@@ -117,28 +144,55 @@
     <div class="workspace">
       <!-- Left Sidebar: Misha DB Explorer -->
       <aside id="sidebar" class="sidebar">
+        <nav class="sidebar-tabs" role="tablist" aria-orientation="vertical" aria-label="Explorer sections">
+          <button type="button" role="tab" aria-selected="true" class="stab active" data-tab="tracks" data-label="Tracks" title="Tracks">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13V8M6 13V3M10 13V6M14 13v-3"/></svg>
+            <span class="stab-label">Tracks</span>
+            <span id="count-tracks" class="tab-count">0</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="intervals" data-label="Intervals" title="Intervals">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4h5M10 4h4M2 8h2M6 8h8M2 12h7M12 12h2"/></svg>
+            <span class="stab-label">Intervals</span>
+            <span id="count-intervals" class="tab-count">0</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="pssms" data-label="Motifs" title="Motifs">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h9M8.5 2.5 11 5 8.5 7.5M14 11H5M7.5 8.5 5 11l2.5 2.5"/></svg>
+            <span class="stab-label">Motifs</span>
+            <span id="count-pssms" class="tab-count">0</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="vtracks" data-label="VTracks" title="VTracks">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H4l4.5 5L4 13h8"/></svg>
+            <span class="stab-label">VTracks</span>
+            <span id="count-vtracks" class="tab-count">0</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="models" data-label="Models" title="Models">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="3" r="1.5"/><circle cx="8" cy="13" r="1.5"/><circle cx="13" cy="8" r="1.5"/><path d="M4.1 6.9 6.9 4.1M9.1 4.1l2.8 2.8M4.1 9.1l2.8 2.8M9.1 11.9l2.8-2.8"/></svg>
+            <span class="stab-label">Models</span>
+            <span id="count-models" class="tab-count">0</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="peaks" data-label="Peaks" title="Peaks">
+            <svg class="stab-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 13 6 4l3 5 2-3 3.5 7z"/></svg>
+            <span class="stab-label">Peaks</span>
+            <span id="count-peaks" class="tab-count">0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-body">
         <div class="sidebar-header">
+          <div id="sidebar-title" class="sidebar-title">Tracks</div>
           <input
             id="sidebar-search"
             class="sidebar-search"
             type="search"
-            placeholder="Filter tracks & intervals..."
+            placeholder="Filter by name..."
+            aria-label="Filter the explorer list"
           />
         </div>
 
-        <div class="sidebar-tabs" role="tablist" aria-label="Explorer sections">
-          <button type="button" role="tab" aria-selected="true" class="stab active" data-tab="tracks">Tracks <span id="count-tracks" class="tab-count">0</span></button>
-          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="intervals">Intervals <span id="count-intervals" class="tab-count">0</span></button>
-          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="pssms">Motifs <span id="count-pssms" class="tab-count">0</span></button>
-          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="vtracks">VTracks <span id="count-vtracks" class="tab-count">0</span></button>
-          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="models">Models <span id="count-models" class="tab-count">0</span></button>
-          <button type="button" role="tab" aria-selected="false" class="stab" data-tab="peaks">Peaks <span id="count-peaks" class="tab-count">0</span></button>
-        </div>
-
         <div id="panel-tracks" class="sidebar-panel active">
-          <div class="vtrack-toolbar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-            <button id="btn-new-heatmap-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ Heatmap</button>
-            <button id="btn-load-frags-sidebar" type="button" class="btn btn-ghost btn-sm" style="width:100%" title="Load pyvplot .frags.npz 2D fragment store">+ 2D Frags</button>
+          <div class="vtrack-toolbar toolbar-2col">
+            <button id="btn-new-heatmap-sidebar" type="button" class="btn btn-accent btn-sm" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ Heatmap</button>
+            <button id="btn-load-frags-sidebar" type="button" class="btn btn-ghost btn-sm" title="Load pyvplot .frags.npz 2D fragment store">+ 2D Frags</button>
           </div>
           <div id="frag-stores-section" class="frag-stores-section hidden">
             <div class="ml-section-hdr">
@@ -155,22 +209,22 @@
 
         <div id="panel-pssms" class="sidebar-panel">
           <div class="vtrack-toolbar">
-            <button id="btn-new-pssm-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%">+ Add / Import PSSM</button>
+            <button id="btn-new-pssm-sidebar" type="button" class="btn btn-accent btn-sm">+ Add / Import PSSM</button>
           </div>
           <div id="pssm-list" class="list-container"></div>
         </div>
 
         <div id="panel-vtracks" class="sidebar-panel">
           <div class="vtrack-toolbar">
-            <button id="btn-new-vtrack-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%">+ Create Virtual Track</button>
+            <button id="btn-new-vtrack-sidebar" type="button" class="btn btn-accent btn-sm">+ Create Virtual Track</button>
           </div>
           <div id="vtrack-list" class="list-container"></div>
         </div>
 
         <div id="panel-models" class="sidebar-panel">
-          <div class="vtrack-toolbar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-            <button id="btn-load-model-sidebar" type="button" class="btn btn-accent btn-sm" style="width:100%" title="Load a CutHeadV4 or Cherimoya checkpoint">+ Load Model</button>
-            <button id="btn-new-edit-sidebar" type="button" class="btn btn-ghost btn-sm" style="width:100%" title="Create an in-silico sequence edit (KO / shuffle / implant)">+ Perturb</button>
+          <div class="vtrack-toolbar toolbar-2col">
+            <button id="btn-load-model-sidebar" type="button" class="btn btn-accent btn-sm" title="Load a CutHeadV4 or Cherimoya checkpoint">+ Load Model</button>
+            <button id="btn-new-edit-sidebar" type="button" class="btn btn-ghost btn-sm" title="Create an in-silico sequence edit (KO / shuffle / implant)">+ Perturb</button>
           </div>
           <div id="ml-status-bar" class="ml-status-bar"></div>
           <div id="model-compare-bar" class="hidden"></div>
@@ -178,10 +232,10 @@
           <div id="edit-section" class="ml-edit-section">
             <div class="ml-section-hdr">
               <span>In-Silico Edits (<span id="count-edits">0</span>)</span>
-              <span style="display:flex;gap:3px;">
-                <button type="button" id="btn-toggle-edit-bands" class="tiny-btn" style="width:auto;padding:0 5px;font-size:10px;" title="Show / hide purple edit highlight bands on the canvas">Hide bands</button>
-                <button type="button" id="btn-clear-all-edits" class="tiny-btn close" style="width:auto;padding:0 5px;font-size:10px;" title="Delete all in-silico edits and their KO/Delta tracks">Clear all</button>
-                <button type="button" id="btn-clear-model-cache" class="tiny-btn" style="width:auto;padding:0 5px;font-size:10px;" title="Clear pymisha session cache of scored model windows">Clear cache</button>
+              <span class="hdr-actions">
+                <button type="button" id="btn-toggle-edit-bands" class="tiny-btn text-btn" title="Show / hide purple edit highlight bands on the canvas">Hide bands</button>
+                <button type="button" id="btn-clear-all-edits" class="tiny-btn text-btn close" title="Delete all in-silico edits and their KO/Delta tracks">Clear all</button>
+                <button type="button" id="btn-clear-model-cache" class="tiny-btn text-btn" title="Clear pymisha session cache of scored model windows">Clear cache</button>
               </span>
             </div>
             <div id="edit-list" class="list-container"></div>
@@ -262,10 +316,13 @@
         <div class="sidebar-footer">
           <div id="db-path-label" class="db-path" title=""></div>
         </div>
+        </div>
+        <div id="sidebar-resizer" class="col-resizer sidebar-resizer" title="Drag to resize (double-click to reset)" aria-hidden="true"></div>
       </aside>
 
       <!-- Right Browser Viewport -->
       <main class="browser-main">
+        <div id="gutter-resizer" class="col-resizer gutter-resizer" title="Drag to resize the track label column (double-click to reset)" aria-hidden="true"></div>
         <!-- Fixed Header Tracks: Ideogram + Ruler + DNA Sequence -->
         <div class="fixed-header-stack">
           <div class="track-row track-row-ideogram">
@@ -306,11 +363,11 @@
         <footer class="statusbar">
           <div id="status-left" class="status-left">Ready</div>
           <div class="status-right">
-            <span>Drag: pan</span>
-            <span>Wheel: zoom</span>
-            <span>Shift+Drag: box zoom</span>
-            <span>[ / ] : prev/next peak</span>
-            <span>/ : search</span>
+            <span><kbd>drag</kbd> pan</span>
+            <span><kbd>wheel</kbd> zoom</span>
+            <span><kbd>shift</kbd>+drag box zoom</span>
+            <span><kbd>/</kbd> search</span>
+            <button id="btn-help" type="button" class="status-link" title="Keyboard shortcuts and gestures (?)">All shortcuts <kbd>?</kbd></button>
           </div>
         </footer>
       </main>
@@ -1012,6 +1069,53 @@
           <button type="button" id="btn-cancel-db-sw" class="btn btn-ghost">Close</button>
           <button type="button" id="btn-db-sw-submit" class="btn btn-primary">Switch Root DB</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Keyboard shortcuts & gestures -->
+  <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts and gestures">
+    <div class="modal-card help-card">
+      <div class="modal-header">
+        <div class="modal-title">Shortcuts &amp; gestures</div>
+        <button id="btn-close-help" type="button" class="icon-btn" aria-label="Close shortcuts">&times;</button>
+      </div>
+      <div class="modal-body active">
+        <div class="help-grid">
+          <section>
+            <h4>Navigate</h4>
+            <dl class="help-list">
+              <dt><kbd>drag</kbd> / <kbd>&larr;</kbd> <kbd>&rarr;</kbd></dt><dd>Pan left / right</dd>
+              <dt><kbd>wheel</kbd> / <kbd>+</kbd> <kbd>-</kbd></dt><dd>Zoom, anchored under the cursor</dd>
+              <dt><kbd>double-click</kbd></dt><dd>Zoom in on a position</dd>
+              <dt><kbd>shift</kbd> + <kbd>drag</kbd></dt><dd>Box zoom on the ruler or any track</dd>
+              <dt><kbd>/</kbd></dt><dd>Search a gene symbol or <code>chr:start-end</code></dd>
+              <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous / next region in the peak queue</dd>
+              <dt>Ideogram</dt><dd>Click or drag to jump along the chromosome</dd>
+            </dl>
+          </section>
+          <section>
+            <h4>Tracks</h4>
+            <dl class="help-list">
+              <dt>Grip <span class="help-grip">&#8942;&#8942;</span></dt><dd>Drag a track by its grip to reorder</dd>
+              <dt>Row bottom edge</dt><dd>Drag to change a track's height</dd>
+              <dt>Label column edge</dt><dd>Drag to resize; double-click to reset</dd>
+              <dt>Colour dot</dt><dd>Click to change the track colour</dd>
+              <dt><kbd>alt</kbd> + <kbd>click</kbd> motif hit</dt><dd>Knock the motif out (in-silico edit)</dd>
+              <dt><kbd>alt</kbd> + <kbd>click</kbd> heatmap row</dt><dd>Pop the row out as its own track</dd>
+            </dl>
+          </section>
+          <section>
+            <h4>Panels</h4>
+            <dl class="help-list">
+              <dt><kbd>b</kbd></dt><dd>Show / hide the explorer panel</dd>
+              <dt>Explorer icons</dt><dd>Click the active section again to collapse it</dd>
+              <dt><kbd>esc</kbd></dt><dd>Close the open menu or dialog</dd>
+              <dt><kbd>?</kbd></dt><dd>Show this list</dd>
+            </dl>
+          </section>
+        </div>
+        <p class="form-hint">Coordinates are misha-native: 0-based, half-open (<code>chr1:1000-2000</code> covers bases 1000&hellip;1999).</p>
       </div>
     </div>
   </div>

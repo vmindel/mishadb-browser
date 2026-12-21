@@ -24,6 +24,98 @@ window.MishaRenderer = (function () {
     "CTCF-only": "#06b6d4",
   };
 
+  /* Categorical palette for "colour intervals by column" (values without a known cCRE colour) */
+  const IV_CAT_PALETTE = [
+    "#38bdf8", "#f97316", "#22c55e", "#a855f7", "#eab308", "#ec4899",
+    "#14b8a6", "#ef4444", "#6366f1", "#84cc16", "#f59e0b", "#06b6d4",
+  ];
+  /* Column names that "Auto" picks up as a category when present */
+  const IV_AUTO_COLUMNS = ["class", "type", "category", "group", "cluster", "state", "annotation", "label", "color_by"];
+
+  /* Which column (if any) colours this interval track: explicit choice, or a sensible auto pick. */
+  function resolveIntervalColorBy(ivData, trackCfg) {
+    const mode = trackCfg?.colorBy || "auto";
+    if (mode === "none") return null;
+    const cols = (ivData && ivData.columns) || [];
+    if (mode !== "auto") return cols.find((c) => c.name === mode) || null;
+    for (const name of IV_AUTO_COLUMNS) {
+      const c = cols.find((x) => x.kind === "cat" && x.name.toLowerCase() === name);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  function intervalCategoryColor(colMeta, value) {
+    const key = String(value);
+    if (CCRE_COLORS[key]) return CCRE_COLORS[key];
+    let idx = colMeta.values ? colMeta.values.indexOf(key) : -1;
+    if (idx < 0) {
+      let hsh = 0;
+      for (let i = 0; i < key.length; i++) hsh = (hsh * 31 + key.charCodeAt(i)) >>> 0;
+      idx = hsh;
+    }
+    return IV_CAT_PALETTE[idx % IV_CAT_PALETTE.length];
+  }
+
+  function intervalNumericColor(colMeta, value) {
+    const lo = Number(colMeta.lo);
+    const hi = Number(colMeta.hi);
+    const v = Number(value);
+    if (!Number.isFinite(v)) return null;
+    const f = hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0.5;
+    const lut = getColormapLut("viridis");
+    const i = Math.round(f * 255) * 3;
+    return `rgb(${lut[i]},${lut[i + 1]},${lut[i + 2]})`;
+  }
+
+  /* One-line legend along the top of an interval track; categories are those currently in view. */
+  function drawIntervalLegend(ctx, w, pal, colMeta, items) {
+    ctx.save();
+    ctx.font = "10px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textBaseline = "middle";
+    const y = 7;
+    let x = 6;
+    ctx.fillStyle = pal.textMuted;
+    ctx.fillText(colMeta.name + ":", x, y);
+    x += ctx.measureText(colMeta.name + ":").width + 6;
+    if (colMeta.kind === "num") {
+      const lut = getColormapLut("viridis");
+      const loTxt = formatVal(Number(colMeta.lo));
+      const hiTxt = formatVal(Number(colMeta.hi));
+      ctx.fillText(loTxt, x, y);
+      x += ctx.measureText(loTxt).width + 4;
+      for (let i = 0; i < 60; i++) {
+        const k = Math.round((i / 59) * 255) * 3;
+        ctx.fillStyle = `rgb(${lut[k]},${lut[k + 1]},${lut[k + 2]})`;
+        ctx.fillRect(x + i, y - 3, 1, 6);
+      }
+      x += 64;
+      ctx.fillStyle = pal.textMuted;
+      ctx.fillText(hiTxt, x, y);
+    } else {
+      const present = new Set();
+      for (const it of items) {
+        const v = it[colMeta.name];
+        if (v !== undefined && v !== null) present.add(String(v));
+      }
+      const ordered = (colMeta.values || []).filter((v) => present.has(v));
+      for (const v of present) if (!ordered.includes(v)) ordered.push(v);
+      let shown = 0;
+      for (const v of ordered) {
+        const tw = ctx.measureText(v).width;
+        if (x + 12 + tw > w - 40 && shown < ordered.length - 1) break;
+        ctx.fillStyle = intervalCategoryColor(colMeta, v);
+        ctx.fillRect(x, y - 3, 8, 6);
+        ctx.fillStyle = pal.textMuted;
+        ctx.fillText(v, x + 11, y);
+        x += 11 + tw + 10;
+        shown++;
+      }
+      if (shown < ordered.length) ctx.fillText(`+${ordered.length - shown}`, x, y);
+    }
+    ctx.restore();
+  }
+
   const STAIN_COLORS_DARK = {
     gneg: "#cbd5e1",
     gpos25: "#94a3b8",
@@ -1202,8 +1294,10 @@ window.MishaRenderer = (function () {
     const labelOf = (it) => it.geneName || it.geneSymbol || it.name || it.kgID || it.class || it.accession || "";
     const { placed } = packLanes(items, start, span, w, showLabels ? labelOf : null);
 
+    const colorCol = resolveIntervalColorBy(ivData, trackCfg);
+    const colorMode = trackCfg.colorBy || "auto";
     const laneH = showLabels ? 20 : 12;
-    const padTop = 5;
+    const padTop = colorCol ? 17 : 5;
     const hitBoxes = [];
 
     ctx.font = "10px -apple-system, BlinkMacSystemFont, sans-serif";
@@ -1222,12 +1316,23 @@ window.MishaRenderer = (function () {
       const y = padTop + p.lane * laneH;
       const it = p.item;
       let color = baseColor;
-      if (it.class && CCRE_COLORS[it.class]) {
-        color = CCRE_COLORS[it.class];
-      } else if (it.strand === 1) {
-        color = pal.genePlus;
-      } else if (it.strand === -1) {
-        color = pal.geneMinus;
+      if (colorCol) {
+        const v = it[colorCol.name];
+        if (v !== undefined && v !== null) {
+          color =
+            (colorCol.kind === "num" ? intervalNumericColor(colorCol, v) : intervalCategoryColor(colorCol, v)) ||
+            baseColor;
+        } else {
+          color = pal.textMuted;
+        }
+      } else if (colorMode === "auto") {
+        if (it.class && CCRE_COLORS[it.class]) {
+          color = CCRE_COLORS[it.class];
+        } else if (it.strand === 1) {
+          color = pal.genePlus;
+        } else if (it.strand === -1) {
+          color = pal.geneMinus;
+        }
       }
 
       const bx = Math.max(0, p.x0);
@@ -1257,6 +1362,7 @@ window.MishaRenderer = (function () {
       });
     }
 
+    if (colorCol) drawIntervalLegend(ctx, w, pal, colorCol, items);
     drawOverlay(ctx, w, h, pal, hoverX, selection);
     return hitBoxes;
   }
@@ -2323,6 +2429,7 @@ window.MishaRenderer = (function () {
     hitTestFragments,
     drawGeneTrack,
     drawIntervalTrack,
+    resolveIntervalColorBy,
     drawPssmHitsTrack,
     drawSequenceLogo,
     getThemePalette,
