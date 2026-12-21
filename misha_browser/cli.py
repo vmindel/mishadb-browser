@@ -182,6 +182,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="DIR",
         help="Allowlisted root directory for loading .frags.npz files from the UI (defaults to --models-root)",
     )
+
+    db_grp = parser.add_argument_group("Runtime DB switching & dataset mounting")
+    db_grp.add_argument(
+        "--db-root",
+        default=None,
+        metavar="DIR",
+        help="Allowlisted root directory for runtime DB switching and dataset mounting from the UI",
+    )
+    db_grp.add_argument(
+        "--allow-db-switch",
+        action="store_true",
+        help="Allow switching root DB or mounting datasets from the browser UI even when binding to a non-loopback host",
+    )
     return parser.parse_args(argv)
 
 
@@ -236,6 +249,18 @@ def main(argv: list[str] | None = None) -> None:
         or bool(args.frags_root)
         or bool(args.models_root)
     )
+    allow_runtime_db_switch = (
+        is_loopback
+        or bool(args.allow_db_switch)
+        or bool(args.db_root)
+    )
+    db_root = args.db_root
+    if not is_loopback and args.allow_db_switch and not args.db_root:
+        print(
+            "WARNING: --allow-db-switch without --db-root allows browsing/switching to "
+            "any Misha DB readable on disk.",
+            file=sys.stderr,
+        )
 
     initial_model_specs: list[dict] = []
     rc_avg = not bool(args.no_rc_average)
@@ -295,6 +320,8 @@ def main(argv: list[str] | None = None) -> None:
         initial_model_specs=initial_model_specs or None,
         frags_root=args.frags_root,
         initial_frag_stores=initial_frag_stores or None,
+        allow_runtime_db_switch=allow_runtime_db_switch,
+        db_root=db_root,
     )
     # A wildcard bind address is not a usable Host header; open the loopback URL instead.
     open_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host

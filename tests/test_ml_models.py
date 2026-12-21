@@ -23,6 +23,8 @@ from misha_browser.models import (
     inspect_cuthead_heads,
     load_model_from_python_spec,
     parse_cli_alias_path,
+    recommended_heads_for,
+    run_predict_2d_vplot,
 )
 from misha_browser.server import create_app
 from misha_browser.yaml_interop import export_misha_browser_yaml
@@ -576,6 +578,28 @@ def test_discover_security_cli_loader_and_yaml_export(tmp_path: Path):
     assert head_map["occ_dna:3"]["group"] == "bank"
     assert head_map["log_beta_L"]["disabled_reason"] is not None
     assert head_map["log_beta_L_raw"]["disabled_reason"] is None
+    assert head_map["cuts_1d"]["group"] == "profile"
+    assert head_map["cuts_1d"]["dna_only"] is False
+    assert head_map["cuts_1d"]["disabled_reason"] is not None
+    assert head_map["cuts_left"]["disabled_reason"] is not None
+    assert head_map["cuts_right"]["disabled_reason"] is not None
+    rec_legacy = recommended_heads_for({"adapter": "cuthead", "is_multiscale": True, "heads": heads})
+    assert "cuts_1d" not in rec_legacy and rec_legacy[0] == "G_tether_tilde"
+
+    fake_ema_runner = SimpleNamespace(
+        _has_bank=False,
+        _K=0,
+        _is_multiscale=True,
+        _has_pillar_strand=True,
+        _requires_bias_center=False,
+    )
+    ema_heads = inspect_cuthead_heads(fake_ema_runner)
+    ema_map = {h["name"]: h for h in ema_heads}
+    for cname in ("cuts_1d", "cuts_left", "cuts_right"):
+        assert ema_map[cname]["group"] == "profile"
+        assert ema_map[cname]["disabled_reason"] is None
+    rec_ema = recommended_heads_for({"adapter": "cuthead", "is_multiscale": True, "heads": ema_heads})
+    assert rec_ema[0] == "cuts_1d"
 
     # 5. YAML export cleanly omits live model tracks with an explanatory comment
     yaml_out = export_misha_browser_yaml(
@@ -964,3 +988,189 @@ def test_predicted_2d_vplot_tiling_cache_alignment_edit_delta_and_cap(tmp_path: 
         assert "live ML model virtual track(s) were omitted" in yaml_out
     finally:
         app.state.engine.shutdown()
+
+
+def test_patch_cuthead_v080_compat_dna_only_wide_no_shift():
+    import contextlib
+    import pytest
+
+    torch = pytest.importorskip("torch")
+
+    class _FakeLocalHeads:
+        def dna_raw(self, x_loc):
+            assert x_loc.shape[-1] == 2114
+            idx = torch.arange(2114, dtype=torch.float32)
+            u_p_all = torch.stack([idx, idx + 10000.0], dim=0).unsqueeze(0)  # (1, 2, 2114)
+            return (None, u_p_all, None)
+
+    class _FakeWideRunner:
+        def __init__(self, cond: int = 0):
+            self.seq_len = 2314
+            self.out_window = 1000
+            self.cond = cond
+            self.model = SimpleNamespace(local_heads=_FakeLocalHeads())
+
+        def _autocast_ctx(self):
+            return contextlib.nullcontext()
+
+        def _local_dna(self, x_t):
+            return x_t[:, :, 100:2214]
+
+        def _forward_dna_only(self, x_t, heads):
+            return {h: torch.zeros((x_t.shape[0], 1000)) for h in heads}
+
+    runner = _patch_cuthead_v080_runner(_FakeWideRunner(cond=1))
+    x_wide = torch.zeros((1, 4, 2314), dtype=torch.float32)
+    out = runner._forward_dna_only(x_wide, ["u_P"])
+    up = out["u_P"]
+    assert up.shape == (1, 1000)
+    # Must slice 557:1557 of the 2114-bp local tensor, NOT 657:1657 using seq_len=2314!
+    expected = torch.arange(557, 1557, dtype=torch.float32) + 10000.0
+    assert torch.equal(up[0], expected)
+
+
+def test_predicted_2d_vplot_overlapping_stride_tiling_consistency(tmp_path: Path):
+    db_dir = _build_ml_db(tmp_path / "db")
+    model = Toy2DVPlotModel(cache_key="toy_2d_overlap_stride_v1")
+    model.stride = 32  # half of out_window=64 -> overlapping tiles averaged across boundaries
+    app = create_app(db_dir, initial_models={"toy2d": model}, max_model_windows=16)
+    try:
+        # Implant a motif spanning the tile boundary at 1024..1030 and another at 1056
+        st, ed_res = asyncio.run(
+            _req(
+                app,
+                "POST",
+                "/api/edits",
+                body_json={
+                    "name": "boundary_imp",
+                    "anchor": "center",
+                    "ops": [
+                        {"op": "implant", "chrom": "chr1", "start": 1020, "end": 1028, "seq": "A" * 8},
+                        {"op": "implant", "chrom": "chr1", "start": 1052, "end": 1060, "seq": "T" * 8},
+                    ],
+                },
+            )
+        )
+        assert st == 200
+        ed_id = ed_res["edit"]["id"]
+
+        def _query_vp(q_start: int, q_end: int) -> tuple[np.ndarray, np.ndarray]:
+            st_q, res_q = asyncio.run(
+                _req(
+                    app,
+                    "POST",
+                    "/api/models/vplot2d",
+                    body_json={
+                        "chrom": "chr1",
+                        "start": q_start,
+                        "end": q_end,
+                        "width_px": 1000,
+                        "tracks": [
+                            {
+                                "id": "p",
+                                "model_alias": "toy2d",
+                                "feature": "cuts",
+                                "min_len": 40,
+                                "max_len": 296,
+                                "edit_id": ed_id,
+                            }
+                        ],
+                    },
+                )
+            )
+            assert st_q == 200
+            tr = res_q["tracks"][0]
+            span = q_end - q_start
+            gl = np.asarray(tr["left_grid"], dtype=np.float32).reshape(tr["len_bins"], span)
+            gr = np.asarray(tr["right_grid"], dtype=np.float32).reshape(tr["len_bins"], span)
+            return gl, gr
+
+        # Two shifted viewports crossing multiple 32-bp stride tile boundaries
+        gl1, gr1 = _query_vp(980, 1084)   # tiles start at 960, 992, 1024, 1056
+        gl2, gr2 = _query_vp(1004, 1108)  # tiles start at 992, 1024, 1056, 1088
+
+        # Overlapping genomic interval [1004, 1084) must be bit-for-bit identical
+        assert np.allclose(gl1[:, 24:104], gl2[:, :80])
+        assert np.allclose(gr1[:, 24:104], gr2[:, :80])
+
+        # Verify exact GC profile across the edited boundaries (1024..1028 and 1052..1060 knocked out)
+        expected_gc = np.array(
+            [0.0 if (p < 1024 or 1024 <= p < 1028 or 1052 <= p < 1060) else 1.0 for p in range(980, 1084)],
+            dtype=np.float32,
+        )
+        assert np.allclose(gl1[10, :], expected_gc)
+        assert np.allclose(gr1[20, :], expected_gc * 2.0)
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_run_predict_2d_vplot_legacy_bias_center_guard_and_frozen_center():
+    import pytest
+
+    fake_legacy = SimpleNamespace(
+        _requires_bias_center=True,
+        _fixed_bias_mean=None,
+        rc_average=False,
+        batch_size=4,
+        predict_2d_vplot=lambda x, bias_free=False, **kw: {
+            "left": np.full((len(x), 2, 4), 1.0 if bias_free else 9.0, dtype=np.float32),
+            "right": np.full((len(x), 2, 4), 2.0 if bias_free else 9.0, dtype=np.float32),
+        },
+    )
+    rec = {"alias": "legacy", "runner": fake_legacy, "cond": 0, "rc_average": False, "batch_size": 4}
+    x = np.zeros((1, 4, 8), dtype=np.float32)
+
+    with pytest.raises(ValueError, match="bias_center"):
+        run_predict_2d_vplot(rec, x, bias_free=False)
+
+    left, right, mid = run_predict_2d_vplot(rec, x, bias_free=True)
+    assert np.all(left == 1.0) and np.all(right == 2.0) and mid is None
+
+    torch = pytest.importorskip("torch")
+
+    class _FakeBatchBias:
+        center_mode = "batch"
+
+        def _raw(self, x_t):
+            return torch.full((x_t.shape[0], x_t.shape[-1]), 3.5, dtype=torch.float32)
+
+        def forward(self, x_t):
+            z = torch.zeros((x_t.shape[0], x_t.shape[-1]), dtype=torch.float32)
+            return z, z
+
+        def __call__(self, x_t):
+            return self.forward(x_t)
+
+    bias_mod = _FakeBatchBias()
+    assert "forward" not in bias_mod.__dict__
+
+    class _FakeCalibratedRunner:
+        _requires_bias_center = False
+        _fixed_bias_mean = 1.5
+        rc_average = False
+        batch_size = 4
+        model = SimpleNamespace(mnase_bias=bias_mod)
+
+        def predict_2d_vplot(self, x_arr, bias_free=False, **kw):
+            xt = torch.from_numpy(x_arr)
+            lbL, lbR = self.model.mnase_bias(xt)
+            return {
+                "left": lbL[:, None, :4].expand(-1, 2, -1).numpy(),
+                "right": lbR[:, None, :4].expand(-1, 2, -1).numpy(),
+            }
+
+    rec_cal = {"alias": "cal", "runner": _FakeCalibratedRunner(), "cond": 0, "rc_average": False, "batch_size": 4}
+    left_c, right_c, _ = run_predict_2d_vplot(rec_cal, x, bias_free=False)
+    assert np.allclose(left_c, 2.0) and np.allclose(right_c, 2.0)
+    assert "forward" not in bias_mod.__dict__
+
+    # Verify temporary bias override is also cleaned up if predict_2d_vplot raises.
+    class _ExplodingCalibratedRunner(_FakeCalibratedRunner):
+        def predict_2d_vplot(self, x_arr, bias_free=False, **kw):
+            assert "forward" in self.model.mnase_bias.__dict__
+            raise RuntimeError("boom")
+
+    rec_boom = {"alias": "boom", "runner": _ExplodingCalibratedRunner(), "cond": 0, "rc_average": False, "batch_size": 4}
+    with pytest.raises(RuntimeError, match="boom"):
+        run_predict_2d_vplot(rec_boom, x, bias_free=False)
+    assert "forward" not in bias_mod.__dict__

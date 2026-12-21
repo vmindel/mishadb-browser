@@ -82,7 +82,7 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
 With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmindel/pymisha_nn_plugin) + `torch`), the **Models** sidebar tab turns trained PyTorch sequence models into live virtual tracks:
 
 - **Supported loaders**:
-  - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs`. Exposes grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
+  - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs`. Exposes the top predicted 1D cleavage profile group (`cuts_1d`, `cuts_left`, `cuts_right` — expected fragment-end counts/bp, `expm1(log1p_count) * prob_left/right`), plus grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
   - **`Cherimoya`** (`--cherimoya [alias=]PATH`): `.torch` checkpoints (`profile_counts`, `profile_prob`, `profile`, `count`) loaded via safe `weights_only=True` by default (`--allow-unsafe-pickle` for trusted legacy `0.2.0` checkpoints).
   - **Custom models** (`--model-loader [alias=]file.py:factory`): CLI-only hook accepting any object implementing `pymisha`'s model protocol (`seq_len`, `bin_size`, `track_names`, `score(codes)`).
 - **Performance & responsiveness safeguards**:
@@ -95,10 +95,11 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
   - Any loaded model exposing `predict_2d_vplot` displays a **`+ 2D V-plot`** button in the **Models** tab.
   - Tiles and LRU-caches 2D left/right cut-end and midpoint predictions across the viewport, resampling the model's trained length grid (`40–296 bp`, 4-bp bins) via exact overlap projection onto any requested Y-axis range (`20–300 bp` default) so observed `pyvplot` fragments and predicted 2D V-plots stack pixel-for-pixel.
   - Toggle **`full` vs `no-bias`** (MNase-bias-free), **`Expected counts` vs `Probability`**, and **Contrast Gain** right from the track gutter/popover.
-  - Works with **In-Silico Sequence Edits**: click **`Δ2D`** on any edit card (or check the 2D box in **+ Perturb**) to plot both the Edited 2D V-plot and a signed diverging **`Δ 2D` (`Edited − WT`)** heatmap (red = gained cuts, blue = lost cuts).
+  - Works with **In-Silico Sequence Edits**: click **`Δ1D`** on any edit card to plot paired `WT`, `Edited`, and `Edited − WT` expected 1D cut profiles (`cuts_1d` by default), or click **`Δ2D`** (or check the 2D box in **+ Perturb**) to plot both the Edited 2D V-plot and a signed diverging **`Δ 2D` (`Edited − WT`)** heatmap (red = gained cuts, blue = lost cuts).
 - **Interactive In-Silico Perturbations (`edits=`)**:
   - Click **+ Perturb** (or **`Alt+Click` any motif hit** in a Motif Hits track) to create a `shuffle` (deterministic k-mer-preserving via `pm.gseq_shuffle`), `delete`, `implant`, `insert`, or `revcomp` edit.
-  - Automatically registers paired WT and Edited model vtracks (`pm.gvtrack_create(..., edits=..., anchor=...)`), plots them group-autoscaled together alongside a live `edited - wt` **Delta** track, and highlights the edited coordinates across the ruler and tracks.
+  - **Multi-motif edits**: append multiple motif knockouts, deletions, or sequence edits into a single edit set to test simultaneous multi-site perturbations in one `edits=` pass, and remove individual sites from the edit set before re-running.
+  - Automatically registers paired WT and Edited model vtracks (`pm.gvtrack_create(..., edits=..., anchor=...)`), plots them group-autoscaled together alongside a live `edited - wt` **Delta** track (with 1-click **`Δ1D`** and **`Δ2D`** shortcuts on every edit card), and highlights the edited coordinates across the ruler and tracks.
 
 ---
 
@@ -122,6 +123,10 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 |---|---|
 | `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, ML models/edits, 2D fragment stores, PSSMs |
 | `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
+| `POST /api/db/discover` | Scan an allowlisted `--db-root` directory for Misha databases and datasets |
+| `POST /api/datasets/load` | Mount one or more extra Misha datasets (`gdataset_load`) mid-run and refresh the catalog |
+| `POST /api/datasets/unload` | Unmount a runtime-loaded Misha dataset (`gdataset_unload`) and refresh the catalog |
+| `POST /api/db/switch` | Switch the active root Misha DB (`<GROOT>`) when `--allow-db-switch` is enabled |
 | `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, `heatmap`, and `model` tracks |
 | `GET /api/models` | List ML capabilities, loaded models, model vtracks, and active sequence edits |
 | `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs and `Cherimoya` `.torch` files |

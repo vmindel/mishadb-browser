@@ -25,7 +25,12 @@ import pymisha as pm
 MAX_RANKED_REGIONS = 1_000_000
 
 # Per-process state (only meaningful inside the worker process).
-_STATE: dict[str, Any] = {"root": None, "catalog_version": None, "vtracks": {}}
+_STATE: dict[str, Any] = {
+    "root": None,
+    "datasets": None,
+    "catalog_version": None,
+    "vtracks": {},
+}
 
 
 def vtrack_kwargs(spec: dict[str, Any]) -> dict[str, Any]:
@@ -52,13 +57,15 @@ def warm(db_path: str, datasets: list[str], catalog_version: int) -> bool:
 
 
 def _ensure_db(db_path: str, datasets: list[str], catalog_version: int) -> None:
-    if _STATE["root"] != db_path:
+    ds_tuple = tuple(datasets)
+    if _STATE["root"] != db_path or _STATE.get("datasets") != ds_tuple:
         pm.CONFIG["multitasking"] = False
         pm.CONFIG["max_data_size"] = 50_000_000
         pm.gsetroot(db_path)
         for ds in datasets:
             pm.gdataset_load(ds)
         _STATE["root"] = db_path
+        _STATE["datasets"] = ds_tuple
         _STATE["catalog_version"] = catalog_version
         _STATE["vtracks"] = {}
     elif _STATE["catalog_version"] != catalog_version:

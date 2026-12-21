@@ -17,7 +17,7 @@
         <div class="brand">
           <span class="brand-dot"></span>
           <span class="brand-name">Misha Browser</span>
-          <span id="genome-badge" class="badge badge-genome">...</span>
+          <button id="genome-badge" type="button" class="badge badge-genome db-badge-btn" title="Manage mounted datasets or switch root DB">...</button>
         </div>
         <button id="btn-reload-db" class="icon-btn" title="Reload Misha DB catalog (gdb_reload)">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.7h-2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -77,6 +77,9 @@
           Share
         </button>
 
+        <button id="btn-open-db" class="btn btn-ghost btn-sm db-topbar-btn" title="Mount Misha Datasets or Switch Root DB">
+          + DB / Datasets
+        </button>
         <button id="btn-open-model" class="btn btn-ghost btn-sm" title="Load ML Model Checkpoint or Create In-Silico Sequence Edit">
           + ML Model
         </button>
@@ -772,6 +775,14 @@
 
       <!-- Tab 2: In-Silico Perturbation (pymisha edits=) -->
       <div id="mlpanel-perturb" class="modal-body">
+        <div class="form-row">
+          <label for="ed-target-set">Target Edit Set</label>
+          <select id="ed-target-set">
+            <option value="">Create new edit set</option>
+          </select>
+          <div id="ed-existing-preview" class="ed-existing-preview hidden"></div>
+        </div>
+
         <div class="form-grid-2">
           <div class="form-row">
             <label>Edit Label</label>
@@ -917,6 +928,88 @@
         <div class="modal-footer">
           <button id="btn-cancel-frag" class="btn btn-ghost" type="button">Cancel</button>
           <button id="btn-submit-frag" class="btn btn-primary" type="button">Load Fragment Store</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Runtime Dataset Mounting & Root DB Switching -->
+  <div id="db-modal" class="modal-backdrop hidden">
+    <div class="modal-card db-modal-card">
+      <div class="modal-header">
+        <div class="modal-tabs">
+          <button type="button" class="mtab active" data-dbtab="datasets">Mount Datasets</button>
+          <button type="button" class="mtab" data-dbtab="switch">Switch Root DB</button>
+        </div>
+        <button type="button" id="btn-close-db-modal" class="icon-btn">&times;</button>
+      </div>
+
+      <!-- Tab 1: Mount / Unload Same-Genome Datasets -->
+      <div id="dbpanel-datasets" class="modal-body active">
+        <div id="db-policy-banner" class="db-policy-banner hidden"></div>
+
+        <div class="form-row">
+          <label>Current Root DB</label>
+          <div id="db-cur-root-ds" class="db-readonly-path">--</div>
+        </div>
+
+        <div class="form-row">
+          <div class="db-section-head">
+            <label style="margin:0;">Mounted Datasets (<span id="db-mounted-count">0</span>)</label>
+          </div>
+          <div id="db-mounted-list" class="db-mounted-list"></div>
+        </div>
+
+        <div class="form-row">
+          <div class="db-section-head">
+            <label style="margin:0;">Dataset Directory Path</label>
+            <button type="button" id="btn-db-ds-scan" class="btn btn-ghost btn-sm db-scan-btn">Scan Dir</button>
+          </div>
+          <input id="db-ds-path" type="text" placeholder="/path/to/dataset_or_parent_dir" spellcheck="false" />
+          <div id="db-ds-discover-box" class="db-discover-box hidden"></div>
+          <div class="form-hint">
+            Mounts extra same-genome tracks &amp; intervals via <code>gdataset_load</code> without resetting your current locus, tracks, or loaded ML models.
+          </div>
+        </div>
+
+        <div id="db-ds-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-db-ds" class="btn btn-ghost">Close</button>
+          <button type="button" id="btn-db-ds-mount" class="btn btn-primary">Mount Dataset</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Switch Root DB -->
+      <div id="dbpanel-switch" class="modal-body">
+        <div id="db-sw-policy-banner" class="db-policy-banner hidden"></div>
+
+        <div class="form-row">
+          <label>Current Root DB</label>
+          <div id="db-cur-root-sw" class="db-readonly-path">--</div>
+        </div>
+
+        <div class="db-switch-note">
+          Switching the root DB resets active viewport tracks, user/model virtual tracks, ML models, and in-silico sequence edits for the new genome, and restores any saved session for that DB.
+        </div>
+
+        <div class="form-row">
+          <div class="db-section-head">
+            <label style="margin:0;">New Root DB Directory</label>
+            <button type="button" id="btn-db-sw-scan" class="btn btn-ghost btn-sm db-scan-btn">Scan Dir</button>
+          </div>
+          <input id="db-sw-path" type="text" placeholder="/path/to/misha_db_or_parent_dir" spellcheck="false" />
+          <div id="db-sw-discover-box" class="db-discover-box hidden"></div>
+        </div>
+
+        <div class="form-row">
+          <label>Optional Extra Datasets <span class="label-hint">(comma or newline separated)</span></label>
+          <textarea id="db-sw-datasets" rows="2" spellcheck="false" placeholder="/path/to/extra_dataset_1&#10;/path/to/extra_dataset_2"></textarea>
+        </div>
+
+        <div id="db-sw-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-db-sw" class="btn btn-ghost">Close</button>
+          <button type="button" id="btn-db-sw-submit" class="btn btn-primary">Switch Root DB</button>
         </div>
       </div>
     </div>

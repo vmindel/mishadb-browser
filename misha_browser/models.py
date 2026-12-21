@@ -34,9 +34,21 @@ _OHE_LUT[ord("A")] = _OHE_LUT[ord("a")] = (1.0, 0.0, 0.0, 0.0)
 _OHE_LUT[ord("C")] = _OHE_LUT[ord("c")] = (0.0, 1.0, 0.0, 0.0)
 _OHE_LUT[ord("G")] = _OHE_LUT[ord("g")] = (0.0, 0.0, 1.0, 0.0)
 _OHE_LUT[ord("T")] = _OHE_LUT[ord("t")] = (0.0, 0.0, 0.0, 1.0)
+_CODE_OHE_LUT = np.array(
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ],
+    dtype=np.float32,
+)
 
 # Lab default search locations (WEXAC Linux + mounted macOS SMB volume).
 _DEFAULT_PYMISHA_NN_DIRS = (
+    "/home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn",
+    "/Volumes/barkailab/vovam/VOVA_MODULES/pymisha_nn",
     "/home/labs/barkailab/vovam/projects/pymisha_nn",
     "/Volumes/barkailab/vovam/projects/pymisha_nn",
 )
@@ -51,6 +63,10 @@ MODEL_VTRACK_FUNCS = ("avg", "max", "min", "sum", "stddev", "lse", "first", "las
 # Static metadata for CutHeadV4 heads:
 # head -> (group, dna_only, scalar, bias_centered, description)
 CUTHEAD_HEAD_CATALOG: list[tuple[str, str, bool, bool, bool, str]] = [
+    # Predicted 1D cleavage profiles (expected fragment-end counts per bp)
+    ("cuts_1d", "profile", False, False, True, "Predicted 1D expected total cuts/bp: expm1(log1p_count) * (prob_left + prob_right)"),
+    ("cuts_left", "profile", False, False, True, "Predicted 1D expected left cut-ends/bp: expm1(log1p_count) * prob_left"),
+    ("cuts_right", "profile", False, False, True, "Predicted 1D expected right cut-ends/bp: expm1(log1p_count) * prob_right"),
     # Core biophysical (backbone)
     ("G", "biophysical", False, False, False, "Effective tethered generator field O * G_local"),
     ("O", "biophysical", False, False, False, "Smooth chromatin openness (backbone)"),
@@ -414,9 +430,9 @@ def recommended_heads_for(record: dict[str, Any]) -> list[str]:
     adapter = record["adapter"]
     if adapter == "cuthead":
         if record.get("is_multiscale"):
-            want = ["G_tether_tilde", "G_pil_tilde", "G_18_tilde", "G_55_tilde", "O", "P_motif", "log1p_count"]
+            want = ["cuts_1d", "G_tether_tilde", "G_pil_tilde", "G_18_tilde", "G_55_tilde", "O", "P_motif", "log1p_count"]
         else:
-            want = ["G", "G_tilde", "O", "P_motif", "A", "log1p_count"]
+            want = ["cuts_1d", "G", "G_tilde", "O", "P_motif", "A", "log1p_count"]
         picked = [h for h in want if h in avail]
         return picked or [h["name"] for h in record["heads"][:4] if not h.get("disabled_reason")]
     if adapter == "cherimoya":
@@ -660,9 +676,9 @@ def _patch_cuthead_v080_runner(runner: Any) -> Any:
                 x_loc = self._local_dna(x_t)
                 raw_local = self.model.local_heads.dna_raw(x_loc)
                 u_p_all = raw_local[1]
-                seq_len = int(getattr(self, "seq_len", u_p_all.shape[-1]))
+                local_len = int(u_p_all.shape[-1])
                 out_w = int(getattr(self, "out_window", 1000))
-                crop = max(0, (seq_len - out_w) // 2)
+                crop = max(0, (local_len - out_w) // 2)
                 sl = slice(crop, crop + out_w)
                 if getattr(u_p_all, "ndim", 0) == 3:
                     u_p = u_p_all[:, int(self.cond), sl]
@@ -1049,22 +1065,35 @@ def build_sequence_edit(
                     "length_delta": len(seq) - span,
                 }
 
-        # Check non-overlap on same chromosome (matches pymisha's edit rule)
+        # Check non-overlap on same chromosome (matches pymisha's edit rule).
+        # With anchor=None, each edit overwrites [start, min(chrom_len, start + max(end - start, len(alt)))).
+        if anchor is None:
+            chk_s = start
+            chk_e = min(chrom_len, start + max(end - start, len(full_alt)))
+        else:
+            chk_s, chk_e = start, end
         prev_spans = spans_by_chrom.setdefault(chrom, [])
         for ps, pe in prev_spans:
-            if op == "insert" and ps == pe:
+            if anchor is not None and op == "insert" and ps == pe:
                 continue  # multiple insertions at same coordinate are allowed in pymisha
-            if start < pe and ps < end:
-                raise ValueError(
-                    f"Overlapping edits on {chrom}: [{ps}, {pe}) and [{start}, {end})."
+            if chk_s < pe and ps < chk_e:
+                suffix = (
+                    " (with anchor=None an edit covers the wider of its span and its bases)"
+                    if anchor is None
+                    else ""
                 )
-        prev_spans.append((start, end))
+                raise ValueError(
+                    f"Overlapping edits on {chrom}: [{ps}, {pe}) and [{chk_s}, {chk_e}){suffix}."
+                )
+        prev_spans.append((chk_s, chk_e))
 
         rows.append(part)
         normalized_ops.append(norm_op)
         literal_ops.append((chrom, start, end, full_alt))
 
     edit_df = pd.concat(rows, ignore_index=True)
+    edit_df = edit_df.sort_values(["chrom", "start", "end"], kind="mergesort").reset_index(drop=True)
+    literal_ops.sort(key=lambda x: (x[0], x[1], x[2]))
     return {
         "id": edit_id,
         "name": name.strip() or edit_id,
@@ -1167,79 +1196,149 @@ def extract_window_ohe_batch(
 ) -> np.ndarray:
     """Extract a batch of ``(B, 4, seq_len)`` float32 one-hot DNA windows with optional edits.
 
+    Uses ``pymisha._vt_edits.literal`` + ``pymisha._model_vt.edited_codes`` when available
+    for exact 1D-vs-2D sequence parity across all anchors (``"center"``, ``"left"``,
+    ``"right"``, ``None``), with a pure-Python fallback if those helpers are absent.
+
     Caller must hold the engine lock (calls ``pm.gseq_extract``).
     """
-    chrom_ops = sorted(
-        [(s, e, alt) for (c, s, e, alt) in (literal_ops or []) if c == chrom],
-        key=lambda x: (x[0], x[1]),
+    if not win_starts:
+        return np.zeros((0, 4, seq_len), dtype=np.float32)
+
+    chrom_ops_full = sorted(
+        [(c, s, e, alt) for (c, s, e, alt) in (literal_ops or []) if c == chrom],
+        key=lambda x: (x[1], x[2]),
     )
-    del_pad = sum(max(0, e - s - len(alt)) for s, e, alt in chrom_ops)
+    if (
+        chrom_ops_full
+        and hasattr(pm, "_model_vt")
+        and hasattr(pm._model_vt, "edited_codes")
+        and hasattr(pm, "_vt_edits")
+        and hasattr(pm._vt_edits, "literal")
+    ):
+        chrom_names = pm.gintervals_all()["chrom"].astype(str).tolist()
+        if chrom in chrom_names:
+            raw_df = pd.DataFrame(
+                {
+                    "chrom": [c for c, _, _, _ in chrom_ops_full],
+                    "start": [s for _, s, _, _ in chrom_ops_full],
+                    "end": [e for _, _, e, _ in chrom_ops_full],
+                    "op": ["seq"] * len(chrom_ops_full),
+                    "seq": [alt for _, _, _, alt in chrom_ops_full],
+                }
+            )
+            lit_df = pm._vt_edits.literal(raw_df, anchor=anchor, name="vplot2d")
+            chrom_idx = chrom_names.index(chrom)
+            ws_arr = np.asarray(win_starts, dtype=np.int64)
+            w = pm._model_vt.Windows(
+                chrom=np.full(len(ws_arr), chrom_idx, dtype=np.int64),
+                seq_start=ws_arr,
+                pred_start=ws_arr,
+                pred_end=ws_arr + seq_len,
+            )
+            codes, _ = pm._model_vt.edited_codes(w, chrom_names, seq_len, lit_df, None, anchor)
+            codes_c = np.clip(np.asarray(codes, dtype=np.int64), 0, 4)
+            return np.ascontiguousarray(_CODE_OHE_LUT[codes_c].transpose(0, 2, 1))
+
+    # Pure-Python fallback (matches pymisha semantics for all anchors including None)
+    chrom_ops = [(s, e, alt) for (_, s, e, alt) in chrom_ops_full]
+    widened_ops: list[tuple[int, int, str]] = []
+    if anchor is None and chrom_ops:
+        for s, e, alt in chrom_ops:
+            fill = max(0, e - s - len(alt))
+            after = (
+                _fetch_ref_padded(chrom, e, min(chrom_len, e + fill), chrom_len)
+                if (fill > 0 and e < chrom_len)
+                else ""
+            )
+            eff_e = min(chrom_len, s + max(e - s, len(alt)))
+            eff_len = eff_e - s
+            if eff_len <= 0:
+                continue
+            eff_alt = (alt + after).ljust(eff_len, "N")[:eff_len]
+            widened_ops.append((s, eff_e, eff_alt))
+        widened_ops.sort(key=lambda x: (x[0], x[1]))
+        for idx in range(1, len(widened_ops)):
+            ps, pe, _ = widened_ops[idx - 1]
+            cs, ce, _ = widened_ops[idx]
+            if cs < pe:
+                raise ValueError(
+                    f"Overlapping edits on {chrom}: [{ps}, {pe}) and [{cs}, {ce}) "
+                    "(with anchor=None an edit covers the wider of its span and its bases)."
+                )
+
+    def _local_meeting(ws: int, we: int) -> list[tuple[int, int, str]]:
+        reach = 0
+        prev: list[tuple[int, int, str]] = []
+        while True:
+            cur = [op for op in chrom_ops if op[1] >= ws - reach and op[0] <= we + reach]
+            if not cur:
+                return []
+            new_reach = sum(max(0, e - s - len(alt)) for s, e, alt in cur)
+            if len(cur) == len(prev) and new_reach == reach:
+                return cur
+            prev = cur
+            reach = new_reach
 
     batch = np.zeros((len(win_starts), 4, seq_len), dtype=np.float32)
     for bi, ws in enumerate(win_starts):
         we = ws + seq_len
-        touching = [op for op in chrom_ops if op[1] >= ws - del_pad and op[0] <= we + del_pad]
-        if not touching:
-            seq = _fetch_ref_padded(chrom, ws, we, chrom_len)
+        if anchor is None:
+            buf = list(_fetch_ref_padded(chrom, ws, we, chrom_len))
+            for es, ee, ealt in widened_ops:
+                if ee <= ws or es >= we:
+                    continue
+                ov_s = max(ws, es)
+                ov_e = min(we, ee)
+                buf[ov_s - ws : ov_e - ws] = ealt[ov_s - es : ov_e - es]
+            seq = "".join(buf)[:seq_len]
         else:
-            fetch_s = ws - del_pad - 4
-            fetch_e = we + del_pad + 4
-            ref = _fetch_ref_padded(chrom, fetch_s, fetch_e, chrom_len)
-            wm = ws + (seq_len // 2)
-
-            chunks: list[str] = []
-            cur_ref = fetch_s
-            cur_ed = 0
-            ed_ws: int | None = None
-            ed_wm: int | None = None
-            ed_we: int | None = None
-
-            def _map_if_before(ref_limit: int) -> None:
-                nonlocal ed_ws, ed_wm, ed_we
-                if ed_ws is None and ws <= ref_limit:
-                    ed_ws = cur_ed + (ws - cur_ref)
-                if ed_wm is None and wm <= ref_limit:
-                    ed_wm = cur_ed + (wm - cur_ref)
-                if ed_we is None and we <= ref_limit:
-                    ed_we = cur_ed + (we - cur_ref)
-
-            for s, e, alt in touching:
-                cs = max(cur_ref, min(fetch_e, s))
-                ce = max(cs, min(fetch_e, e))
-                _map_if_before(cs)
-                if cs > cur_ref:
-                    seg = ref[cur_ref - fetch_s : cs - fetch_s]
-                    chunks.append(seg)
-                    cur_ed += len(seg)
-                op_ed_start = cur_ed
-                chunks.append(alt)
-                cur_ed += len(alt)
-                if ed_ws is None and ws < ce:
-                    ed_ws = op_ed_start
-                if ed_wm is None and wm < ce:
-                    ed_wm = op_ed_start + (len(alt) // 2)
-                if ed_we is None and we <= ce:
-                    ed_we = cur_ed
-                cur_ref = ce
-
-            _map_if_before(fetch_e)
-            if fetch_e > cur_ref:
-                chunks.append(ref[cur_ref - fetch_s : fetch_e - fetch_s])
-            spliced = "".join(chunks)
-
-            if anchor == "right" and ed_we is not None:
-                sl_s = ed_we - seq_len
-            elif anchor == "center" and ed_wm is not None:
-                sl_s = ed_wm - (seq_len // 2)
+            touching = _local_meeting(ws, we)
+            if not touching:
+                seq = _fetch_ref_padded(chrom, ws, we, chrom_len)
             else:
-                sl_s = ed_ws if ed_ws is not None else (ws - fetch_s)
-            sl_e = sl_s + seq_len
+                local_del_pad = sum(max(0, e - s - len(alt)) for s, e, alt in touching)
+                fetch_s = min(ws - local_del_pad - 4, min(op[0] for op in touching))
+                fetch_e = max(we + local_del_pad + 4, max(op[1] for op in touching))
+                ref = _fetch_ref_padded(chrom, fetch_s, fetch_e, chrom_len)
 
-            left_pad = max(0, -sl_s)
-            right_pad = max(0, sl_e - len(spliced))
-            core = spliced[max(0, sl_s) : min(len(spliced), sl_e)]
-            seq = ("N" * left_pad) + core + ("N" * right_pad)
-            seq = seq[:seq_len]
+                chunks: list[str] = []
+                cur_ref = fetch_s
+                for s, e, alt in touching:
+                    if s > cur_ref:
+                        chunks.append(ref[cur_ref - fetch_s : s - fetch_s])
+                    chunks.append(alt)
+                    cur_ref = e
+                if fetch_e > cur_ref:
+                    chunks.append(ref[cur_ref - fetch_s : fetch_e - fetch_s])
+                spliced = "".join(chunks)
+
+                # Exact pymisha anchor shift rule (see pymisha._gpu_edit.perturb):
+                # an edit straddling anchor `a` counts only for its portion before `a`,
+                # so equal-length edits (implant/shuffle/revcomp) produce zero shift.
+                if anchor == "right":
+                    anc_pos = we
+                elif anchor == "center":
+                    anc_pos = ws + (seq_len // 2)
+                else:
+                    anc_pos = ws
+
+                shift = 0
+                for s, e, alt in touching:
+                    if s >= anc_pos:
+                        continue
+                    m = len(alt)
+                    if e <= anc_pos:
+                        shift += m - (e - s)
+                    else:
+                        shift -= max(0, anc_pos - s - m)
+
+                sl_s = (ws + shift) - fetch_s
+                sl_e = sl_s + seq_len
+                left_pad = max(0, -sl_s)
+                right_pad = max(0, sl_e - len(spliced))
+                core = spliced[max(0, sl_s) : min(len(spliced), sl_e)]
+                seq = (("N" * left_pad) + core + ("N" * right_pad))[:seq_len]
 
         raw_b = np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)
         batch[bi] = _OHE_LUT[np.minimum(raw_b, 127)].T
@@ -1264,6 +1363,12 @@ def run_predict_2d_vplot(
     if pred_fn is None:
         raise ValueError(f"Model '{rec['alias']}' does not support 2D fragment predictions (predict_2d_vplot).")
 
+    if not bias_free and getattr(runner, "_requires_bias_center", False):
+        raise ValueError(
+            "Legacy batch-centered CutHeadV4 checkpoint requires a calibrated bias_center float "
+            "(or enable bias_free=True) for 2D V-plot predictions."
+        )
+
     params = inspect.signature(pred_fn).parameters
     kwargs: dict[str, Any] = {}
     if "cond" in params:
@@ -1283,9 +1388,40 @@ def run_predict_2d_vplot(
     if "batch_size" in params:
         kwargs["batch_size"] = max(1, int(rec.get("batch_size", DEFAULT_MODEL_BATCH_SIZE)))
 
+    fixed_bm = getattr(runner, "_fixed_bias_mean", None)
+    inner = getattr(runner, "model", None)
+    bias_mod = getattr(inner, "mnase_bias", None)
+    patch_bias = (
+        (not bias_free)
+        and (fixed_bm is not None)
+        and (bias_mod is not None)
+        and (getattr(bias_mod, "center_mode", None) == "batch")
+        and hasattr(bias_mod, "_raw")
+    )
+    had_own_fwd = False
+    orig_fwd: Any = None
+    if patch_bias:
+        had_own_fwd = "forward" in getattr(bias_mod, "__dict__", {})
+        orig_fwd = bias_mod.__dict__.get("forward") if had_own_fwd else None
+        bm_val = float(fixed_bm)
+
+        def _frozen_bias_forward(x_b: Any) -> tuple[Any, Any]:
+            lbL = bias_mod._raw(x_b)
+            lbR = bias_mod._raw(x_b.flip(dims=(1, 2))).flip(dims=(1,))
+            return lbL - bm_val, lbR - bm_val
+
+        bias_mod.forward = _frozen_bias_forward
+
     prev_fp = getattr(runner, "n_forward_passes", None)
     prev_ws = getattr(runner, "n_windows_scored", None)
-    res = pred_fn(x_ohe, **kwargs)
+    try:
+        res = pred_fn(x_ohe, **kwargs)
+    finally:
+        if patch_bias:
+            if had_own_fwd:
+                bias_mod.forward = orig_fwd
+            else:
+                bias_mod.__dict__.pop("forward", None)
     if not isinstance(res, dict) or "left" not in res or "right" not in res:
         raise RuntimeError(f"predict_2d_vplot on '{rec['alias']}' did not return 'left'/'right' arrays.")
 

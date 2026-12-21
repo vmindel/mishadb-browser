@@ -927,6 +927,14 @@ window.MishaRenderer = (function () {
     ctx.fillRect(0, 0, w, h);
 
     const genes = (geneData && geneData.genes) || [];
+    if (geneData && geneData.error) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = '11.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.fillText("Error: " + geneData.error, 10, h / 2);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return [];
+    }
     const span = Math.max(1, end - start);
     const showLabels = genes.length <= 220;
     const { placed } = packLanes(genes, start, span, w, showLabels ? (g) => g.geneName : null);
@@ -1006,6 +1014,14 @@ window.MishaRenderer = (function () {
     ctx.fillRect(0, 0, w, h);
 
     if (!ivData) {
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return [];
+    }
+    if (ivData.error) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = '11.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.fillText("Error: " + ivData.error, 10, h / 2);
       drawOverlay(ctx, w, h, pal, hoverX, selection);
       return [];
     }
@@ -1825,7 +1841,7 @@ window.MishaRenderer = (function () {
           : (v) => (v <= 0 ? 0 : Math.min(1, Math.log1p(v) / denomInt));
 
         if (fragData.feature === "midpoint" && Array.isArray(fragData.grid)) {
-          const lut = buildColormapLUT(theme === "light" ? "whiteRed" : "inferno");
+          const lut = getColormapLut(theme === "light" ? "whiteRed" : "inferno");
           const grid = fragData.grid;
           for (let r = 0; r < lenBins; r++) {
             const dstRow = lenBins - 1 - r;

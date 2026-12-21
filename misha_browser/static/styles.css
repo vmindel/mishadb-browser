@@ -67,22 +67,47 @@ html, body, #app {
 
 /* Top Bar */
 .topbar {
-  height: var(--topbar-h);
+  min-height: var(--topbar-h);
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 10px;
-  gap: 10px;
+  padding: 5px 10px;
+  gap: 6px 8px;
   flex-shrink: 0;
   z-index: 30;
 }
 
 .topbar-left, .topbar-center, .topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+@media (max-width: 1360px) {
+  .topbar {
+    padding: 5px 8px;
+    gap: 5px 6px;
+  }
+  .topbar-left, .topbar-center, .topbar-right {
+    gap: 4px;
+  }
+  .locus-input {
+    width: 175px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .brand-name {
+    display: none;
+  }
+  .locus-input {
+    width: 150px;
+  }
 }
 
 .brand {
@@ -1002,6 +1027,9 @@ html, body, #app {
 .modal-card {
   width: 560px;
   max-width: 94vw;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1016,6 +1044,7 @@ html, body, #app {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
+  flex-shrink: 0;
 }
 
 .modal-tabs {
@@ -1042,6 +1071,9 @@ html, body, #app {
 .modal-body {
   display: none;
   padding: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .modal-body.active {
@@ -1826,4 +1858,362 @@ html, body, #app {
   background: rgba(215, 48, 39, 0.14);
   color: #f87171;
   border-color: rgba(69, 117, 180, 0.45);
+}
+
+/* Multi-motif edit sets */
+.ml-pill.edit-count {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+
+.ml-pill.edit-op {
+  background: rgba(168, 85, 247, 0.14);
+  color: #c084fc;
+  font-size: 9px;
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+
+.ml-edit-sites {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+.ml-edit-site-row {
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: rgba(168, 85, 247, 0.06);
+  border: 1px solid rgba(168, 85, 247, 0.16);
+}
+
+.ml-edit-site-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ml-edit-site-idx {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.ml-edit-site-coord {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ml-edit-site-row .ml-edit-seq {
+  margin: 2px 0 0;
+}
+
+.ed-existing-preview {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  background: rgba(168, 85, 247, 0.07);
+  max-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ed-existing-hdr {
+  font-size: 10px;
+  font-weight: 600;
+  color: #c084fc;
+  margin-bottom: 1px;
+}
+
+.ed-existing-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.ed-existing-coord {
+  flex-shrink: 0;
+  color: var(--text);
+}
+
+.ed-existing-seq {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.ed-existing-hint {
+  font-size: 10px;
+  color: #38bdf8;
+  margin-top: 2px;
+}
+
+
+/* ------------------------------------------------------------------
+ * Runtime Dataset Mounting & Live Root DB Switching (.db-*)
+ * ------------------------------------------------------------------ */
+
+.db-badge-btn {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.db-badge-btn:hover {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.22);
+}
+
+.db-topbar-btn {
+  white-space: nowrap;
+}
+
+.db-modal-card {
+  max-width: 620px;
+}
+
+.db-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.db-scan-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.db-readonly-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.db-policy-banner {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.db-switch-note {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.db-mounted-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-input);
+}
+
+.db-mounted-empty {
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
+.db-mounted-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elev);
+}
+
+.db-mounted-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.db-mounted-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-mounted-path {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover-box {
+  margin-top: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-input);
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+.db-discover-group {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  margin: 4px 2px 3px;
+}
+
+.db-discover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.db-discover-row:hover {
+  background: var(--bg-hover);
+}
+
+.db-discover-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.db-discover-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.db-pill {
+  font-size: 9.5px;
+  font-family: var(--font-mono);
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  background: var(--bg-elev);
+}
+
+.db-pill-active {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.45);
+  background: var(--accent-bg);
+}
+
+.db-pill-mounted {
+  color: var(--success);
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+}
+
+[data-theme="light"] .ml-pill.edit-count,
+[data-theme="light"] .ed-existing-hint {
+  color: #0369a1;
+}
+
+[data-theme="light"] .ml-pill.edit-count {
+  background: rgba(2, 132, 199, 0.14);
+}
+
+[data-theme="light"] .ml-pill.edit-op,
+[data-theme="light"] .ed-existing-hdr {
+  color: #6b21a8;
+}
+
+[data-theme="light"] .ml-pill.edit-op {
+  background: rgba(126, 34, 206, 0.12);
+}
+
+.db-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 34px;
+  z-index: 500;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.db-toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.db-toast.is-error {
+  border-color: rgba(244, 63, 94, 0.55);
+  color: var(--danger);
 }

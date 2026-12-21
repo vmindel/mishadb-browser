@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,19 @@ class FragmentDiscoverRequest(BaseModel):
     path: str
 
 
+class DbDiscoverRequest(BaseModel):
+    path: str
+
+
+class DatasetPathRequest(BaseModel):
+    path: str
+
+
+class DbSwitchRequest(BaseModel):
+    db_path: str
+    datasets: list[str] = Field(default_factory=list)
+
+
 class FragmentLoadRequest(BaseModel):
     path: str
     alias: str | None = None
@@ -225,6 +239,8 @@ def create_app(
     initial_model_specs: list[dict[str, Any]] | None = None,
     frags_root: str | Path | None = None,
     initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
+    allow_runtime_db_switch: bool = True,
+    db_root: str | Path | None = None,
 ) -> FastAPI:
     """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check."""
     engine = MishaEngine(
@@ -243,6 +259,8 @@ def create_app(
         initial_models=initial_models,
         frags_root=frags_root,
         initial_frag_stores=initial_frag_stores,
+        allow_runtime_db_switch=allow_runtime_db_switch,
+        db_root=db_root,
     )
     for spec in initial_model_specs or []:
         engine.load_model(from_cli=True, **spec)
@@ -279,6 +297,8 @@ def create_app(
 
     app = FastAPI(**app_kwargs)
     app.state.engine = engine
+    session_lock = threading.Lock()
+    session_gen = 0
     app.state.initial_session = initial_session
     app.state.initial_warnings = initial_warnings
     # GZip dramatically shrinks /api/meta on large DBs (e.g. 160k tracks: ~20 MB -> ~0.6 MB)
@@ -297,10 +317,15 @@ def create_app(
 
     @app.get("/api/meta")
     def api_meta() -> dict[str, Any]:
+        with session_lock:
+            meta_gen = session_gen
+            local_session = initial_session
+            local_warnings = list(initial_warnings)
         meta = engine.get_metadata()
-        if initial_session is not None:
-            meta["initial_session"] = initial_session
-            meta["initial_warnings"] = initial_warnings
+        with session_lock:
+            if meta_gen == session_gen and local_session is not None:
+                meta["initial_session"] = local_session
+                meta["initial_warnings"] = local_warnings
         return meta
 
     @app.post("/api/config/export-yaml")
@@ -333,7 +358,66 @@ def create_app(
 
     @app.post("/api/reload")
     def api_reload() -> dict[str, Any]:
-        return engine.reload_db()
+        try:
+            return engine.reload_db()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/db")
+    def api_get_db() -> dict[str, Any]:
+        return {"db_caps": engine.get_db_capabilities()}
+
+    @app.post("/api/db/discover")
+    def api_discover_dbs(req: DbDiscoverRequest) -> dict[str, Any]:
+        try:
+            return engine.discover_dbs_in_dir(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/datasets/load")
+    def api_load_dataset(req: DatasetPathRequest) -> dict[str, Any]:
+        try:
+            return engine.load_dataset(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/datasets/unload")
+    def api_unload_dataset(req: DatasetPathRequest) -> dict[str, Any]:
+        try:
+            return engine.unload_dataset(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/db/switch")
+    def api_switch_db(req: DbSwitchRequest) -> dict[str, Any]:
+        nonlocal initial_session, initial_warnings, session_gen
+        try:
+            meta = engine.switch_db(req.db_path, req.datasets)
+            with session_lock:
+                session_gen += 1
+                initial_session = None
+                initial_warnings = []
+                app.state.initial_session = None
+                app.state.initial_warnings = []
+            return meta
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/track/{track_name:path}")
     def api_track_info(track_name: str) -> dict[str, Any]:
@@ -419,7 +503,9 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return {"query": q, "results": engine.search_genes(q, limit=limit)}
-        except ValueError as exc:
+        except StaleRequestError as exc:
+            raise stale(exc)
+        except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/vtracks")
@@ -460,6 +546,8 @@ def create_app(
                 nan_as_zero=req.nan_as_zero,
                 iterator=req.iterator,
             )
+        except StaleRequestError as exc:
+            raise stale(exc)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -473,6 +561,8 @@ def create_app(
                 max_regions=req.max_regions,
                 rank_track=req.rank_track,
             )
+        except StaleRequestError as exc:
+            raise stale(exc)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

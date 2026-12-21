@@ -1048,9 +1048,14 @@
         apiJson(
           `/api/genes?chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}&collapse=${collapse}`,
           { signal: sig }
-        ).then((res) => {
-          state.data.genes = res;
-        })
+        )
+          .then((res) => {
+            state.data.genes = res;
+          })
+          .catch((err) => {
+            if (err.name === "AbortError" || err.name === "StaleError") throw err;
+            state.data.genes = { genes: [], total: 0, error: err.message };
+          })
       );
     }
 
@@ -1060,9 +1065,14 @@
         apiJson(
           `/api/intervals?name=${encodeURIComponent(ivt.intervalName)}&chrom=${encodeURIComponent(chrom)}&start=${start}&end=${end}`,
           { signal: sig }
-        ).then((res) => {
-          state.data.intervals[ivt.intervalName] = res;
-        })
+        )
+          .then((res) => {
+            state.data.intervals[ivt.intervalName] = res;
+          })
+          .catch((err) => {
+            if (err.name === "AbortError" || err.name === "StaleError") throw err;
+            state.data.intervals[ivt.intervalName] = { items: [], total: 0, error: err.message };
+          })
       );
     }
 
@@ -2275,11 +2285,21 @@
         }
       } else if (t.kind === "genes") {
         const gd = state.data.genes;
-        badge.textContent = gd ? `${gd.total} genes` : "--";
+        if (gd?.error) {
+          badge.textContent = "error";
+          badge.title = gd.error;
+          badge.classList.add("err-badge");
+        } else {
+          badge.textContent = gd ? `${gd.total} genes` : "--";
+        }
       } else if (t.kind === "interval") {
         const idata = state.data.intervals[t.intervalName];
         if (!idata) badge.textContent = "--";
-        else if (idata.mode === "density") badge.textContent = `density (${idata.total.toLocaleString()})`;
+        else if (idata.error) {
+          badge.textContent = "error";
+          badge.title = idata.error;
+          badge.classList.add("err-badge");
+        } else if (idata.mode === "density") badge.textContent = `density (${idata.total.toLocaleString()})`;
         else badge.textContent = `${idata.total} items`;
       }
     }
@@ -3735,7 +3755,7 @@
         const headSets = models.map((m) => new Set((m.heads || []).filter((h) => !h.disabled_reason).map((h) => h.name)));
         const shared = [...headSets[0]].filter((h) => headSets.every((s) => s.has(h)));
         if (shared.length > 0) {
-          const prefOrder = ["G_tether_tilde", "G_tilde", "G", "O", "P_motif", "log1p_count", "profile_counts", "count"];
+          const prefOrder = ["cuts_1d", "G_tether_tilde", "G_tilde", "G", "O", "P_motif", "log1p_count", "profile_counts", "count"];
           shared.sort((a, b) => {
             const ia = prefOrder.indexOf(a);
             const ib = prefOrder.indexOf(b);
@@ -3955,12 +3975,12 @@
         if (expanded) {
           const headsWrap = document.createElement("div");
           headsWrap.className = "ml-heads-wrap";
-          const groupsOrder = ["multiscale", "dna_fast", "biophysical", "profile", "scalar", "bank"];
+          const groupsOrder = ["profile", "multiscale", "dna_fast", "biophysical", "scalar", "bank"];
           const groupLabels = {
+            profile: "Predicted 1D Profile",
             multiscale: "Multiscale (DNA-only fast)",
             dna_fast: "Local DNA (fast)",
             biophysical: "Biophysical (backbone)",
-            profile: "Profile Heads",
             scalar: "Scalar (1 / window)",
             bank: "Motif Bank (DNA-only fast)",
           };
@@ -4018,42 +4038,227 @@
         el.editList.innerHTML = `<div style="color:var(--text-dim);font-size:11px;padding:4px;">No active sequence edits. Click <strong>+ Perturb</strong> or <strong>Alt+Click</strong> a motif hit to test a KO/implant live.</div>`;
       } else {
         for (const ed of edits) {
-          const op0 = ed.ops?.[0] || {};
+          const ops = Array.isArray(ed.ops) ? ed.ops : [];
+          const op0 = ops[0] || {};
+          const opTypes = new Set(ops.map((o) => o.op).filter(Boolean));
+          const cardPill = ops.length > 1 && opTypes.size > 1 ? "multi" : (op0.op || "edit");
           const card = document.createElement("div");
           card.className = "ml-edit-card";
-          const coordStr = op0.chrom
-            ? `${op0.chrom}:${R.formatCoord(op0.start)}-${R.formatCoord(op0.end)}`
-            : "";
-          const seqPreview =
-            op0.op === "delete"
-              ? `${op0.ref_seq || ""} \u2192 [deleted ${Math.abs(op0.length_delta || 0)} bp]`
-              : op0.op === "insert"
-              ? `[insert +${op0.length_delta || 0} bp] ${op0.alt_seq || ""}`
-              : `${op0.ref_seq || ""} \u2192 ${op0.alt_seq || ""}`;
+          const first1dModel = models.find((mm) => (mm.heads || []).some((h) => !h.disabled_reason));
+          const pick1dHead = (mm) => {
+            if (!mm) return null;
+            const avail = new Set((mm.heads || []).filter((h) => !h.disabled_reason).map((h) => h.name));
+            for (const cand of ["cuts_1d", "profile_counts", ...(mm.recommended_heads || [])]) {
+              if (avail.has(cand)) return cand;
+            }
+            return (mm.heads || []).find((h) => !h.disabled_reason)?.name || null;
+          };
+          const head1d = pick1dHead(first1dModel);
           const first2dModel = models.find((mm) => mm.supports_2d);
+          const sitesHtml = ops
+            .map((siteOp, idx) => {
+              const sCoord = formatEditOpCoord(siteOp);
+              const sPreview = formatEditOpPreview(siteOp);
+              return `
+                <div class="ml-edit-site-row">
+                  <div class="ml-edit-site-head">
+                    ${ops.length > 1 ? `<span class="ml-edit-site-idx">#${idx + 1}</span>` : ""}
+                    <span class="ml-pill edit-op">${escapeHtml(siteOp.op || "edit")}</span>
+                    <span class="ml-edit-site-coord" title="${escapeHtml(sCoord)}">${escapeHtml(sCoord)}</span>
+                    <button type="button" class="tiny-btn" data-eact="site-jump" data-site-idx="${idx}" title="Jump to ${escapeHtml(sCoord)}">\u2316</button>
+                    ${ops.length > 1 ? `<button type="button" class="tiny-btn close" data-eact="site-del" data-site-idx="${idx}" title="Remove site #${idx + 1} from edit set">&times;</button>` : ""}
+                  </div>
+                  <div class="ml-edit-seq" title="${escapeHtml(sPreview)}">${escapeHtml(sPreview)}</div>
+                </div>`;
+            })
+            .join("");
           card.innerHTML = `
             <div class="ml-model-head">
-              <span class="ml-pill edit">${escapeHtml(op0.op || "edit")}</span>
+              <span class="ml-pill edit">${escapeHtml(cardPill)}</span>
+              ${ops.length > 1 ? `<span class="ml-pill edit-count">${ops.length} sites</span>` : ""}
               <span class="ml-model-alias" title="${escapeHtml(ed.name)}">${escapeHtml(ed.name)}</span>
+              <button type="button" class="tiny-btn" data-eact="add-site" style="width:auto;padding:0 4px;font-size:9.5px;" title="Append another motif KO / edit site to ${escapeHtml(ed.name)}">+ Site</button>
+              ${first1dModel && head1d ? `<button type="button" class="tiny-btn" data-eact="vplot1d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot WT + Edited + Delta 1D (${escapeHtml(head1d)}) for ${escapeHtml(first1dModel.alias)}">\u03941D</button>` : ""}
               ${first2dModel ? `<button type="button" class="tiny-btn" data-eact="vplot2d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot predicted Edited + signed Delta 2D V-plot for ${escapeHtml(first2dModel.alias)}">\u03942D</button>` : ""}
-              <button type="button" class="tiny-btn" data-eact="jump" title="Jump to edit locus">\u2316</button>
               <button type="button" class="tiny-btn close" data-eact="del" title="Delete edit & its tracks">&times;</button>
             </div>
-            <div class="ml-model-meta">${escapeHtml(coordStr)} \u2022 anchor=${escapeHtml(String(ed.anchor ?? "none"))}</div>
-            <div class="ml-edit-seq" title="${escapeHtml(seqPreview)}">${escapeHtml(seqPreview)}</div>`;
+            <div class="ml-model-meta">anchor=${escapeHtml(String(ed.anchor ?? "none"))}</div>
+            <div class="ml-edit-sites">${sitesHtml}</div>`;
+          const addSiteBtn = card.querySelector('[data-eact="add-site"]');
+          if (addSiteBtn) {
+            addSiteBtn.addEventListener("click", () => {
+              const existingTrack = state.tracks.find((t) => t.kind === "model" && t.editId === ed.id);
+              const existing2d = state.tracks.find((t) => t.kind === "model_2d" && t.editId === ed.id);
+              openModelModal("perturb", {
+                targetEditId: ed.id,
+                modelAlias: existingTrack?.modelAlias || existing2d?.modelAlias || first1dModel?.alias || null,
+                head: existingTrack?.head || head1d || null,
+              });
+            });
+          }
+          const e1dBtn = card.querySelector('[data-eact="vplot1d"]');
+          if (e1dBtn && first1dModel && head1d) {
+            e1dBtn.addEventListener("click", async () => {
+              try {
+                const alias = first1dModel.alias;
+                const wtRes = await apiJson(`/api/models/${encodeURIComponent(alias)}/vtracks`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ head: head1d, func: "avg" }),
+                });
+                const koRes = await apiJson(`/api/models/${encodeURIComponent(alias)}/vtracks`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ head: head1d, func: "avg", edit_id: ed.id }),
+                });
+                state.meta.models = koRes.models;
+                state.meta.model_vtracks = koRes.model_vtracks;
+                syncModelIndexes();
+                const wtVt = wtRes.created?.[0]?.name;
+                const koVt = koRes.created?.[0]?.name;
+                const existingWt = state.tracks.find(
+                  (t) => t.kind === "model" && t.modelAlias === alias && t.head === head1d && !t.editId
+                );
+                const existingKo = state.tracks.find(
+                  (t) => t.kind === "model" && t.modelAlias === alias && t.head === head1d && t.editId === ed.id
+                );
+                const deltaExpr = wtVt && koVt ? `${koVt} - ${wtVt}` : "";
+                const existingDelta = deltaExpr
+                  ? state.tracks.find((t) => t.kind === "expr" && t.expr === deltaExpr)
+                  : null;
+                const pairGroup =
+                  existingWt && existingWt.scaleMode && existingWt.scaleMode.startsWith("group:")
+                    ? existingWt.scaleMode
+                    : "group:A";
+                let addedAny = false;
+                let updatedScale = false;
+                if (existingWt) {
+                  if (existingWt.scaleMode !== pairGroup) {
+                    existingWt.scaleMode = pairGroup;
+                    updatedScale = true;
+                  }
+                } else {
+                  await addModelTrack(alias, head1d, {
+                    vtrackName: wtVt,
+                    skipRegister: true,
+                    scaleMode: pairGroup,
+                    color: "#38bdf8",
+                    deferFetch: true,
+                  });
+                  addedAny = true;
+                }
+                if (!existingKo) {
+                  await addModelTrack(alias, head1d, {
+                    editId: ed.id,
+                    vtrackName: koVt,
+                    skipRegister: true,
+                    scaleMode: pairGroup,
+                    color: "#c084fc",
+                    deferFetch: true,
+                  });
+                  addedAny = true;
+                }
+                if (deltaExpr && !existingDelta) {
+                  addExpressionTrack({
+                    label: `\u0394 ${alias}:${head1d} (${ed.name} - WT)`,
+                    expr: deltaExpr,
+                    style: "bar",
+                    color: "#22c55e",
+                  });
+                  addedAny = true;
+                } else if (addedAny || updatedScale) {
+                  renderTrackList();
+                  scheduleFetch(0);
+                }
+                renderModelsSidebar();
+                setStatus(
+                  addedAny || updatedScale
+                    ? `Added WT + Edited + \u0394 1D (${head1d}) for ${alias} [${ed.name}]`
+                    : `WT + Edited + \u0394 1D (${head1d}) already plotted for ${alias} [${ed.name}]`
+                );
+              } catch (err) {
+                setStatus(`1D KO plot error: ${err.message}`);
+              }
+            });
+          }
           const e2dBtn = card.querySelector('[data-eact="vplot2d"]');
           if (e2dBtn && first2dModel) {
             e2dBtn.addEventListener("click", () => {
-              addModel2dTrack(first2dModel.alias, { editId: ed.id, diffMode: false, deferFetch: true });
-              addModel2dTrack(first2dModel.alias, { editId: ed.id, diffMode: true, deferFetch: true });
-              scheduleFetch(0);
-              setStatus(`Added Edited + \u0394 2D V-plots for ${first2dModel.alias} [${ed.name}]`);
+              const alias2d = first2dModel.alias;
+              const hasWt2d = state.tracks.some(
+                (t) => t.kind === "model_2d" && t.modelAlias === alias2d && !t.editId
+              );
+              const hasEdit2d = state.tracks.some(
+                (t) => t.kind === "model_2d" && t.modelAlias === alias2d && t.editId === ed.id && !t.diffMode
+              );
+              const hasDiff2d = state.tracks.some(
+                (t) => t.kind === "model_2d" && t.modelAlias === alias2d && t.editId === ed.id && !!t.diffMode
+              );
+              let added = 0;
+              if (!hasWt2d) {
+                addModel2dTrack(alias2d, { deferFetch: true });
+                added += 1;
+              }
+              if (!hasEdit2d) {
+                addModel2dTrack(alias2d, { editId: ed.id, diffMode: false, deferFetch: true });
+                added += 1;
+              }
+              if (!hasDiff2d) {
+                addModel2dTrack(alias2d, { editId: ed.id, diffMode: true, deferFetch: true });
+                added += 1;
+              }
+              if (added > 0) {
+                scheduleFetch(0);
+                setStatus(`Added WT/Edited/\u0394 2D V-plot(s) for ${alias2d} [${ed.name}]`);
+              } else {
+                setStatus(`WT + Edited + \u0394 2D V-plots already plotted for ${alias2d} [${ed.name}]`);
+              }
             });
           }
-          card.querySelector('[data-eact="jump"]').addEventListener("click", () => {
-            if (!op0.chrom) return;
-            const pad = Math.max(1000, (op0.end - op0.start) * 20);
-            navigateTo(op0.chrom, op0.start - pad, op0.end + pad);
+          card.querySelectorAll('[data-eact="site-jump"]').forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const idx = parseInt(btn.dataset.siteIdx, 10);
+              const siteOp = ops[idx];
+              if (!siteOp || !siteOp.chrom) return;
+              const sEnd = siteOp.op === "insert" ? siteOp.start + 1 : siteOp.end;
+              const span = siteOp.op === "insert" ? Math.max(1, siteOp.length_delta || 1) : Math.max(1, sEnd - siteOp.start);
+              const pad = Math.max(1000, span * 20);
+              navigateTo(siteOp.chrom, Math.max(0, siteOp.start - pad), sEnd + pad);
+            });
+          });
+          card.querySelectorAll('[data-eact="site-del"]').forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              if (btn.disabled) return;
+              const idx = parseInt(btn.dataset.siteIdx, 10);
+              const remainingOps = ops.filter((_, i) => i !== idx).map(toEditPayloadOp);
+              if (remainingOps.length === 0) return;
+              btn.disabled = true;
+              try {
+                const res = await apiJson("/api/edits", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    edit_id: ed.id,
+                    name: ed.name,
+                    anchor: ed.anchor ?? null,
+                    ops: remainingOps,
+                  }),
+                });
+                state.meta.seq_edits = res.seq_edits;
+                state.meta.models = res.models;
+                state.meta.model_vtracks = res.model_vtracks;
+                syncModelIndexes();
+                renderModelsSidebar();
+                scheduleFetch(0);
+                redrawAll();
+                scheduleAutoSave();
+                setStatus(`Removed site #${idx + 1} from "${ed.name}" (${remainingOps.length} remaining)`);
+              } catch (err) {
+                setStatus(`Error removing site: ${err.message}`);
+              } finally {
+                btn.disabled = false;
+              }
+            });
           });
           card.querySelector('[data-eact="del"]').addEventListener("click", async () => {
             try {
@@ -4105,8 +4310,29 @@
     }
   }
 
+  function resetPerturbDraftState() {
+    lastTargetEditId = "";
+    perturbDraftName = "";
+    perturbDraftAnchor = "center";
+    const targetSel = document.getElementById("ed-target-set");
+    if (targetSel) targetSel.value = "";
+    const nEl = document.getElementById("ed-name");
+    if (nEl) nEl.value = "";
+    const anchorEl = document.getElementById("ed-anchor");
+    if (anchorEl) anchorEl.value = "center";
+    const opEl = document.getElementById("ed-op");
+    if (opEl) opEl.value = "shuffle";
+    const seqEl = document.getElementById("ed-seq");
+    if (seqEl) seqEl.value = "";
+    const p2dChk = document.getElementById("ed-plot-2d");
+    if (p2dChk) p2dChk.checked = false;
+    syncEditOpFields();
+    syncEditTargetSetUI(false);
+  }
+
   function closeModelModal() {
     el.modelModal.classList.add("hidden");
+    resetPerturbDraftState();
   }
 
   function switchModelModalTab(tab) {
@@ -4173,6 +4399,139 @@
     }
   }
 
+  let lastTargetEditId = "";
+  let perturbDraftName = "";
+  let perturbDraftAnchor = "center";
+
+  function formatEditOpCoord(op) {
+    if (!op || !op.chrom) return "";
+    if (op.op === "insert") return `${op.chrom}:${R.formatCoord(op.start)}`;
+    return `${op.chrom}:${R.formatCoord(op.start)}-${R.formatCoord(op.end)}`;
+  }
+
+  function formatEditOpPreview(op) {
+    if (!op) return "";
+    if (op.op === "delete") {
+      const n = Math.abs(op.length_delta || ((op.end || 0) - (op.start || 0)) || 0);
+      return `${op.ref_seq || ""} \u2192 [deleted ${n} bp]`;
+    }
+    if (op.op === "insert") {
+      const seqShown = op.alt_seq || op.seq || "";
+      const n = op.length_delta || (op.seq || seqShown).length;
+      return `[insert +${n} bp] ${seqShown}`;
+    }
+    return `${op.ref_seq || ""} \u2192 ${op.alt_seq || op.seq || ""}`;
+  }
+
+  function toEditPayloadOp(op) {
+    const out = { op: op.op, chrom: op.chrom, start: op.start };
+    if (op.op !== "insert") out.end = op.end;
+    if (op.op === "shuffle") {
+      const kVal = op.k == null || op.k === "" ? NaN : Number(op.k);
+      const seedVal = op.seed == null || op.seed === "" ? NaN : Number(op.seed);
+      out.k = Number.isFinite(kVal) ? Math.trunc(kVal) : 2;
+      out.seed = Number.isFinite(seedVal) ? Math.trunc(seedVal) : 60427;
+    } else if (op.op === "implant" || op.op === "insert") {
+      out.seq = op.seq ?? op.alt_seq ?? "";
+    }
+    return out;
+  }
+
+  function editHasViewportTracks(editId) {
+    if (!editId) return false;
+    const edVtNames = new Set(
+      (state.meta?.model_vtracks || [])
+        .filter((v) => v.edit_id === editId)
+        .map((v) => v.name)
+    );
+    return state.tracks.some((t) => {
+      if ((t.kind === "model" || t.kind === "model_2d") && t.editId === editId) return true;
+      if (edVtNames.size === 0) return false;
+      if (t.kind === "expr" && t.expr) {
+        const toks = String(t.expr).match(/[A-Za-z_][A-Za-z0-9_.]*/g) || [];
+        return toks.some((tok) => edVtNames.has(tok));
+      }
+      if (t.kind === "heatmap" && Array.isArray(t.tracks)) {
+        return t.tracks.some((name) => edVtNames.has(name));
+      }
+      return false;
+    });
+  }
+
+  function populateEditTargetSelector(presetTargetEditId = "") {
+    const sel = document.getElementById("ed-target-set");
+    if (!sel) return;
+    const edits = state.meta?.seq_edits || [];
+    sel.innerHTML = "";
+    const newOpt = document.createElement("option");
+    newOpt.value = "";
+    newOpt.textContent = "Create new edit set";
+    sel.appendChild(newOpt);
+    let matched = false;
+    for (const ed of edits) {
+      const n = (ed.ops || []).length;
+      const opt = document.createElement("option");
+      opt.value = ed.id;
+      opt.textContent = `Append to: ${ed.name} (${n} ${n === 1 ? "site" : "sites"})`;
+      if (presetTargetEditId && ed.id === presetTargetEditId) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    }
+    sel.value = matched ? presetTargetEditId : "";
+  }
+
+  function syncEditTargetSetUI(applyEditMeta = false) {
+    const sel = document.getElementById("ed-target-set");
+    const preview = document.getElementById("ed-existing-preview");
+    const submitBtn = document.getElementById("btn-submit-ed");
+    const nEl = document.getElementById("ed-name");
+    const anchorEl = document.getElementById("ed-anchor");
+    const targetId = sel?.value || "";
+    const ed = targetId
+      ? (state.meta?.seq_edits || []).find((e) => e.id === targetId) || null
+      : null;
+
+    if (submitBtn) {
+      submitBtn.textContent = ed ? "Append Site & Re-Predict" : "Apply Edit & Predict";
+    }
+    if (!ed) {
+      if (preview) {
+        preview.innerHTML = "";
+        preview.classList.add("hidden");
+      }
+      return;
+    }
+
+    if (applyEditMeta) {
+      if (nEl) nEl.value = ed.name;
+      if (anchorEl) anchorEl.value = ed.anchor === null || ed.anchor === undefined ? "none" : ed.anchor;
+    }
+
+    if (preview) {
+      const ops = Array.isArray(ed.ops) ? ed.ops : [];
+      const rows = ops
+        .map((siteOp, idx) => {
+          const sCoord = formatEditOpCoord(siteOp);
+          const sPreview = formatEditOpPreview(siteOp);
+          return `
+            <div class="ed-existing-row">
+              <span class="ml-edit-site-idx">#${idx + 1}</span>
+              <span class="ml-pill edit-op">${escapeHtml(siteOp.op || "edit")}</span>
+              <span class="ed-existing-coord" title="${escapeHtml(sCoord)}">${escapeHtml(sCoord)}</span>
+              <span class="ed-existing-seq" title="${escapeHtml(sPreview)}">${escapeHtml(sPreview)}</span>
+            </div>`;
+        })
+        .join("");
+      const hint = editHasViewportTracks(ed.id)
+        ? `<div class="ed-existing-hint">Existing WT / Edited / \u0394 tracks will re-predict in place.</div>`
+        : "";
+      preview.innerHTML = `<div class="ed-existing-hdr">Existing sites in ${escapeHtml(ed.name)} (${ops.length})</div>${rows}${hint}`;
+      preview.classList.remove("hidden");
+    }
+  }
+
   function prefillPerturbDefaults(preset = {}, onlyIfEmpty = false) {
     const mid = Math.floor((state.start + state.end) / 2);
     const ch = preset.chrom || state.chrom;
@@ -4182,13 +4541,61 @@
     const sEl = document.getElementById("ed-start");
     const eEl = document.getElementById("ed-end");
     const nEl = document.getElementById("ed-name");
+    const anchorEl = document.getElementById("ed-anchor");
+    const targetSel = document.getElementById("ed-target-set");
+
+    const prevTargetId = targetSel?.value || lastTargetEditId;
+    const wantTarget =
+      preset.targetEditId !== undefined
+        ? (preset.targetEditId || "")
+        : (onlyIfEmpty ? (targetSel?.value || "") : "");
+    populateEditTargetSelector(wantTarget);
+    const activeTargetId = targetSel?.value || "";
+    const activeEdit = activeTargetId
+      ? (state.meta?.seq_edits || []).find((ed) => ed.id === activeTargetId) || null
+      : null;
+    const lostTargetEdit = !!prevTargetId && !activeEdit;
+    if (lostTargetEdit) {
+      if (nEl) nEl.value = "";
+      if (anchorEl) anchorEl.value = "center";
+      perturbDraftName = "";
+      perturbDraftAnchor = "center";
+    }
+
     if (!onlyIfEmpty || !chEl.value.trim()) chEl.value = ch;
     if (!onlyIfEmpty || !sEl.value.trim()) sEl.value = String(s);
     if (!onlyIfEmpty || !eEl.value.trim()) eEl.value = String(e);
-    if (!onlyIfEmpty || !nEl.value.trim()) nEl.value = preset.name || `KO_${ch}_${s}`;
+
+    if (activeEdit) {
+      if (!onlyIfEmpty || preset.targetEditId !== undefined) {
+        perturbDraftName = preset.name || `KO_${ch}_${s}`;
+        perturbDraftAnchor = "center";
+        nEl.value = activeEdit.name;
+        if (anchorEl) {
+          anchorEl.value = activeEdit.anchor === null || activeEdit.anchor === undefined ? "none" : activeEdit.anchor;
+        }
+      }
+    } else if (!lostTargetEdit && (!onlyIfEmpty || !nEl.value.trim())) {
+      const draftName = preset.name || `KO_${ch}_${s}`;
+      nEl.value = draftName;
+      perturbDraftName = draftName;
+      if (anchorEl && !onlyIfEmpty) {
+        anchorEl.value = "center";
+        perturbDraftAnchor = "center";
+      }
+    } else if (lostTargetEdit && !onlyIfEmpty && preset.name) {
+      nEl.value = preset.name;
+      perturbDraftName = preset.name;
+    }
+    lastTargetEditId = activeTargetId;
+    syncEditTargetSetUI(false);
+
     populateEditModelSelectors(preset.modelAlias || null, preset.head || null);
     const p2dChk = document.getElementById("ed-plot-2d");
-    if (p2dChk && preset.plot2d !== undefined) p2dChk.checked = !!preset.plot2d;
+    if (p2dChk) {
+      if (preset.plot2d !== undefined) p2dChk.checked = !!preset.plot2d;
+      else if (preset.targetEditId) p2dChk.checked = false;
+    }
   }
 
   function openModelModal(tab = "load", preset = {}) {
@@ -4203,6 +4610,7 @@
     syncEditOpFields();
 
     if (tab === "perturb") {
+      if (!preset.targetEditId) resetPerturbDraftState();
       prefillPerturbDefaults(preset, false);
     } else if (tab === "frags") {
       const fcaps = state.meta?.fragment_caps || {};
@@ -5507,6 +5915,7 @@
       "import pymisha as pm",
       "",
       `pm.gsetroot(${JSON.stringify(state.meta?.db_path || "db")})`,
+      ...(state.meta?.datasets || []).map((ds) => `pm.gdataset_load(${JSON.stringify(ds)})`),
       `vp = pm.gintervals(${JSON.stringify(state.chrom)}, ${state.start}, ${state.end})`,
       "",
     ];
@@ -5552,24 +5961,42 @@
           lines.push(`# runner_${alias} = <your pymisha model object for ${alias}>`);
         }
       }
+      const fmtEditOp = (op) => {
+        const ivExpr = `pm.gintervals(${JSON.stringify(op.chrom)}, ${op.start}, ${op.op === "insert" ? op.start : op.end})`;
+        if (op.op === "delete") return `pm.gseq_edit_delete(${ivExpr})`;
+        if (op.op === "revcomp") return `pm.gseq_edit_revcomp(${ivExpr})`;
+        if (op.op === "insert") {
+          const seq = op.seq || op.alt_seq || "";
+          return `pd.DataFrame({"chrom": [${JSON.stringify(op.chrom)}], "start": [${op.start}], "end": [${op.start}], "op": ["seq"], "seq": [${JSON.stringify(seq)}]})`;
+        }
+        if (op.op === "shuffle") {
+          return `pm.gseq_edit_implant(${ivExpr}, [pm.gseq_shuffle(pm.gseq_extract(${ivExpr})[0], k=${op.k ?? 2}, seed=${op.seed ?? 60427})])`;
+        }
+        const seq = op.seq || op.alt_seq || "";
+        const span = Number(op.end) - Number(op.start);
+        if (seq.length !== span) {
+          return `pd.DataFrame({"chrom": [${JSON.stringify(op.chrom)}], "start": [${op.start}], "end": [${op.end}], "op": ["seq"], "seq": [${JSON.stringify(seq)}]})`;
+        }
+        return `pm.gseq_edit_implant(${ivExpr}, [${JSON.stringify(seq)}])`;
+      };
+      const editLines = [];
       for (const ed of state.meta?.seq_edits || []) {
-        const op0 = ed.ops?.[0];
-        if (!op0) continue;
-        const ivExpr = `pm.gintervals(${JSON.stringify(op0.chrom)}, ${op0.start}, ${op0.op === "insert" ? op0.start + 1 : op0.end})`;
-        if (op0.op === "delete") {
-          lines.push(`edit_${ed.id} = pm.gseq_edit_delete(${ivExpr})`);
-        } else if (op0.op === "revcomp") {
-          lines.push(`edit_${ed.id} = pm.gseq_edit_revcomp(${ivExpr})`);
-        } else if (op0.op === "insert") {
-          lines.push(`edit_${ed.id} = pm.gseq_edit_insert(${ivExpr}, [${JSON.stringify(op0.seq || "")}])`);
-        } else if (op0.op === "shuffle") {
-          lines.push(
-            `edit_${ed.id} = pm.gseq_edit_implant(${ivExpr}, [pm.gseq_shuffle(pm.gseq_extract(${ivExpr})[0], k=${op0.k ?? 2}, seed=${op0.seed ?? 60427})])`
-          );
+        const opsList = ed.ops || [];
+        if (opsList.length === 0) continue;
+        if (opsList.length === 1) {
+          editLines.push(`edit_${ed.id} = ${fmtEditOp(opsList[0])}`);
         } else {
-          lines.push(`edit_${ed.id} = pm.gseq_edit_implant(${ivExpr}, [${JSON.stringify(op0.seq || op0.alt_seq || "")}])`);
+          editLines.push(
+            `edit_${ed.id} = pd.concat([\n` +
+              opsList.map((op) => `    ${fmtEditOp(op)},`).join("\n") +
+              `\n], ignore_index=True)`
+          );
         }
       }
+      if (editLines.some((l) => l.includes("pd.DataFrame(") || l.includes("pd.concat("))) {
+        lines.splice(1, 0, "import pandas as pd");
+      }
+      lines.push(...editLines);
       for (const mv of state.meta?.model_vtracks || []) {
         if (!activeModels.has(mv.model_alias)) continue;
         const margs = [
@@ -6073,6 +6500,9 @@
     document.getElementById("btn-cancel-ml-load").addEventListener("click", closeModelModal);
     document.getElementById("btn-cancel-ed").addEventListener("click", closeModelModal);
     document.getElementById("btn-cancel-frag").addEventListener("click", closeModelModal);
+    el.modelModal.addEventListener("click", (e) => {
+      if (e.target === el.modelModal) closeModelModal();
+    });
 
     // Scan directory for pyvplot .frags.npz files
     document.getElementById("btn-frag-scan").addEventListener("click", async () => {
@@ -6188,6 +6618,25 @@
     });
     document.getElementById("ml-adapter").addEventListener("change", syncMlAdapterFields);
     document.getElementById("ed-op").addEventListener("change", syncEditOpFields);
+    document.getElementById("ed-target-set").addEventListener("change", (ev) => {
+      const newId = ev.target.value || "";
+      const nEl = document.getElementById("ed-name");
+      const anchorEl = document.getElementById("ed-anchor");
+      if (newId) {
+        if (!lastTargetEditId) {
+          perturbDraftName = nEl.value;
+          perturbDraftAnchor = anchorEl.value;
+        }
+        syncEditTargetSetUI(true);
+      } else {
+        if (lastTargetEditId) {
+          nEl.value = perturbDraftName;
+          anchorEl.value = perturbDraftAnchor || "center";
+        }
+        syncEditTargetSetUI(false);
+      }
+      lastTargetEditId = newId;
+    });
     document.getElementById("btn-ed-center-vp").addEventListener("click", () => {
       const mid = Math.floor((state.start + state.end) / 2);
       document.getElementById("ed-chrom").value = state.chrom;
@@ -6362,7 +6811,17 @@
     document.getElementById("btn-submit-ed").addEventListener("click", async () => {
       const errEl = document.getElementById("ed-error");
       errEl.classList.add("hidden");
-      const name = document.getElementById("ed-name").value.trim() || "edit";
+      const targetEditId = document.getElementById("ed-target-set")?.value || "";
+      const existingEdit = targetEditId
+        ? (state.meta?.seq_edits || []).find((e) => e.id === targetEditId)
+        : null;
+      if (targetEditId && !existingEdit) {
+        errEl.textContent = "Selected target edit set no longer exists.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const rawName = document.getElementById("ed-name").value.trim();
+      const name = targetEditId ? (rawName || existingEdit.name) : (rawName || "edit");
       const op = document.getElementById("ed-op").value;
       const chrom = document.getElementById("ed-chrom").value.trim() || state.chrom;
       const start = parseInt(document.getElementById("ed-start").value, 10);
@@ -6380,11 +6839,19 @@
         opObj.seq = document.getElementById("ed-seq").value.trim();
       }
 
+      let reqBody;
+      if (targetEditId) {
+        const existingOps = (existingEdit.ops || []).map(toEditPayloadOp);
+        reqBody = { edit_id: targetEditId, name, anchor, ops: [...existingOps, opObj] };
+      } else {
+        reqBody = { name, anchor, ops: [opObj] };
+      }
+
       try {
         const res = await apiJson("/api/edits", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, anchor, ops: [opObj] }),
+          body: JSON.stringify(reqBody),
         });
         state.meta.seq_edits = res.seq_edits;
         state.meta.models = res.models;
@@ -6396,9 +6863,13 @@
         const targetHead = document.getElementById("ed-head-select").value;
         const plotPair = document.getElementById("ed-plot-pair").checked;
         const plotDelta = document.getElementById("ed-plot-delta").checked;
+        const plot2d = !!document.getElementById("ed-plot-2d")?.checked && !!state.modelMap[targetModel]?.supports_2d;
 
-        if (targetModel && targetHead && state.modelMap[targetModel]) {
-          // Register WT and Edited vtracks
+        let tracksChanged = false;
+        let fetchedViaExpr = false;
+
+        if ((plotPair || plotDelta) && targetModel && targetHead && state.modelMap[targetModel]) {
+          // Register WT and Edited vtracks (idempotent on server)
           const wtRes = await apiJson(`/api/models/${encodeURIComponent(targetModel)}/vtracks`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -6419,13 +6890,18 @@
             const existingWt = state.tracks.find(
               (t) => t.kind === "model" && t.modelAlias === targetModel && t.head === targetHead && !t.editId
             );
+            const existingKo = state.tracks.find(
+              (t) => t.kind === "model" && t.modelAlias === targetModel && t.head === targetHead && t.editId === ed.id
+            );
             const pairGroup =
               existingWt && existingWt.scaleMode && existingWt.scaleMode.startsWith("group:")
                 ? existingWt.scaleMode
                 : "group:A";
             if (existingWt) {
-              existingWt.scaleMode = pairGroup;
-              renderTrackList();
+              if (existingWt.scaleMode !== pairGroup) {
+                existingWt.scaleMode = pairGroup;
+                tracksChanged = true;
+              }
             } else {
               await addModelTrack(targetModel, targetHead, {
                 vtrackName: wtVt,
@@ -6434,42 +6910,75 @@
                 color: "#38bdf8",
                 deferFetch: true,
               });
+              tracksChanged = true;
             }
-            await addModelTrack(targetModel, targetHead, {
-              editId: ed.id,
-              vtrackName: koVt,
-              skipRegister: true,
-              scaleMode: pairGroup,
-              color: "#c084fc",
-              deferFetch: true,
-            });
-          }
-          const plot2d = !!document.getElementById("ed-plot-2d")?.checked && !!state.modelMap[targetModel]?.supports_2d;
-          if (plot2d) {
-            const hasWt2d = state.tracks.some(
-              (t) => t.kind === "model_2d" && t.modelAlias === targetModel && !t.editId
-            );
-            if (!hasWt2d) {
-              addModel2dTrack(targetModel, { deferFetch: true });
+            if (!existingKo) {
+              await addModelTrack(targetModel, targetHead, {
+                editId: ed.id,
+                vtrackName: koVt,
+                skipRegister: true,
+                scaleMode: pairGroup,
+                color: "#c084fc",
+                deferFetch: true,
+              });
+              tracksChanged = true;
             }
-            addModel2dTrack(targetModel, { editId: ed.id, diffMode: false, deferFetch: true });
-            addModel2dTrack(targetModel, { editId: ed.id, diffMode: true, deferFetch: true });
           }
           if (plotDelta && wtVt && koVt) {
-            addExpressionTrack({
-              label: `\u0394 ${targetModel}:${targetHead} (${ed.name} - WT)`,
-              expr: `${koVt} - ${wtVt}`,
-              style: "bar",
-              color: "#22c55e",
-            });
-          } else {
-            scheduleFetch(0);
+            const deltaExpr = `${koVt} - ${wtVt}`;
+            const existingDelta = state.tracks.find(
+              (t) => t.kind === "expr" && t.expr === deltaExpr
+            );
+            if (!existingDelta) {
+              addExpressionTrack({
+                label: `\u0394 ${targetModel}:${targetHead} (${ed.name} - WT)`,
+                expr: deltaExpr,
+                style: "bar",
+                color: "#22c55e",
+              });
+              fetchedViaExpr = true;
+              tracksChanged = true;
+            }
           }
+        }
+        if (plot2d && targetModel) {
+          const hasWt2d = state.tracks.some(
+            (t) => t.kind === "model_2d" && t.modelAlias === targetModel && !t.editId
+          );
+          const hasEdit2d = state.tracks.some(
+            (t) => t.kind === "model_2d" && t.modelAlias === targetModel && t.editId === ed.id && !t.diffMode
+          );
+          const hasDiff2d = state.tracks.some(
+            (t) => t.kind === "model_2d" && t.modelAlias === targetModel && t.editId === ed.id && !!t.diffMode
+          );
+          if (!hasWt2d) {
+            addModel2dTrack(targetModel, { deferFetch: true });
+            tracksChanged = true;
+          }
+          if (!hasEdit2d) {
+            addModel2dTrack(targetModel, { editId: ed.id, diffMode: false, deferFetch: true });
+            tracksChanged = true;
+          }
+          if (!hasDiff2d) {
+            addModel2dTrack(targetModel, { editId: ed.id, diffMode: true, deferFetch: true });
+            tracksChanged = true;
+          }
+        }
+        if (tracksChanged && !fetchedViaExpr) {
+          renderTrackList();
+        }
+        if (targetEditId || tracksChanged) {
+          if (!fetchedViaExpr) scheduleFetch(0);
+          scheduleAutoSave();
         }
         renderModelsSidebar();
         redrawAll();
         closeModelModal();
-        setStatus(`Created in-silico edit "${ed.name}"`);
+        setStatus(
+          targetEditId
+            ? `Appended site #${(ed.ops || []).length} to "${ed.name}"`
+            : `Created in-silico edit "${ed.name}"`
+        );
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
@@ -6484,6 +6993,9 @@
     document.getElementById("btn-cancel-vt").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-pssm").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-hm").addEventListener("click", closeModal);
+    el.exprModal.addEventListener("click", (e) => {
+      if (e.target === el.exprModal) closeModal();
+    });
     el.exprModal.querySelectorAll(".mtab").forEach((b) => {
       b.addEventListener("click", () => {
         switchModalTab(b.dataset.mtab);
@@ -6774,6 +7286,16 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!el.modelModal.classList.contains("hidden")) {
+          closeModelModal();
+          return;
+        }
+        if (!el.exprModal.classList.contains("hidden")) {
+          closeModal();
+          return;
+        }
+      }
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "/") {
@@ -6895,10 +7417,638 @@
     return { locus, session };
   }
 
+  /* ------------------------------------------------------------------
+   * Runtime Dataset Mounting & Live Root DB Switching (#db-modal)
+   * ------------------------------------------------------------------ */
+  let dbToastTimer = null;
+
+  function showDbToast(msg, isError = false) {
+    setStatus(msg);
+    let toast = document.getElementById("db-toast");
+    if (!toast) {
+      toast = document.createElement("div");
+      toast.id = "db-toast";
+      toast.className = "db-toast";
+      document.body.appendChild(toast);
+    }
+    toast.textContent = msg;
+    toast.classList.toggle("is-error", !!isError);
+    toast.classList.add("show");
+    if (dbToastTimer) clearTimeout(dbToastTimer);
+    dbToastTimer = setTimeout(() => {
+      toast.classList.remove("show");
+    }, 3500);
+  }
+
+  function dbParentDir(p) {
+    if (!p) return "";
+    const trimmed = String(p).replace(/\/+$/, "");
+    const idx = trimmed.lastIndexOf("/");
+    return idx > 0 ? trimmed.slice(0, idx) : trimmed;
+  }
+
+  function parseDatasetListInput(raw) {
+    return String(raw || "")
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function setDbError(elId, msg) {
+    const errEl = document.getElementById(elId);
+    if (!errEl) return;
+    if (!msg) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+      return;
+    }
+    errEl.textContent = msg;
+    errEl.classList.remove("hidden");
+  }
+
+  function switchDbModalTab(tab) {
+    const modal = document.getElementById("db-modal");
+    if (!modal) return;
+    modal.querySelectorAll(".mtab[data-dbtab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.dbtab === tab);
+    });
+    modal.querySelectorAll(".modal-body").forEach((p) => {
+      p.classList.toggle("active", p.id === `dbpanel-${tab}`);
+    });
+  }
+
+  function closeDbModal() {
+    document.getElementById("db-modal")?.classList.add("hidden");
+  }
+
+  function renderDbModal() {
+    const caps = state.meta?.db_caps || {};
+    const curRoot = state.meta?.db_path || caps.db_path || "--";
+    const mounted = Array.isArray(state.meta?.datasets) ? state.meta.datasets : (caps.datasets || []);
+    const allowed = caps.allow_runtime_db_switch !== false;
+
+    const rootDsEl = document.getElementById("db-cur-root-ds");
+    const rootSwEl = document.getElementById("db-cur-root-sw");
+    if (rootDsEl) rootDsEl.textContent = curRoot;
+    if (rootSwEl) rootSwEl.textContent = curRoot;
+
+    const policyMsg = allowed
+      ? ""
+      : "Runtime DB switching and dataset mounting are disabled on this server (launch with --db-root DIR or --allow-db-switch).";
+    for (const bid of ["db-policy-banner", "db-sw-policy-banner"]) {
+      const b = document.getElementById(bid);
+      if (!b) continue;
+      b.textContent = policyMsg;
+      b.classList.toggle("hidden", allowed);
+    }
+    for (const elId of [
+      "btn-db-ds-scan",
+      "btn-db-ds-mount",
+      "btn-db-sw-scan",
+      "btn-db-sw-submit",
+      "db-ds-path",
+      "db-sw-path",
+      "db-sw-datasets",
+    ]) {
+      const node = document.getElementById(elId);
+      if (node) node.disabled = !allowed;
+    }
+
+    const cntEl = document.getElementById("db-mounted-count");
+    if (cntEl) cntEl.textContent = String(mounted.length);
+    const listEl = document.getElementById("db-mounted-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    if (mounted.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "db-mounted-empty";
+      empty.textContent = "No extra datasets mounted.";
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const dsPath of mounted) {
+      const parts = String(dsPath).replace(/\/+$/, "").split("/");
+      const base = parts[parts.length - 1] || dsPath;
+      const item = document.createElement("div");
+      item.className = "db-mounted-item";
+      item.innerHTML = `
+        <div class="db-mounted-info">
+          <div class="db-mounted-name" title="${escapeHtml(dsPath)}">${escapeHtml(base)}</div>
+          <div class="db-mounted-path" title="${escapeHtml(dsPath)}">${escapeHtml(dsPath)}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm db-unload-btn"${allowed ? "" : " disabled"}>Unload</button>
+      `;
+      item.querySelector(".db-unload-btn").addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        setDbError("db-ds-error", "");
+        btn.disabled = true;
+        btn.textContent = "Unloading\u2026";
+        try {
+          const meta = await apiJson("/api/datasets/unload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: dsPath }),
+          });
+          const info = applyMetaAfterDatasetChange(meta);
+          showDbToast(info?.note ? `Unloaded dataset ${base} (${info.note})` : `Unloaded dataset ${base}`);
+        } catch (err) {
+          setDbError("db-ds-error", err.message);
+          btn.disabled = false;
+          btn.textContent = "Unload";
+        }
+      });
+      listEl.appendChild(item);
+    }
+  }
+
+  function openDbModal(tab = "datasets") {
+    const modal = document.getElementById("db-modal");
+    if (!modal) return;
+    setDbError("db-ds-error", "");
+    setDbError("db-sw-error", "");
+    const caps = state.meta?.db_caps || {};
+    const defaultDir = caps.db_root || dbParentDir(state.meta?.db_path || "");
+    const dsInput = document.getElementById("db-ds-path");
+    const swInput = document.getElementById("db-sw-path");
+    if (dsInput && !dsInput.value.trim() && defaultDir) dsInput.value = defaultDir;
+    if (swInput && !swInput.value.trim() && defaultDir) swInput.value = defaultDir;
+    renderDbModal();
+    switchDbModalTab(tab);
+    modal.classList.remove("hidden");
+  }
+
+  function renderDbDiscoverBox(boxId, res, mode) {
+    const box = document.getElementById(boxId);
+    if (!box) return;
+    box.innerHTML = "";
+    const dbs = res.databases || [];
+    const datasets = res.datasets || [];
+    if (dbs.length === 0 && datasets.length === 0) {
+      box.innerHTML = `<div class="db-mounted-empty">No Misha root DBs or datasets found in this directory.</div>`;
+      box.classList.remove("hidden");
+      return;
+    }
+
+    if (mode === "datasets") {
+      if (datasets.length === 0) {
+        box.innerHTML = `<div class="db-mounted-empty">No directories with tracks/ or intervals/ found here.</div>`;
+        box.classList.remove("hidden");
+        return;
+      }
+      const hdr = document.createElement("div");
+      hdr.className = "db-discover-group";
+      hdr.textContent = `Datasets (${datasets.length}) — click to select`;
+      box.appendChild(hdr);
+      for (const ds of datasets) {
+        const row = document.createElement("div");
+        row.className = "db-discover-row";
+        const badges = [];
+        if (ds.is_current_root) badges.push(`<span class="db-pill db-pill-active">root</span>`);
+        else if (ds.is_mounted) badges.push(`<span class="db-pill db-pill-mounted">mounted</span>`);
+        if (ds.is_root_db) badges.push(`<span class="db-pill">DB</span>`);
+        if (ds.has_tracks) badges.push(`<span class="db-pill">tracks</span>`);
+        if (ds.has_intervals) badges.push(`<span class="db-pill">intervals</span>`);
+        row.innerHTML = `
+          <div class="db-discover-main">
+            <div class="db-discover-name" title="${escapeHtml(ds.path)}">${escapeHtml(ds.name)}</div>
+            <div class="db-discover-sub" title="${escapeHtml(ds.path)}">${escapeHtml(ds.path)}</div>
+          </div>
+          <div class="db-discover-badges">${badges.join("")}</div>
+        `;
+        row.addEventListener("click", () => {
+          document.getElementById("db-ds-path").value = ds.path;
+          box.classList.add("hidden");
+        });
+        box.appendChild(row);
+      }
+    } else {
+      if (dbs.length > 0) {
+        const hdr = document.createElement("div");
+        hdr.className = "db-discover-group";
+        hdr.textContent = `Root DBs (${dbs.length}) — click to select`;
+        box.appendChild(hdr);
+        for (const db of dbs) {
+          const row = document.createElement("div");
+          row.className = "db-discover-row";
+          const badges = [];
+          if (db.is_current) badges.push(`<span class="db-pill db-pill-active">current</span>`);
+          if (db.has_seq) badges.push(`<span class="db-pill">seq</span>`);
+          if (db.has_tracks) badges.push(`<span class="db-pill">tracks</span>`);
+          row.innerHTML = `
+            <div class="db-discover-main">
+              <div class="db-discover-name" title="${escapeHtml(db.path)}">${escapeHtml(db.name)}</div>
+              <div class="db-discover-sub" title="${escapeHtml(db.path)}">${escapeHtml(db.path)}</div>
+            </div>
+            <div class="db-discover-badges">${badges.join("")}</div>
+          `;
+          row.addEventListener("click", () => {
+            document.getElementById("db-sw-path").value = db.path;
+            box.classList.add("hidden");
+          });
+          box.appendChild(row);
+        }
+      }
+      if (datasets.length > 0) {
+        const hdr = document.createElement("div");
+        hdr.className = "db-discover-group";
+        hdr.textContent = `Datasets (${datasets.length}) — click to append`;
+        box.appendChild(hdr);
+        for (const ds of datasets) {
+          const row = document.createElement("div");
+          row.className = "db-discover-row";
+          const badges = [];
+          if (ds.has_tracks) badges.push(`<span class="db-pill">tracks</span>`);
+          if (ds.has_intervals) badges.push(`<span class="db-pill">intervals</span>`);
+          row.innerHTML = `
+            <div class="db-discover-main">
+              <div class="db-discover-name" title="${escapeHtml(ds.path)}">${escapeHtml(ds.name)}</div>
+              <div class="db-discover-sub" title="${escapeHtml(ds.path)}">${escapeHtml(ds.path)}</div>
+            </div>
+            <div class="db-discover-badges">${badges.join("")}</div>
+          `;
+          row.addEventListener("click", () => {
+            const ta = document.getElementById("db-sw-datasets");
+            const cur = parseDatasetListInput(ta.value);
+            if (!cur.includes(ds.path)) cur.push(ds.path);
+            ta.value = cur.join("\n");
+          });
+          box.appendChild(row);
+        }
+      }
+    }
+    box.classList.remove("hidden");
+  }
+
+  function applyMetaAfterDatasetChange(meta) {
+    state.meta = meta;
+    state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
+    state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
+    state.fullTrackTree = null;
+    syncModelIndexes();
+
+    const validIntervals = new Set(meta.intervals || []);
+    const vtrackNames = new Set([
+      ...(meta.vtracks || []).map((v) => v.name),
+      ...(meta.model_vtracks || []).map((v) => v.name),
+    ]);
+    const isValidTrackName = (name) => !!state.trackMap[name] || vtrackNames.has(name);
+
+    const removedIds = [];
+    let prunedHmRows = 0;
+    let mutated = false;
+    state.tracks = state.tracks.filter((t) => {
+      if (t.kind === "track" && !isValidTrackName(t.track)) {
+        removedIds.push(t.id);
+        mutated = true;
+        return false;
+      }
+      if (t.kind === "interval" && !validIntervals.has(t.intervalName)) {
+        removedIds.push(t.id);
+        mutated = true;
+        return false;
+      }
+      if (t.kind === "genes" && !meta.has_genes) {
+        removedIds.push(t.id);
+        mutated = true;
+        return false;
+      }
+      if (t.kind === "heatmap" && Array.isArray(t.tracks)) {
+        const nextRows = t.tracks.filter(isValidTrackName);
+        if (nextRows.length !== t.tracks.length) {
+          prunedHmRows += t.tracks.length - nextRows.length;
+          mutated = true;
+          if (nextRows.length === 0) {
+            removedIds.push(t.id);
+            return false;
+          }
+          t.tracks = nextRows;
+          t.description = `${nextRows.length} tracks stacked as heatmap`;
+          delete state.data.signals[t.id];
+        }
+      }
+      return true;
+    });
+
+    for (const ivName of Object.keys(state.data.intervals)) {
+      if (!validIntervals.has(ivName)) {
+        delete state.data.intervals[ivName];
+      }
+    }
+    if (!meta.has_genes) {
+      state.data.genes = null;
+    }
+    for (const tid of removedIds) {
+      if (state.activePopoverTrackId === tid) closeTrackPopover();
+      delete state.data.signals[tid];
+      delete state.data.fragments[tid];
+      delete state.data.pssmHits[tid];
+      delete state.modelPending[tid];
+      delete state.model2dPending[tid];
+      delete state.hitBoxes[tid];
+    }
+    const activeTrackIds = new Set(state.tracks.map((t) => t.id));
+    for (const sigId of Object.keys(state.data.signals)) {
+      if (!activeTrackIds.has(sigId)) {
+        delete state.data.signals[sigId];
+      }
+    }
+
+    let note = "";
+    if (mutated) {
+      renderTrackList();
+      scheduleAutoSave();
+      const parts = [];
+      if (removedIds.length > 0) {
+        parts.push(`${removedIds.length} removed track${removedIds.length === 1 ? "" : "s"}`);
+      }
+      if (prunedHmRows > 0) {
+        parts.push(`${prunedHmRows} heatmap row${prunedHmRows === 1 ? "" : "s"}`);
+      }
+      note = `cleared ${parts.join(", ")}`;
+      setStatus(`Dataset updated — ${note}`);
+    }
+
+    renderSidebar();
+    renderDbModal();
+    scheduleFetch(0);
+    return { removedCount: removedIds.length, prunedHmRows, note };
+  }
+
+  async function applyMetaAfterDbSwitch(meta) {
+    // Pause auto-save and URL sync before clearing state so the previous DB's session/hash isn't preserved.
+    state.sessionReady = false;
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    if (state.urlSyncTimer) {
+      clearTimeout(state.urlSyncTimer);
+      state.urlSyncTimer = null;
+    }
+    if (state.sidebarSearchTimer) {
+      clearTimeout(state.sidebarSearchTimer);
+      state.sidebarSearchTimer = null;
+    }
+    state.urlStateToken = "";
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    if (state.fetchTimer) {
+      clearTimeout(state.fetchTimer);
+      state.fetchTimer = null;
+    }
+    if (state.modelFetchTimer) {
+      clearTimeout(state.modelFetchTimer);
+      state.modelFetchTimer = null;
+    }
+    if (state.model2dFetchTimer) {
+      clearTimeout(state.model2dFetchTimer);
+      state.model2dFetchTimer = null;
+    }
+    if (state.abortCtrl) state.abortCtrl.abort();
+    if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
+    if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
+    closeTrackPopover();
+    closeModelModal();
+    closeModal();
+    el.bookmarksPopover.classList.add("hidden");
+    el.sessionsPopover.classList.add("hidden");
+    el.copyPopover.classList.add("hidden");
+    hideSearchDropdown();
+
+    state.meta = meta;
+    state.chromSizes = Object.fromEntries((meta.chromosomes || []).map((c) => [c.chrom, c.size]));
+    state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
+    state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
+    state.fullTrackTree = null;
+    el.sidebarSearch.value = "";
+    state.modelExpanded = {};
+    state.hmEditTrackId = null;
+    state.hmSelectedTracks = [];
+    state.hoverX = null;
+    state.hoverY = null;
+    state.hoverTrackId = null;
+    state.selection = null;
+    syncModelIndexes();
+
+    state.tracks = [];
+    state.data = {
+      cytobands: null,
+      sequence: null,
+      signals: {},
+      fragments: {},
+      pssmHits: {},
+      genes: null,
+      intervals: {},
+    };
+    state.hitBoxes = {};
+    state.modelPending = {};
+    state.model2dPending = {};
+    state.peaks = [];
+    state.peakIdx = -1;
+    updatePeakNavPill();
+    renderPeakList();
+
+    el.genomeBadge.textContent = meta.genome;
+    el.dbPathLabel.textContent = meta.db_path;
+    el.dbPathLabel.title = meta.db_path;
+    el.chromSelect.innerHTML = (meta.chromosomes || [])
+      .map((c) => `<option value="${escapeHtml(c.chrom)}">${escapeHtml(c.chrom)} (${R.formatBp(c.size)})</option>`)
+      .join("");
+
+    loadBookmarks();
+
+    let savedSession = null;
+    try {
+      const raw = localStorage.getItem(sessionStorageKey());
+      if (raw) savedSession = JSON.parse(raw);
+    } catch (_) {}
+    const validSaved =
+      savedSession && Array.isArray(savedSession.tracks) && savedSession.tracks.length > 0
+        ? savedSession
+        : null;
+
+    const savedLocus =
+      validSaved?.locus && resolveChromName(validSaved.locus.chrom)
+        ? {
+            chrom: resolveChromName(validSaved.locus.chrom),
+            start: validSaved.locus.start,
+            end: validSaved.locus.end,
+          }
+        : null;
+
+    const fallbackChrom = meta.chromosomes?.[0] || { chrom: "chr1", size: 50000 };
+    const initial =
+      savedLocus ||
+      meta.default_locus || {
+        chrom: fallbackChrom.chrom,
+        start: 0,
+        end: Math.min(50000, fallbackChrom.size),
+      };
+    const clamped = clampRegion(initial.chrom, initial.start, initial.end);
+    state.chrom = clamped.chrom;
+    state.start = clamped.start;
+    state.end = clamped.end;
+    state.history = [{ ...clamped }];
+    state.historyIdx = 0;
+
+    if (validSaved) {
+      await applySession(validSaved, { restoreLocus: false });
+      fetchCytobands(state.chrom);
+    } else {
+      loadDefaultStarterTracks();
+      state.sessionReady = true;
+      renderSidebar();
+      renderTrackList();
+      syncTopbar();
+      scheduleUrlStateSync();
+      fetchCytobands(state.chrom);
+      scheduleFetch(0);
+    }
+    renderDbModal();
+    document.getElementById("db-ds-discover-box")?.classList.add("hidden");
+    document.getElementById("db-sw-discover-box")?.classList.add("hidden");
+    const swDsEl = document.getElementById("db-sw-datasets");
+    if (swDsEl) swDsEl.value = "";
+    closeDbModal();
+    showDbToast(`Switched root DB to ${meta.genome} (${meta.tracks?.length || 0} tracks)`);
+  }
+
+  function bindDbModalEvents() {
+    const modal = document.getElementById("db-modal");
+    if (!modal) return;
+    const btnOpen = document.getElementById("btn-open-db");
+    const btnClose = document.getElementById("btn-close-db-modal");
+    const btnCancelDs = document.getElementById("btn-cancel-db-ds");
+    const btnCancelSw = document.getElementById("btn-cancel-db-sw");
+
+    btnOpen?.addEventListener("click", () => openDbModal("datasets"));
+    el.genomeBadge?.addEventListener("click", () => openDbModal("datasets"));
+    btnClose?.addEventListener("click", closeDbModal);
+    btnCancelDs?.addEventListener("click", closeDbModal);
+    btnCancelSw?.addEventListener("click", closeDbModal);
+
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeDbModal();
+    });
+    modal.querySelectorAll(".mtab[data-dbtab]").forEach((b) => {
+      b.addEventListener("click", () => switchDbModalTab(b.dataset.dbtab));
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+        closeDbModal();
+      }
+    });
+
+    document.getElementById("db-ds-path")?.addEventListener("input", () => {
+      document.getElementById("db-ds-discover-box")?.classList.add("hidden");
+    });
+    document.getElementById("db-sw-path")?.addEventListener("input", () => {
+      document.getElementById("db-sw-discover-box")?.classList.add("hidden");
+    });
+
+    document.getElementById("btn-db-ds-scan")?.addEventListener("click", async () => {
+      const pathVal = document.getElementById("db-ds-path").value.trim();
+      setDbError("db-ds-error", "");
+      if (!pathVal) {
+        setDbError("db-ds-error", "Enter a directory path to scan.");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/db/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        renderDbDiscoverBox("db-ds-discover-box", res, "datasets");
+      } catch (err) {
+        setDbError("db-ds-error", err.message);
+      }
+    });
+
+    document.getElementById("btn-db-sw-scan")?.addEventListener("click", async () => {
+      const pathVal = document.getElementById("db-sw-path").value.trim();
+      setDbError("db-sw-error", "");
+      if (!pathVal) {
+        setDbError("db-sw-error", "Enter a directory path to scan.");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/db/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        renderDbDiscoverBox("db-sw-discover-box", res, "switch");
+      } catch (err) {
+        setDbError("db-sw-error", err.message);
+      }
+    });
+
+    document.getElementById("btn-db-ds-mount")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-db-ds-mount");
+      const pathVal = document.getElementById("db-ds-path").value.trim();
+      setDbError("db-ds-error", "");
+      if (!pathVal) {
+        setDbError("db-ds-error", "Enter a dataset directory path to mount.");
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Mounting\u2026";
+      try {
+        const meta = await apiJson("/api/datasets/load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: pathVal }),
+        });
+        const info = applyMetaAfterDatasetChange(meta);
+        const base = String(meta.loaded_dataset || pathVal).replace(/\/+$/, "").split("/").pop();
+        const suffix = info?.note ? ` (${info.note})` : "";
+        showDbToast(
+          meta.already_loaded
+            ? `Dataset already mounted: ${base}${suffix}`
+            : `Mounted dataset ${base} (${meta.tracks?.length || 0} tracks total)${suffix}`
+        );
+      } catch (err) {
+        setDbError("db-ds-error", err.message);
+        showDbToast(`Mount failed: ${err.message}`, true);
+      } finally {
+        btn.disabled = state.meta?.db_caps?.allow_runtime_db_switch === false;
+        btn.textContent = "Mount Dataset";
+      }
+    });
+
+    document.getElementById("btn-db-sw-submit")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-db-sw-submit");
+      const dbPathVal = document.getElementById("db-sw-path").value.trim();
+      const datasets = parseDatasetListInput(document.getElementById("db-sw-datasets").value);
+      setDbError("db-sw-error", "");
+      if (!dbPathVal) {
+        setDbError("db-sw-error", "Enter a root DB directory path.");
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Switching\u2026";
+      try {
+        const meta = await apiJson("/api/db/switch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ db_path: dbPathVal, datasets }),
+        });
+        await applyMetaAfterDbSwitch(meta);
+      } catch (err) {
+        setDbError("db-sw-error", err.message);
+        showDbToast(`DB switch failed: ${err.message}`, true);
+      } finally {
+        btn.disabled = state.meta?.db_caps?.allow_runtime_db_switch === false;
+        btn.textContent = "Switch Root DB";
+      }
+    });
+  }
+
   /* Bootstrap */
   async function init() {
     applyTheme(state.theme);
     bindEvents();
+    bindDbModalEvents();
     setStatus("Connecting to Misha DB...");
 
     try {

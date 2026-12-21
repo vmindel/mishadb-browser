@@ -4,9 +4,9 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 
 ## Highlights
 
-- **Live ML Model Virtual Tracks, Predicted 2D V-Plots & In-Silico Perturbations (`pymisha >= 0.31` + `pymisha_nn`)**: Load `CutHeadV4` checkpoints / multi-construct run ladders (`--cuthead`, `--cuthead-runs`), `Cherimoya` `.torch` checkpoints (`--cherimoya`), or custom Python `pymisha` model factories (`--model-loader`) directly as live 1D virtual tracks and **predicted 2D fragment cut-end / V-plot heatmaps** (`predict_2d_vplot`, full or MNase-bias-free, Y-axis aligned with observed `pyvplot` tracks)—with session LRU window caching, shared forward passes, decoupled panning fetches, viewport window caps, and interactive **In-Silico Sequence Edits** (`shuffle` / `delete` / `implant` / `insert` / `revcomp` → live 1D `WT` / `Edited` / `Delta` tracks and signed **2D `Δ` V-plots**; `Alt+Click` any motif hit to knock it out).
+- **Live ML Model Virtual Tracks, Predicted 1D/2D Cleavage & In-Silico Perturbations (`pymisha >= 0.31` + `pymisha_nn`)**: Load `CutHeadV4` checkpoints / multi-construct run ladders (`--cuthead`, `--cuthead-runs`), `Cherimoya` `.torch` checkpoints (`--cherimoya`), or custom Python `pymisha` model factories (`--model-loader`) directly as live 1D virtual tracks—including 1-click predicted 1D expected cuts (`cuts_1d`, `cuts_left`, `cuts_right`)—and **predicted 2D fragment cut-end / V-plot heatmaps** (`predict_2d_vplot`, full or MNase-bias-free, Y-axis aligned with observed `pyvplot` tracks). Supports session LRU window caching, shared forward passes, decoupled panning fetches, viewport window caps, and interactive **In-Silico Sequence Edits** (`shuffle` / `delete` / `implant` / `insert` / `revcomp`, including **multi-motif simultaneous knockouts / deletions** appended into one edit set) with 1-click **`Δ1D` & `Δ2D`** buttons on edit cards for live 1D `WT` / `Edited` / `Delta` tracks and signed **2D `Δ` V-plots** (`Alt+Click` any motif hit to knock it out).
 - **2D Fragment Cut-End & V-Plot Tracks (`pyvplot` `.frags.npz`)**: Plot experimental paired-end cleavage cut-ends `(left=red, right=blue)` and fragment midpoints vs. fragment length directly from `pyvplot.FragmentStore` `.frags.npz` files (`--frags`, `--frags-dir`, or **+ 2D Frags** in the UI) without importing 2D data into Misha DB—with sub-millisecond binary-search slicing, pillar-preserving deduplicated scatter rendering, and automatic 2D density switching on wide windows.
-- **Direct `pymisha` C++ streaming**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass, with GZip response compression and lazy-rendered sidebar trees built for 160k+ track databases.
+- **Direct `pymisha` C++ streaming & Runtime DB Switching**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass, with GZip response compression, lazy-rendered sidebar trees built for 160k+ track databases, mid-run Misha dataset mounting (**`+ Dataset`**), and root DB switching (**`Switch DB`**, with `--allow-db-switch`).
 - **Multi-Track Heatmap Rows**: Stack up to 200 tracks (e.g., ~40+ metacell ATAC tracks) into one compact canvas heatmap row fetched in a single `gextract` pass, with one-click **`+ hm`** from any sidebar folder, regex/substring picker, 6 colormaps (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), `0–98th %ile` / per-row / fixed scaling, `log2` and row `z-score` transforms, and `Alt+Click` to pop any row out as a wiggle track.
 - **Shareable View URLs**: The URL hash encodes the locus **and** active tracks, virtual tracks, and track settings (deflate-compressed base64url, plus simple `#chr1:1000-2000&tracks=a,b` links) so any view can be shared via the **Share** button.
 - **`tanaylab/misha.browser` YAML Interop**: Export the current interactive view as a [`misha.browser`](https://github.com/tanaylab/misha.browser) YAML config for publication-quality `ggplot2` figures, import existing YAML configs from **Sessions ▾**, or launch directly with `misha-browser --config view.yaml`.
@@ -48,6 +48,8 @@ python3 -m venv .venv
 | `--config PATH` | *(none)* | Optional `tanaylab/misha.browser` YAML config to load on startup |
 | `--profile NAME` | *(auto)* | Optional profile name inside `--config` YAML (`local`, `server`, etc.) |
 | `--dataset PATH` | *(none)* | Optional extra Misha dataset directory (`gdataset_load`, repeatable) |
+| `--db-root DIR` | *(none)* | Allowlisted directory root for discovering/mounting extra datasets (`+ Dataset`) and switching DBs (`Switch DB`) from the UI; explicitly required on non-loopback `--host 0.0.0.0` (not granted by `--models-root` or `--allow-model-load`) |
+| `--allow-db-switch` | `false` | Allow switching the active root Misha DB (`<GROOT>`) from the UI (`Switch DB`) |
 | `--host HOST` | `127.0.0.1` | Bind address |
 | `--port PORT` | `8765` | Bind port |
 | `--allowed-host NAME` | *(none)* | Extra `Host` header value to accept (repeatable; `*` accepts any). Needed for remote access when binding to a non-loopback address |
@@ -69,25 +71,55 @@ python3 -m venv .venv
 
 ### Running with GPU Models on WEXAC (Viewing Locally on Mac)
 
-You do **not** need to copy or tunnel the Misha DB or checkpoints to your Mac. Run `misha-browser` directly on an interactive WEXAC GPU node (inside your `seqtfun031` env where `torch`, `pymisha >= 0.31`, `pymisha_nn`, and `/home/labs/barkailab/.../mm10` live), then forward just port `8765` over SSH:
+You do **not** need to copy or tunnel the Misha DB or checkpoints to your Mac. Submit `misha-browser` as a `short-gpu` **batch** LSF job on WEXAC (never run it on the login node), then forward port `8765` over a single-hop SSH tunnel from your Mac:
 
 ```bash
-# 1. On a WEXAC interactive GPU node (note its hostname, e.g. gpu-node-12):
-export PYTHONPATH="/home/labs/barkailab/vovam/projects/pymisha_nn:/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d:${PYTHONPATH:-}"
-misha-browser \
+# 1. On the WEXAC login node, create logs/ and save serve_browser.sh:
+mkdir -p logs
+cat <<'EOF' > serve_browser.sh
+#!/bin/bash
+#BSUB -J misha-browser
+#BSUB -q short-gpu
+#BSUB -gpu "num=1:j_exclusive=no:gmem=16G"
+#BSUB -R "rusage[mem=32000]"
+#BSUB -M 32000
+#BSUB -R "affinity[thread*4]"
+#BSUB -oo logs/misha_browser.%J.log
+#BSUB -eo logs/misha_browser.%J.err
+set -euo pipefail
+
+PY=/home/labs/barkailab/vovam/miniconda/envs/seqtfun031/bin/python
+export PYTHONNOUSERSITE=1 TORCHDYNAMO_DISABLE=1
+
+exec "$PY" -m misha_browser.cli \
   --db /home/labs/barkailab/vovam/mm10 \
   --cuthead klf5=/path/to/KLF5FULL_v4_3_K64_s0/best.pt \
-  --device cuda --amp bf16 --no-open --port 8765
+  --models-root /home/labs/barkailab \
+  --frags-root /home/labs/barkailab \
+  --db-root /home/labs/barkailab \
+  --device cuda --amp bf16 --no-open \
+  --host 0.0.0.0 --port 8765
+EOF
+bsub < serve_browser.sh
 
-# 2. On your Mac (in a separate terminal):
-ssh -N -L 8765:<gpu-node-hostname>:8765 <user>@wexac
+# 2. Check which GPU node the job landed on (e.g. wexac-gpu-12):
+bjobs -w <JOBID>
 
-# 3. Open http://127.0.0.1:8765 in your Mac's browser!
+# 3. On your Mac (in a separate terminal), open a single-hop SSH tunnel:
+ssh -N -L 8765:<gpu-node>:8765 <user>@login1.wexac.weizmann.ac.il
+
+# 4. Open http://127.0.0.1:8765 in your Mac's browser!
 ```
 
-Because `127.0.0.1` is forwarded directly to the GPU node's `127.0.0.1:8765`, you keep `Host: 127.0.0.1` security intact and get full GPU inference speed with zero DB transfer. For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` into `.venv` and pass `--device auto` (or load checkpoints directly from the **Models** sidebar tab).
+Key networking & cluster details:
+- **Why `--host 0.0.0.0` without `--allowed-host`?** The single-hop SSH tunnel connects from `login1.wexac.weizmann.ac.il` to the compute node's port `8765`, so the server must listen on `0.0.0.0` rather than loopback `127.0.0.1`. Leaving `--allowed-host` **unset** keeps `TrustedHostMiddleware` strictly enforcing `Host: 127.0.0.1` / `localhost` (which matches your Mac's browser request over the tunnel and still blocks DNS-rebinding attacks).
+- **Why `--models-root` / `--frags-root` / `--db-root`?** When binding to a non-loopback address (`--host 0.0.0.0`), unrestricted runtime path loading from the UI is disabled for safety. Passing explicit `--models-root`, `--frags-root`, and `--db-root` roots keeps UI loading (`+ Model`, `+ 2D Frags`, `+ Dataset`, and `Switch DB` if `--allow-db-switch` is set) enabled and strictly directory-scoped. Runtime DB/dataset switching requires `--db-root` (or `--allow-db-switch`) explicitly—it is **not** silently granted by `--models-root` or `--allow-model-load`.
+- **Auto-detected checkouts:** Local `VOVA_MODULES/pymisha_nn` and `VOVA_MODULES/pyvplot/src` checkouts are discovered automatically (override with `--pymisha-nn-dir`, `PYMISHA_NN_DIR`, or `PYVPLOT_DIR`).
+- **`short-gpu` preemption & cleanup:** `short-gpu` jobs have a 6 h limit and can be preempted/requeued onto a different GPU node. If the tunnel suddenly reports `Connection refused`, run `bjobs -w <JOBID>` and restart the `ssh -N -L` tunnel pointing at the new host. When finished, stop the job with `bkill <JOBID>`.
 
-> **Security:** the server has no authentication. It binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` (this blocks DNS-rebinding attacks from web pages you visit). Binding to `0.0.0.0` exposes every track in the DB to your network; do it only on a trusted network, together with `--allowed-host <your-hostname-or-ip>`.
+For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` into `.venv` and pass `--device auto` (or load checkpoints directly from the **Models** sidebar tab).
+
+> **Security:** the server has no authentication. By default it binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` (blocking DNS-rebinding attacks from web pages you visit). Over an SSH tunnel (`--host 0.0.0.0` with `--allowed-host` omitted, as above), non-localhost `Host` headers are still rejected; pass `--allowed-host <your-hostname-or-ip>` only if you intentionally need direct access on a trusted network.
 
 ---
 
@@ -114,7 +146,7 @@ Because `127.0.0.1` is forwarded directly to the GPU node's `127.0.0.1:8765`, yo
 .venv/bin/pytest
 ```
 
-`tests/test_pssm.py`, `tests/test_feedback_features.py`, and `tests/test_ml_models.py` run on synthetic databases with no external DB required (`tests/test_fragments.py` runs whenever `pyvplot` is installed). `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent.
+`tests/test_pssm.py`, `tests/test_feedback_features.py`, `tests/test_ml_models.py`, and `tests/test_wexac_defaults.py` run on synthetic databases or pure unit inputs with no external DB required (`tests/test_fragments.py` runs whenever `pyvplot` is installed). `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent.
 
 ---
 
@@ -147,6 +179,7 @@ tests/
 ├── test_feedback_features.py # Synthetic-DB tests (chroms, knownGene, gzip, heatmaps, YAML interop)
 ├── test_ml_models.py         # End-to-end ML model vtrack, caching, window cap & in-silico edit tests
 ├── test_fragments.py         # End-to-end pyvplot 2D FragmentStore scatter, density & policy tests
+├── test_wexac_defaults.py    # Unit tests for VOVA_MODULES default search paths & resolution
 └── test_api.py               # End-to-end API tests against a local Misha DB
 ```
 

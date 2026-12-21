@@ -31,6 +31,8 @@ MAX_DENSITY_POS_BINS = 600
 _FRAG_SUFFIXES = (".frags.npz", ".frags.parquet", ".npz")
 _DISCOVER_SUFFIXES = (".frags.npz",)
 _DEFAULT_PYVPLOT_SRC_DIRS = (
+    "/home/labs/barkailab/vovam/VOVA_MODULES/pyvplot/src",
+    "/Volumes/barkailab/vovam/VOVA_MODULES/pyvplot/src",
     "/home/labs/barkailab/vovam/projects/pyvplot/src",
     "/Volumes/barkailab/vovam/projects/pyvplot/src",
 )
@@ -221,10 +223,27 @@ def serialize_fragment_record(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def discover_fragment_files(directory: str | Path) -> list[dict[str, Any]]:
+def discover_fragment_files(
+    directory: str | Path,
+    *,
+    frags_root: str | Path | None = None,
+) -> list[dict[str, Any]]:
     """Scan a directory (and immediate `frags/` subfolder if present) for .frags.npz files."""
     d = Path(directory).expanduser().resolve()
+    root_res = Path(frags_root).expanduser().resolve() if frags_root is not None else None
+
+    def _within_root(cand_path: Path) -> bool:
+        if root_res is None:
+            return True
+        try:
+            cand_path.resolve().relative_to(root_res)
+            return True
+        except (OSError, ValueError):
+            return False
+
     if d.is_file():
+        if not _within_root(d):
+            return []
         return [{
             "name": d.name,
             "alias": infer_fragment_alias(d),
@@ -237,7 +256,7 @@ def discover_fragment_files(directory: str | Path) -> list[dict[str, Any]]:
     found: list[Path] = []
     search_dirs = [d]
     frags_sub = d / "frags"
-    if frags_sub.is_dir():
+    if frags_sub.is_dir() and _within_root(frags_sub):
         search_dirs.append(frags_sub)
 
     seen: set[str] = set()
@@ -250,7 +269,16 @@ def discover_fragment_files(directory: str | Path) -> list[dict[str, Any]]:
             if not item.is_file() or item.name.startswith("."):
                 continue
             if any(item.name.endswith(suf) for suf in _DISCOVER_SUFFIXES):
-                rp = str(item.resolve())
+                try:
+                    resolved_item = item.resolve()
+                except OSError:
+                    continue
+                if root_res is not None:
+                    try:
+                        resolved_item.relative_to(root_res)
+                    except ValueError:
+                        continue
+                rp = str(resolved_item)
                 if rp not in seen:
                     seen.add(rp)
                     found.append(item)
@@ -386,9 +414,10 @@ def query_fragment_window(
     lo_len = max(1, int(min_len))
     hi_len = max(lo_len + 1, min(5000, int(max_len)))
     span = max(1, int(end) - int(start))
+    use_density = rmode == "density" or (rmode == "auto" and span > AUTO_DENSITY_SPAN_BP)
 
     def _empty_response(note: str | None = None) -> dict[str, Any]:
-        if rmode == "density":
+        if use_density:
             out: dict[str, Any] = {
                 "alias": record["alias"],
                 "mode": "density",
@@ -464,8 +493,6 @@ def query_fragment_window(
         m_pos = np.empty(0, dtype=np.float64)
         m_len = np.empty(0, dtype=np.int32)
         n_frags = int(np.sum(keep_l | keep_r))
-
-    use_density = rmode == "density" or (rmode == "auto" and span > AUTO_DENSITY_SPAN_BP)
 
     if not use_density:
         # Quantize X to ~0.5 px when span exceeds canvas width so dense regions stay compact.
