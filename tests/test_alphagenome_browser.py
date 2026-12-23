@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pymisha as pm
+import pytest
 import torch
 import torch.nn as nn
 
@@ -169,7 +170,8 @@ def test_cli_alphagenome_args_and_organism_inference() -> None:
 
 
 def test_browser_alphagenome_lifecycle_and_edits(tmp_path: Path) -> None:
-    from pymisha_nn.alphagenome import AlphaGenomeRunner
+    # Skip (not fail) in environments without the optional pymisha_nn adapter package.
+    AlphaGenomeRunner = pytest.importorskip("pymisha_nn.alphagenome").AlphaGenomeRunner
 
     db_dir = _build_db(tmp_path / "db")
     meta_m = _write_meta(tmp_path / "track_metadata_mouse.tsv", "mouse")

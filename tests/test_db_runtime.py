@@ -438,6 +438,7 @@ def test_non_loopback_cli_db_switch_requires_explicit_flags(
             "--allow-model-load",
             "--models-root",
             str(db_layout["root"]),
+            "--no-token",
             "--no-open",
         ]
     )
@@ -461,6 +462,7 @@ def test_non_loopback_cli_db_switch_requires_explicit_flags(
             "testserver",
             "--db-root",
             str(db_layout["root"]),
+            "--no-token",
             "--no-open",
         ]
     )
@@ -482,6 +484,7 @@ def test_non_loopback_cli_db_switch_requires_explicit_flags(
             "--allowed-host",
             "testserver",
             "--allow-db-switch",
+            "--no-token",
             "--no-open",
         ]
     )

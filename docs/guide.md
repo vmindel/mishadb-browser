@@ -84,6 +84,7 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
 - **Supported loaders**:
   - **`CutHeadV4`** (`--cuthead [alias=]PATH` or `--cuthead-runs RUN_ROOT`): single `.best.pt` checkpoints, run directories, or entire multi-construct run ladders via `pmnn.discover_cuthead_runs` (override source dir with `--cuthead-dir` / `CUTHEAD_PKG_DIR` and `pymisha_nn` checkout with `--pymisha-nn-dir` / `PYMISHA_NN_DIR`). Exposes the top predicted 1D cleavage profile group (`cuts_1d`, `cuts_left`, `cuts_right` — expected fragment-end counts/bp, `expm1(log1p_count) * prob_left/right`), plus grouped biophysical, multiscale (`G_*_tilde`), local DNA-only fast (`⚡`), motif-bank (`occ_dna:*`), and scalar heads with static introspection (zero forward passes on load) and legacy `bias_center` validation.
   - **`Cherimoya`** (`--cherimoya [alias=]PATH`): `.torch` checkpoints (`profile_counts`, `profile_prob`, `profile`, `count`). Safe loading delegates to `pymisha_nn.CherimoyaRunner(..., allow_unsafe_pickle=...)`; passing `--allow-unsafe-pickle` enables legacy pickled `0.2.0` checkpoints **only** for CLI-loaded `--cherimoya` startup arguments (it is never inherited by runtime HTTP `POST /api/models/load` calls).
+  - **AlphaGenome** (`--alphagenome [alias=]PATH`): pretrained PyTorch weights via `pymisha_nn.AlphaGenomeRunner`; see [AlphaGenome workflow](#alphagenome-workflow).
   - **Custom models** (`--model-loader [alias=]file.py:factory`): CLI-only hook accepting any object implementing `pymisha`'s model protocol (`seq_len`, `bin_size`, `track_names`, `score(codes)`).
 - **Performance & responsiveness safeguards**:
   - **Session caching**: `ModelRunner.cache_key` caches scored 1D windows on `pymisha`'s chromosome-origin grid, so panning within cached tiles and zooming in/out requires zero re-inference (`Clear cache` calls `pm.gvtrack_cache_clear()` and clears the 2D V-plot LRU cache). Predicted 2D V-plot caching is likewise gated on `runner.cache_key is not None` (when `cache_key` is `None`, 2D tiles bypass the cache and re-run).
@@ -101,6 +102,27 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
   - **Multi-motif edits**: append multiple motif knockouts, deletions, or sequence edits into a single edit set to test simultaneous multi-site perturbations in one `edits=` pass, and remove individual sites from the edit set before re-running.
   - Automatically registers paired WT and Edited model vtracks (`pm.gvtrack_create(..., edits=..., anchor=...)`), plots them group-autoscaled together alongside a live `edited - wt` **Delta** track (with 1-click **`Δ1D`** and **`Δ2D`** shortcuts on every edit card), and highlights the edited coordinates across the ruler and tracks.
 
+### AlphaGenome workflow
+
+1. **Requirements**: `torch`, a `pymisha_nn` that provides `AlphaGenomeRunner` (installed, or located with `--pymisha-nn-dir` / `PYMISHA_NN_DIR`), and the `alphagenome_pytorch` package, plus a weights file.
+2. **Load** at startup:
+   ```bash
+   misha-browser --db /path/to/misha_db \
+     --alphagenome ag=/path/to/model_all_folds.safetensors \
+     --ag-organism auto --ag-window 131072 --ag-resolution 1
+   ```
+   or at runtime with **`+ Add → ML model`**, choosing the AlphaGenome adapter (the usual `--models-root` / `--allow-model-load` rules apply). In the loader, the weights path is pre-filled from `ALPHAGENOME_WEIGHTS` or a built-in lab default when that file exists, and directory scans list `.safetensors` files.
+   - `--ag-organism auto` picks `mouse` or `human` from the DB's genome name, falling back to the length of `chr1`.
+   - The loader offers 16 kb, 131 kb (default) and 524 kb context windows, which output the central 8, 65 and 262 kb.
+   - `128` bp resolution skips the 1 bp decoder; splice-site tracks then stay disabled.
+   - Reverse-complement averaging is off by default (`--ag-rc-average` turns it on).
+   - Organism, context window and resolution can also be changed on the loaded model's card in the **Models** tab, without reloading the weights. Changing the organism removes that model's tracks.
+3. **Find and plot tracks**: the model card has a text filter (biosample, TF, histone mark, ...) and modality pills (summary, Hi-C, DNase, ATAC, histone, TF, RNA, CAGE, PRO-cap, splicing). **`+`** plots a track; **`KO`** opens the perturbation dialog on it.
+4. **Contact maps**: **`+ Hi-C`** on the model card, or **`+`** on a Hi-C row in the catalog, adds a predicted 2D map (2048 bp bins). See [2D Hi-C / Contact Maps](#8-2d-hi-c--contact-maps).
+5. **In-silico edits**: edits work as above. For models with contact maps, tick **Also plot predicted Hi-C contact map** to show the wild-type map together with an inverted `Δ Hi-C` (`Edited − WT`) map.
+
+Each AlphaGenome model has its own viewport cap (32, 16, 8 or 4 windows as the context window grows, and never above `--model-max-windows`), so zoom in when the *"Zoom in to run live model"* banner appears.
+
 ---
 
 ## 7. 2D Fragment Cut-End & V-Plot Tracks (`pyvplot`)
@@ -117,11 +139,48 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 
 ---
 
-## 8. REST API Overview
+## 8. 2D Hi-C / Contact Maps
+
+Two kinds of contact track share one renderer. Both show cis (same-chromosome) contacts for the viewed region and treat the matrix as symmetric.
+
+- **Native misha 2D tracks** (rectangles or points): click a track under **2D / Hi-C Tracks** in the **Tracks** sidebar.
+- **Predicted AlphaGenome contact maps**: added from a loaded model (see [AlphaGenome workflow](#alphagenome-workflow)). The map covers at most the model's context window, so a wider viewport is only partly filled. An already computed window that covers the view is reused while panning.
+
+**Display** (track `⚙` popover):
+- **Style**: triangle heatmap (45° rotated), curved arcs, or triangle + arcs overlay.
+- **Orientation**: upright, or inverted (mirrored), which is convenient for stacking two maps face to face.
+- **Arcs**: the number of arcs drawn (10–500, default 80) and their ranking. *Distance-enriched* (default) ranks a bin pair by how far it exceeds the mean at the same separation, which brings out loops; *raw* ranks by contact value. O/E and `Δ` maps are always ranked by their positive or absolute values respectively.
+- **Max distance**, **colormap** (`fall` by default, blue–white–red for O/E and `Δ` maps), **contrast gain**, **value transform** (linear or `log1p`), and **colour scale** (98th or 95th percentile, min–max, or fixed; diverging maps use a scale symmetric about zero, set from the percentile or maximum of the absolute values, where the percentiles count non-zero bins only).
+- Hovering a heatmap pixel draws dashed guide lines at its two anchors across the ruler and the other tracks.
+
+**Binning** (native tracks): the bin size is `Auto` (chosen from the viewport width) or fixed, and is coarsened when the view would need more than about 256 bins. The aggregator `auto` means `avg` for rectangles tracks and `sum` for points tracks (`sum` on a rectangles track is evaluated as `weighted.sum`). Predicted maps use the model's 2048 bp bins, pooled 2×2 when more than 256 would be shown.
+
+**Normalisation** (native tracks only): **Distance-normalized Observed / Expected** plots `log2((observed + ε) / (expected + ε))`, where *expected* is the mean of all bins at the same separation and `ε` is a small pseudocount (5% of that mean). If the track already contains negative values, the mean is subtracted instead.
+
+> **Limitation:** the expected value is computed **from the visible window only**, not from the whole chromosome or genome. The same pair of loci can therefore get a different O/E value after panning or zooming, and separations near the window width are estimated from very few bins. Do not compare O/E values between views.
+
+Hi-C track settings are kept in sessions and share links. **Copy `pymisha` Python snippet** emits a 2D `pm.gextract(...)` call for native tracks and a commented `predict_contact_maps(...)` line for predicted ones.
+
+---
+
+## 9. Track Groups
+
+A group keeps related tracks together under one header.
+
+- **Create**: **`+ Add → Track group`** or **`+ Group`** in the **Tracks** sidebar (pick tracks by substring or `/regex/`), **`+ grp`** on a sidebar folder with 2–60 tracks, or **+ New group…** in a track's `⚙` popover. A group holds up to 60 tracks.
+- **Header**: drag to move the whole group (or use the arrows), click the title or chevron to collapse, double-click the title or click the pencil to edit, click the colour dot to recolour, ungroup into loose tracks, or remove the group with its tracks.
+- **Sync Y**: shares one autoscaled Y-axis across the group's signal tracks (DB tracks, expressions, PWM scores and model tracks).
+- **Membership**: drag a track into or out of a group, or set its group in the `⚙` popover.
+
+Tracks in a collapsed group are not fetched, and are left out of PNG exports. Groups are saved in sessions and share links.
+
+---
+
+## 10. REST API Overview
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/meta` | Genome info, chromosomes, 1D tracks, interval sets, vtracks, ML models/edits, 2D fragment stores, PSSMs |
+| `GET /api/meta` | Genome info, chromosomes, 1D and 2D tracks, interval sets, vtracks, ML models/edits, 2D fragment stores, PSSMs |
 | `POST /api/reload` | Calls `pm.gdb_reload()` and refreshes catalog |
 | `GET /api/db` | Return runtime DB switching and dataset mounting capabilities (`db_caps`) |
 | `POST /api/db/discover` | Scan an allowlisted `--db-root` directory for Misha databases and datasets (`403` if disallowed or outside root) |
@@ -131,14 +190,15 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 | `GET /api/track/{track_name:path}` | Return metadata for a single track (`404` if not found) |
 | `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, `heatmap`, and `model` tracks |
 | `GET /api/models` | List ML capabilities, loaded models, model vtracks, and active sequence edits |
-| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs and `Cherimoya` `.torch` files (`403` if runtime loading is disabled or path escapes `--models-root`) |
-| `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, or `Cherimoya` checkpoint (`403` if disabled or outside `--models-root`; CLI `--allow-unsafe-pickle` is never inherited) |
-| `PATCH /api/models/{alias}` | Update `stride`, `rc_average`, `batch_size`, `cond`, or `track_idx` without reloading weights |
+| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs, `Cherimoya` `.torch` files and AlphaGenome `.safetensors` weights (`403` if runtime loading is disabled or path escapes `--models-root`) |
+| `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, `Cherimoya` checkpoint, or AlphaGenome weights (`403` if disabled or outside `--models-root`; CLI `--allow-unsafe-pickle` is never inherited) |
+| `PATCH /api/models/{alias}` | Update `stride`, `rc_average`, `batch_size`, `cond`, `track_idx`, or (AlphaGenome) `organism`, `in_window`, `out_span`, `resolution` without reloading weights |
 | `DELETE /api/models/{alias}` | Unload model and remove its registered virtual tracks |
 | `POST /api/models/{alias}/vtracks` | Register one or more heads (optionally with `edit_id`) as `pymisha` virtual tracks |
 | `POST /api/models/cache/clear` | Clear `pymisha`'s session cache (`pm.gvtrack_cache_clear()`) and 2D V-plot cache |
 | `POST /api/models/settings` | Update live `max_model_windows` viewport limit |
 | `POST /api/models/vplot2d` | Tile, cache (when `runner.cache_key is not None`), and return predicted 2D fragment maps (and signed `KO − WT` 2D deltas); enforces `cap_2d` window cap |
+| `POST /api/hic` | Contact matrices for native misha 2D tracks and predicted AlphaGenome contact maps (including `Edited − WT` deltas) |
 | `GET/POST/DELETE /api/edits` | List, create/update, or delete in-silico sequence edit sets |
 | `GET /api/fragments` | List `pyvplot` capabilities and loaded 2D fragment stores |
 | `POST /api/fragments/discover` | Scan a directory for `.frags.npz` fragment stores (`403` if runtime loading is disabled or path escapes `--frags-root` / `--models-root`) |
@@ -160,10 +220,10 @@ When `pyvplot` is installed (or `PYVPLOT_DIR` points to a local checkout), you c
 
 ---
 
-## 9. Design Notes (pymisha Safety & Responsiveness)
+## 11. Design Notes (pymisha Safety & Responsiveness)
 
 - `pm.CONFIG["multitasking"] = False` is set inside the web server and all interactive `pymisha` calls are serialized via an `RLock` to prevent fork deadlocks and global state races.
-- **Slow jobs run in a worker process.** `gscreen` and `gquantiles` (which can scan a whole genome for minutes) run in a single spawned worker process with its own `gsetroot` and a synced copy of the session's virtual tracks, so panning and zooming stay responsive meanwhile. If the worker cannot be started, they run in-process as a fallback.
+- **Slow jobs run in a worker process.** `gscreen` and `gquantiles` (which can scan a whole genome for minutes) run in a single spawned worker process with its own `gsetroot` and a synced copy of the session's virtual tracks, so panning and zooming stay responsive meanwhile. A job that runs longer than `--heavy-query-timeout` (default 300 s; `0` = no limit) is stopped and the worker replaced. If the worker cannot be started, they run in-process as a fallback, without a time limit.
 - **Superseded viewport requests are skipped.** The browser tags each viewport refresh with `X-View-Client` / `X-View-Seq` headers. Requests queued behind the lock that have since been superseded by a newer refresh from the same page are answered with `409` instead of being computed.
 - **Peak ranking** scores every screened region (up to 1,000,000); beyond that, or when a rank expression yields no scores, the response carries a `rank_note` and the UI shows it instead of silently returning unranked regions.
 - **Host & CSRF protection:** only `localhost` / `127.0.0.1` / `::1` `Host` headers are accepted by default via `TrustedHostMiddleware`, and state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) enforce same-origin CSRF checks via `SameOriginCSRFMiddleware` (`Origin` and `Sec-Fetch-Site`; see README, *Security*).

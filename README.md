@@ -5,6 +5,9 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 ## Highlights
 
 - **Live ML Model Virtual Tracks, Predicted 1D/2D Cleavage & In-Silico Perturbations (`pymisha >= 0.31` + `pymisha_nn`)**: Load `CutHeadV4` checkpoints / multi-construct run ladders (`--cuthead`, `--cuthead-runs`), `Cherimoya` `.torch` checkpoints (`--cherimoya`), or custom Python `pymisha` model factories (`--model-loader`) directly as live 1D virtual tracks—including 1-click predicted 1D expected cuts (`cuts_1d`, `cuts_left`, `cuts_right`)—and **predicted 2D fragment cut-end / V-plot heatmaps** (`predict_2d_vplot`, full or MNase-bias-free, Y-axis aligned with observed `pyvplot` tracks). Supports session LRU window caching, shared forward passes, decoupled panning fetches, viewport window caps, and interactive **In-Silico Sequence Edits** (`shuffle` / `delete` / `implant` / `insert` / `revcomp`, including **multi-motif simultaneous knockouts / deletions** appended into one edit set) with 1-click **`Δ1D` & `Δ2D`** buttons on edit cards for live 1D `WT` / `Edited` / `Delta` tracks and signed **2D `Δ` V-plots** (`Alt+Click` any motif hit to knock it out).
+- **AlphaGenome**: Load pretrained AlphaGenome PyTorch weights (`--alphagenome`, or **+ Add → ML model**) through `pymisha_nn.AlphaGenomeRunner`: a searchable catalog of its DNase, ATAC, histone/TF ChIP, RNA, CAGE, PRO-cap and splicing tracks plotted as live virtual tracks, predicted 2D contact maps, and `WT` / `Edited` / `Δ` comparisons for in-silico sequence edits ([workflow](docs/guide.md#alphagenome-workflow)).
+- **2D Hi-C / Micro-C Tracks**: Plot native misha 2D tracks, or predicted AlphaGenome contact maps, as a 45° triangle heatmap, contact arcs, or both, upright or inverted, with optional observed/expected normalisation (computed from the visible window) for native tracks ([details](docs/guide.md#8-2d-hi-c--contact-maps)).
+- **Track Groups**: Bundle up to 60 tracks under one collapsible, colour-coded header that can be dragged as a unit and can optionally share a Y-scale; groups are saved in sessions and share links.
 - **2D Fragment Cut-End & V-Plot Tracks (`pyvplot` `.frags.npz`)**: Plot experimental paired-end cleavage cut-ends `(left=red, right=blue)` and fragment midpoints vs. fragment length directly from `pyvplot.FragmentStore` `.frags.npz` files (`--frags`, `--frags-dir`, or **+ Add → 2D fragments** in the UI) without importing 2D data into Misha DB—with sub-millisecond binary-search slicing, pillar-preserving deduplicated scatter rendering, and automatic 2D density switching on wide windows.
 - **Direct `pymisha` C++ streaming & Runtime DB Switching**: Active tracks sharing the same effective bin size are evaluated jointly in a single `pm.gextract(...)` pass, with GZip response compression, lazy-rendered sidebar trees built for 160k+ track databases, and **`+ Add → Datasets / root DB`** (tabs **`Mount Datasets`** / **`Switch Root DB`**) for mid-run Misha dataset mounting and live root DB switching (enabled by default on loopback hosts; on non-loopback hosts enabled by `--db-root` or `--allow-db-switch`).
 - **Multi-Track Heatmap Rows**: Stack up to 200 tracks (e.g., ~40+ metacell ATAC tracks) into one compact canvas heatmap row fetched in a single `gextract` pass, with one-click **`+ hm`** from any sidebar folder, regex/substring picker, 6 colormaps (`viridis`, `magma`, `inferno`, `whiteRed`, `blues`, `rdbu`), `0–98th %ile` / per-row / fixed scaling, `log2` and row `z-score` transforms, and `Alt+Click` to pop any row out as a wiggle track.
@@ -16,7 +19,7 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 - **PSSM / PWM Motif Scanning**: Built-in starter motifs + IUPAC consensus, matrix paste, and JASPAR / MEME / HOMER file import (via `gseq_read_jaspar`, `gseq_read_meme`, `gseq_read_homer`) with a live DNA Sequence Logo preview, strand-resolved **Motif Hits** (`+`/`−` oriented arrows with a gutter threshold slider and zoomed-out `pwm.count` density), and continuous **PWM Score** tracks (`pwm.max`, `pwm` LSE, `pwm.count`).
 - **Peak / `gscreen` Navigator**: Run live `pm.gscreen(...)` queries directly from the browser (with `gquantiles(..., percentiles=...)` threshold calibration and max-signal ranking) or paste/upload BED/locus lists and step through peaks with `[` and `]`.
 - **IGV Essentials & Productivity**:
-  - Real `cytoband` chromosome ideogram (click/drag to jump), coordinate ruler, and base-colored reference DNA sequence (`≤ 400 bp`, with soft-mask dimming).
+  - Real `cytoband` chromosome ideogram (click/drag to jump), coordinate ruler (compact `kb` / `Mb` tick labels when zoomed out), and base-colored reference DNA sequence (`≤ 400 bp`, with soft-mask dimming).
   - Composite gene models (`exons` supporting both RefSeq `name`/`geneName` and UCSC knownGene `kgID`/`geneSymbol` columns + introns + directional chevrons + isoform toggle) and O(log N) cached interval sets (with a per-track **colour-by** column picker — categories such as cCRE class get distinct colours and a legend, numeric columns a gradient — and zoomed-out density mode).
   - **Group Autoscale** (`A` / `B` / `C`), Fixed Y-scale, 99th-percentile Y-max helper, rolling **smooth**, `log2(|x|+1)`, viewport **z-score**, horizontal **reference lines**, and in-expression `NaN → 0`.
   - Auto-saved sessions (`localStorage`), named presets, portable **Session JSON** & **`misha.browser` YAML** export/import, **Copy DNA FASTA** (`≤ 50 kb`), **Copy `pymisha` Python snippet**, dark/light themes, bookmarks, and **PNG export**.
@@ -30,15 +33,30 @@ Requires Python `>= 3.10` and a local Misha track database.
 ```bash
 git clone https://github.com/vmindel/mishadb-browser.git
 cd mishadb-browser
-
-python3 -m venv .venv
-.venv/bin/pip install -e .
-
-# Launch connected to your Misha DB
-.venv/bin/misha-browser --db /path/to/your/misha_db --port 8765
 ```
 
-> **Tip (project symlink convention):** Create a symlink `ln -s /path/to/your/misha_db db` in the repo root, then simply run `.venv/bin/misha-browser` (defaults to `--db db`).
+Install into either a fresh virtual environment or an existing conda environment:
+
+```bash
+# venv
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+
+# or conda (use an environment with Python >= 3.10)
+conda activate <env>
+pip install -e .
+```
+
+Then launch, connected to your Misha DB:
+
+```bash
+misha-browser --db /path/to/your/misha_db --port 8765
+```
+
+Without activating the environment, call it by full path (`.venv/bin/misha-browser`, or `/path/to/conda/envs/<env>/bin/python -m misha_browser.cli`). On a shared cluster, do not launch it on the login node; submit it as a job (see the cluster instructions below).
+
+> **Tip (project symlink convention):** Create a symlink `ln -s /path/to/your/misha_db db` in the repo root, then simply run `misha-browser` (defaults to `--db db`).
 
 ### CLI Options
 
@@ -54,15 +72,22 @@ python3 -m venv .venv
 | `--port PORT` | `8765` | Bind port (`1..65535`) |
 | `--allowed-host NAME` | *(none)* | Extra `Host` header value to accept (repeatable; `*` accepts any). Needed for remote access when binding to a non-loopback address |
 | `--no-open` | `false` | Do not auto-open a browser tab on launch |
+| `--heavy-query-timeout SECONDS` | `300` | Time limit for one genome-wide job (`gscreen` / quantiles) in the worker process; a job that exceeds it is stopped and the worker replaced. `0` removes the limit. The limit does not apply when the worker cannot be started and the job runs in-process |
 | `--cuthead [ALIAS=]PATH` | *(none)* | Load a `CutHeadV4` `.best.pt` checkpoint or run directory (repeatable) |
 | `--cuthead-runs DIR` | *(none)* | Auto-discover and load all `CutHeadV4` run subdirectories under a parent directory (repeatable) |
 | `--cherimoya [ALIAS=]PATH` | *(none)* | Load a `Cherimoya` `.torch` checkpoint (repeatable) |
+| `--alphagenome [ALIAS=]PATH` | *(none)* | Load an AlphaGenome `.safetensors` / `.pth` weights file or directory (repeatable; the default alias is `ag_<organism>`, so give distinct aliases when loading more than one) |
+| `--ag-organism ORG` | `auto` | Organism for `--alphagenome` models: `auto` (from the DB genome), `mouse`, or `human` |
+| `--ag-window BP` | `131072` | Input context window in bp for `--alphagenome` (multiple of 2048) |
+| `--ag-resolution BP` | `1` | Output resolution for `--alphagenome`: `1` (all 1D tracks) or `128` (faster, skips the 1 bp decoder) |
+| `--ag-metadata PATH` | *(auto)* | `track_metadata_{mouse,human}.parquet` for `--alphagenome` (auto-detected if omitted) |
+| `--ag-rc-average` | `false` | Enable reverse-complement averaging on `--alphagenome` models (off by default for interactive speed) |
 | `--model-loader [ALIAS=]SPEC` | *(none)* | Load a custom `pymisha` model object via `file.py:factory` or `pkg.mod:factory` (CLI-only, repeatable) |
 | `--device DEV` | `auto` | Torch device for ML models: `auto` (`cuda → mps → cpu`), `cuda`, `cuda:<n>`, `mps`, or `cpu` |
 | `--amp MODE` | `auto` | AMP precision on CUDA: `auto` (`bf16`/`fp16`), `bf16`, `fp16`, or `none` |
-| `--model-batch-size N` | `32` | Batch size for live browser inference (`1..1024`; keeps CUDA Triton compilation fast on small viewports) |
-| `--model-max-windows N` | `128` | Max model windows per viewport before prompting to zoom in (`1..4096`) |
-| `--no-rc-average` | `false` | Disable reverse-complement averaging on CLI-loaded models |
+| `--model-batch-size N` | `32` | Batch size for live browser inference (`1..1024`; keeps CUDA Triton compilation fast on small viewports). `--alphagenome` models choose their own batch size instead |
+| `--model-max-windows N` | `128` | Max model windows per viewport before prompting to zoom in (`1..4096`). AlphaGenome models are capped further by context window: 32 windows, or 16 / 8 / 4 for windows of at least 32768 / 131072 / 524288 bp |
+| `--no-rc-average` | `false` | Disable reverse-complement averaging on `--cuthead` / `--cherimoya` models (AlphaGenome uses `--ag-rc-average`) |
 | `--pymisha-nn-dir DIR` | *(auto)* | Optional path to a local `pymisha_nn` checkout if not pip-installed (env: `PYMISHA_NN_DIR`) |
 | `--cuthead-dir DIR` | *(auto)* | Optional path to the `vplot2d` directory containing `cuthead_v4.py` (env: `CUTHEAD_PKG_DIR`) |
 | `--models-root DIR` | *(none)* | Allowlisted directory root for runtime ML checkpoint loading from **`+ Add → ML model`** (validates resolved/symlink targets); on non-loopback hosts, also enables runtime 2D fragment loading (defaulting `--frags-root` to `--models-root` unless `--frags-root` is set), but never grants DB/dataset switching |
@@ -71,14 +96,18 @@ python3 -m venv .venv
 | `--frags [ALIAS=]PATH` | *(none)* | Load a `pyvplot.FragmentStore` `.frags.npz` file as a 2D cut-end / V-plot track (repeatable) |
 | `--frags-dir DIR` | *(none)* | Discover and load all `.frags.npz` files in a directory (repeatable) |
 | `--frags-root DIR` | *(none)* | Allowlisted directory root for loading `.frags.npz` files from **`+ Add → 2D fragments`** (defaults to `--models-root`) |
+| `--token TOKEN` | *(auto)* | Access token required by every request (env: `MISHA_BROWSER_TOKEN`, which unlike the flag is not visible in `ps`; characters `A-Z a-z 0-9 . _ ~ -`). Auto-generated on non-loopback binds; off on loopback binds unless given |
+| `--no-token` | `false` | Disable token authentication, including on non-loopback binds (prints a warning) |
+| `--debug` | `false` | Show the full traceback when a model fails to load at startup |
 
 ### Running with GPU Models on WEXAC (Viewing Locally on Mac)
 
 You do **not** need to copy or tunnel the Misha DB or checkpoints to your Mac. Submit `misha-browser` as a `short-gpu` **batch** LSF job on WEXAC (never run it on the login node), then forward port `8765` over a single-hop SSH tunnel from your Mac:
 
 ```bash
-# 1. On the WEXAC login node, create logs/ and save serve_browser.sh:
-mkdir -p logs
+# 1. On the WEXAC login node, create a private logs/ (the job log contains the access token)
+#    and save serve_browser.sh:
+mkdir -p logs && chmod 700 logs
 cat <<'EOF' > serve_browser.sh
 #!/bin/bash
 #BSUB -J misha-browser
@@ -105,17 +134,21 @@ exec "$PY" -m misha_browser.cli \
 EOF
 bsub < serve_browser.sh
 
-# 2. Check which GPU node the job landed on (e.g. wexac-gpu-12):
+# 2. Check which GPU node the job landed on (e.g. wexac-gpu-12), and once the server is up
+#    read its tokenised URL from the running job's output:
 bjobs -w <JOBID>
+bpeek <JOBID> | grep 'token='
 
 # 3. On your Mac (in a separate terminal), open a single-hop SSH tunnel:
 ssh -N -L 8765:<gpu-node>:8765 <user>@login1.wexac.weizmann.ac.il
 
-# 4. Open http://127.0.0.1:8765 in your Mac's browser!
+# 4. In your Mac's browser, open the URL with the token from step 2:
+#    http://localhost:8765/?token=<TOKEN>
 ```
 
 Key networking & cluster details:
-- **Why `--host 0.0.0.0` without `--allowed-host`?** The single-hop SSH tunnel connects from `login1.wexac.weizmann.ac.il` to the compute node's port `8765`, so the server must listen on `0.0.0.0` rather than loopback `127.0.0.1`. Leaving `--allowed-host` **unset** keeps `TrustedHostMiddleware` strictly enforcing `Host: 127.0.0.1` / `localhost` (which matches your Mac's browser request over the tunnel and still blocks DNS-rebinding attacks).
+- **Access token:** because the server listens on `0.0.0.0`, it generates a random token at launch and rejects every request without it. Opening the `?token=` URL once stores the token in a cookie and removes it from the address bar, so **Share** links do not contain it. Scripts can send `Authorization: Bearer <TOKEN>` instead. A requeued or restarted job gets a new token; to keep one, export `MISHA_BROWSER_TOKEN` in `serve_browser.sh` from a file only you can read (e.g. `export MISHA_BROWSER_TOKEN="$(cat ~/.misha_browser_token)"`, `chmod 600`).
+- **Why `--host 0.0.0.0` without `--allowed-host`?** The single-hop SSH tunnel connects from `login1.wexac.weizmann.ac.il` to the compute node's port `8765`, so the server must listen on `0.0.0.0` rather than loopback `127.0.0.1`. Leaving `--allowed-host` **unset** keeps `TrustedHostMiddleware` strictly enforcing `Host: 127.0.0.1` / `localhost` (which matches your Mac's browser request over the tunnel and still blocks DNS-rebinding attacks). The Host check alone does **not** stop other cluster users, who can reach the node and send `Host: localhost` themselves; the access token does.
 - **Why `--models-root` / `--frags-root` / `--db-root`?** On loopback binds (`127.0.0.1`, `localhost`, `::1`), runtime model, 2D fragment, dataset, and DB switching are enabled by default. On non-loopback binds (e.g., `--host 0.0.0.0`), all runtime loaders and switchers default to **OFF** for safety:
   - `--db-root DIR` alone enables **both** dataset mounting/unmounting and root DB switching (`+ Add → Datasets / root DB` → **`Mount Datasets`** / **`Switch Root DB`**) confined to `DIR`. `--allow-db-switch` alone enables unrestricted DB/dataset switching (with a stderr warning if `--db-root` is unset).
   - `--models-root DIR` confines runtime model loading (`+ Add → ML model`, including symlink target validation) to `DIR` **and** also enables runtime 2D fragment loading (`+ Add → 2D fragments`, defaulting `--frags-root` to `--models-root` unless `--frags-root` is set). `--allow-model-load` also enables both model and fragment loading (with stderr warnings if roots are unset). Neither grants DB/dataset switching.
@@ -125,7 +158,7 @@ Key networking & cluster details:
 
 For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` into `.venv` and pass `--device auto` (or load checkpoints directly from the **Models** sidebar tab).
 
-> **Security:** the server has no authentication. By default it binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` / `::1` (blocking DNS-rebinding attacks from web pages you visit). State-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) also enforce same-origin CSRF checks via `Origin` and `Sec-Fetch-Site`. Over an SSH tunnel (`--host 0.0.0.0` with `--allowed-host` omitted, as above), non-localhost `Host` headers are still rejected; pass `--allowed-host <your-hostname-or-ip>` only if you intentionally need direct access on a trusted network. Runtime loaders/switchers default to OFF on non-loopback hosts (see above), and `--allow-unsafe-pickle` applies only to CLI-loaded `--cherimoya` checkpoints at startup.
+> **Security:** binding to a non-loopback address turns on token authentication: every request needs the token printed at launch (cookie, `Authorization: Bearer` header, or `?token=`). Loopback binds have **no** authentication unless you pass `--token` / set `MISHA_BROWSER_TOKEN`; do so on a machine shared with other users, who can also reach `127.0.0.1`. Traffic is plain HTTP, so use an SSH tunnel over untrusted networks. The `Host`-header check does not stop other cluster users, because any client can send `Host: localhost`. By default the server binds to `127.0.0.1` and only accepts requests whose `Host` header is `localhost` / `127.0.0.1` / `::1` (blocking DNS-rebinding attacks from web pages you visit). State-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) also enforce same-origin CSRF checks via `Origin` and `Sec-Fetch-Site`. Over an SSH tunnel (`--host 0.0.0.0` with `--allowed-host` omitted, as above), non-localhost `Host` headers are still rejected; pass `--allowed-host <your-hostname-or-ip>` only if you intentionally need direct access on a trusted network. Runtime loaders/switchers default to OFF on non-loopback hosts (see above), and `--allow-unsafe-pickle` applies only to CLI-loaded `--cherimoya` checkpoints at startup.
 
 ---
 
@@ -140,7 +173,8 @@ For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` i
 | Search gene or locus | `/` (accepts gene symbols like `Hand1` or coordinates like `chr1:3,670,000-3,680,000`) |
 | Previous / Next peak | `[` / `]` (when a `gscreen` or BED peak queue is loaded) |
 | Toggle left explorer | `b`, or click the active section icon in the explorer rail |
-| Reorder tracks | Drag a track by the grip at the left of its label |
+| Reorder tracks | Drag a track by the grip at the left of its label (drop it inside or outside a group to move it in or out) |
+| Reorder / collapse a track group | Drag the group header's grip / click the group title |
 | Resize explorer / track label column | Drag the column edge (double-click to reset) |
 | Show all shortcuts | `?` |
 
@@ -150,12 +184,29 @@ For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` i
 
 ## Tests
 
+With the environment activated:
+
 ```bash
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/pytest
+pip install -e '.[dev]'
+pytest -rs
 ```
 
-`tests/test_pssm.py`, `tests/test_feedback_features.py`, `tests/test_db_runtime.py`, `tests/test_ml_models.py`, `tests/test_multi_motif_edits.py`, `tests/test_wexac_defaults.py`, and `tests/test_audit_regressions.py` run on synthetic databases or pure unit inputs with no external DB required (`tests/test_fragments.py` runs whenever `pyvplot` is installed). `tests/test_api.py` runs end-to-end against the mm10 DB this project was developed with (`./db` or `MISHA_BROWSER_TEST_DB=/path/to/db`) and is skipped when it is absent (it can also be executed directly with `.venv/bin/python tests/test_api.py` when `httpx` is installed).
+On a shared cluster, never run the tests on the login node; submit them as a job, calling the environment's Python by full path. On WEXAC (LSF), from the repo root:
+
+```bash
+bsub -q short -R "rusage[mem=8000]" -M 8000 -o pytest.%J.log \
+  "/path/to/conda/envs/<env>/bin/python -m pytest -rs"
+```
+
+No external database is needed: the tests build small synthetic databases in temporary directories. `tests/test_api.py` runs against a real DB instead if `MISHA_BROWSER_TEST_DB=/path/to/db` is set or `./db` exists (it expects an mm10-like DB: a `chr1` of at least 4 Mb and `exons`, `cytoband`, and `cres` or `rmsk` interval sets).
+
+Parts of the suite need packages that the `dev` extra does not install:
+
+- **Node.js** on `PATH` for the JavaScript checks of the frontend (skipped without it).
+- **`torch`** for `tests/test_alphagenome_browser.py` and `tests/test_hic_tracks.py` (not collected without it) and a few other model tests (skipped).
+- **`pymisha_nn`** for the two end-to-end AlphaGenome tests, and **`pyvplot`** for the fragment-store tests (skipped without them).
+
+GitHub Actions (`.github/workflows/tests.yml`) runs the suite with Node.js and CPU-only `torch`.
 
 ---
 
@@ -172,7 +223,7 @@ See [docs/guide.md](docs/guide.md) for:
 misha_browser/
 ├── cli.py           # CLI launcher (`misha-browser`)
 ├── engine.py        # Thread-safe pymisha query engine, caching, gextract & heatmap batching
-├── models.py        # ML model checkpoint adapters (pymisha_nn / CutHeadV4 / Cherimoya) & in-silico edits
+├── models.py        # ML model checkpoint adapters (pymisha_nn / CutHeadV4 / Cherimoya / AlphaGenome) & in-silico edits
 ├── fragments.py     # Optional pyvplot.FragmentStore (.frags.npz) 2D cut-end / V-plot query engine
 ├── worker.py        # Separate process for slow genome-wide jobs (gscreen, gquantiles)
 ├── pssm.py          # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
@@ -192,5 +243,9 @@ tests/
 ├── test_fragments.py         # End-to-end pyvplot 2D FragmentStore scatter, density & policy tests
 ├── test_wexac_defaults.py    # Unit tests for VOVA_MODULES default search paths & resolution
 ├── test_audit_regressions.py # Regression tests for security, concurrency, query & rendering fixes
-└── test_api.py               # End-to-end API tests against a local Misha DB
+├── test_alphagenome_browser.py # AlphaGenome adapter, CLI flags & edit lifecycle tests
+├── test_hic_tracks.py        # Native & predicted 2D Hi-C query and renderer tests
+├── test_track_groups_and_ruler.py # Track group and kb/Mb ruler frontend tests
+├── conftest.py               # pymisha state isolation, synthetic DB, optional-dependency skips
+└── test_api.py               # End-to-end API tests (synthetic DB by default)
 ```

@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from .models import sanitize_alias
+from .models import _LAB_USER_DIR, _MODULES_DIR, sanitize_alias
 
 
 DEFAULT_MIN_LEN = 20
@@ -31,10 +31,8 @@ MAX_DENSITY_POS_BINS = 600
 _FRAG_SUFFIXES = (".frags.npz", ".frags.parquet", ".npz")
 _DISCOVER_SUFFIXES = (".frags.npz",)
 _DEFAULT_PYVPLOT_SRC_DIRS = (
-    "/home/labs/barkailab/vovam/VOVA_MODULES/pyvplot/src",
-    "/Volumes/barkailab/vovam/VOVA_MODULES/pyvplot/src",
-    "/home/labs/barkailab/vovam/projects/pyvplot/src",
-    "/Volumes/barkailab/vovam/projects/pyvplot/src",
+    str(_MODULES_DIR / "pyvplot" / "src"),
+    str(_LAB_USER_DIR / "projects" / "pyvplot" / "src"),
 )
 
 
@@ -387,11 +385,15 @@ def _bin_2d_grid(
     *,
     acc: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fast vectorized 2D histogram of shape ``(len_bins, pos_bins)`` (row 0 = min_len)."""
+    """Fast vectorized 2D histogram of shape ``(len_bins, pos_bins)`` (row 0 = min_len).
+
+    The length axis spans ``[min_len, max_len]``, the extent the renderer draws and the one
+    predicted grids use; fragments of exactly ``max_len`` fall in the top bin.
+    """
     if len(positions) == 0:
         return acc if acc is not None else np.zeros((len_bins, pos_bins), dtype=np.int32)
     span = float(max(1, end - start))
-    lspan = float(max(1, max_len - min_len + 1))
+    lspan = float(max(1, max_len - min_len))
     px = np.floor((positions - start) * (pos_bins / span)).astype(np.int64)
     py = np.floor((lengths - min_len) * (len_bins / lspan)).astype(np.int64)
     px = np.clip(px, 0, pos_bins - 1)

@@ -2509,6 +2509,28 @@ window.MishaRenderer = (function () {
     return Math.max(1, span);
   }
 
+  /* 95th percentile of |value| over the non-zero bins: the population and linear interpolation
+     behind the server's abs_p98, which has no p95 counterpart. Null when every bin is zero or
+     empty. Cached because the track is redrawn on every hover. */
+  function hicAbsP95(hicData) {
+    if (hicData._absP95 !== undefined) return hicData._absP95;
+    const mags = [];
+    for (const raw of hicData.tri_values || []) {
+      if (raw === null || raw === undefined) continue;
+      const a = Math.abs(Number(raw));
+      if (Number.isFinite(a) && a > 1e-12) mags.push(a);
+    }
+    mags.sort((a, b) => a - b);
+    let q = null;
+    if (mags.length > 0) {
+      const pos = 0.95 * (mags.length - 1);
+      const lo = Math.floor(pos);
+      q = mags[lo] + (mags[Math.min(mags.length - 1, lo + 1)] - mags[lo]) * (pos - lo);
+    }
+    hicData._absP95 = q;
+    return q;
+  }
+
   function extractHicArcs(hicData, trackCfg, start, end, maxDist) {
     if (!hicData || hicData.error || !Array.isArray(hicData.tri_values)) return [];
     const nBins = Number(hicData.n_bins || 0);
@@ -2750,7 +2772,12 @@ window.MishaRenderer = (function () {
         const fHi = finiteNum(trackCfg?.yMax, 1);
         symAbs = Math.max(1e-6, Math.abs(fLo), Math.abs(fHi));
       } else {
-        const refA = scaleMode === "minmax" ? finiteNum(hicData.max_abs, 1) : finiteNum(hicData.abs_p98, finiteNum(hicData.max_abs, 1));
+        let refA = finiteNum(hicData.max_abs, 1);
+        if (scaleMode !== "minmax") {
+          refA = finiteNum(hicData.abs_p98, refA);
+          // The min() covers values the server rounded to zero after it computed abs_p98.
+          if (scaleMode === "p95") refA = Math.min(refA, hicAbsP95(hicData) ?? refA);
+        }
         symAbs = Math.max(1e-6, refA) / contrast;
       }
       vLo = -symAbs;

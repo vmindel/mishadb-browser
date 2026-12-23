@@ -1,7 +1,9 @@
 """End-to-end API tests against a connected Misha DB.
 
-These need the mm10 DB the project was developed against (``./db`` symlink, or the
-``MISHA_BROWSER_TEST_DB`` environment variable). They are skipped when it is absent.
+By default they run on the small synthetic DB built by ``conftest.py``. Set
+``MISHA_BROWSER_TEST_DB=/path/to/db`` (or keep a ``./db`` symlink in the repo root) to run
+them against a real DB instead; that DB needs dense and sparse tracks, ``exons``,
+``cytoband`` and ``cres`` (or ``rmsk``) interval sets, and a ``chr1`` of at least 4 Mb (e.g. mm10).
 Run with ``pytest`` (or ``python tests/test_api.py``).
 """
 
@@ -11,21 +13,28 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from misha_browser.server import create_app
 
 
-DB_PATH = Path(
-    os.environ.get("MISHA_BROWSER_TEST_DB", Path(__file__).resolve().parent.parent / "db")
-)
-
-pytestmark = pytest.mark.skipif(not DB_PATH.exists(), reason=f"Misha test DB not found at {DB_PATH}")
+LOCAL_DB = Path(__file__).resolve().parent.parent / "db"
 
 
 @pytest.fixture(scope="module")
-def client():
-    app = create_app(DB_PATH)
+def db_path(request):
+    override = os.environ.get("MISHA_BROWSER_TEST_DB")
+    if override:
+        if not Path(override).exists():
+            pytest.skip(f"MISHA_BROWSER_TEST_DB not found: {override}")
+        return Path(override)
+    return LOCAL_DB if LOCAL_DB.exists() else request.getfixturevalue("synthetic_db")
+
+
+@pytest.fixture(scope="module")
+def client(pymisha_sandbox, db_path):
+    app = create_app(db_path)
     with TestClient(app) as c:  # context manager runs lifespan (worker start/stop)
         yield c
 
@@ -45,6 +54,36 @@ def sparse_t(meta):
     return next(t["name"] for t in meta["tracks"] if t["type"] == "sparse")
 
 
+@pytest.fixture(scope="module")
+def chrom_sizes(meta):
+    return {c["chrom"]: c["size"] for c in meta["chromosomes"]}
+
+
+@pytest.fixture(scope="module")
+def side_chrom(chrom_sizes):
+    """A small chromosome for quantile / screen queries (chr19 where it exists)."""
+    return "chr19" if "chr19" in chrom_sizes else list(chrom_sizes)[-1]
+
+
+@pytest.fixture(scope="module")
+def gene(client, chrom_sizes):
+    """The first gene on chr1 with at least three exons."""
+    r = client.get("/api/genes", params={"chrom": "chr1", "start": 0, "end": chrom_sizes["chr1"]}).json()
+    return next(g for g in r["genes"] if len(g["exons"]) >= 3)
+
+
+@pytest.fixture(scope="module")
+def ebox_pos(client, chrom_sizes):
+    """Start of a CAGCTG site in the second half of chr1, found in the DB's own sequence."""
+    step = 50_000
+    for start in range(chrom_sizes["chr1"] // 2, chrom_sizes["chr1"] - step, step):
+        r = client.get("/api/sequence", params={"chrom": "chr1", "start": start, "end": start + step})
+        offset = r.json()["sequence"].upper().find("CAGCTG")
+        if offset >= 0:
+            return start + offset
+    pytest.fail("no CAGCTG site found in the second half of chr1")
+
+
 def _signals(client, tracks, chrom="chr1", start=3_670_000, end=3_680_000, width_px=1200, headers=None):
     r = client.post(
         "/api/signals",
@@ -61,16 +100,19 @@ def test_static_assets(client):
         assert len(r.text) > 100
 
 
-def test_meta(meta):
-    assert meta["genome"] == "mm10"
+def test_meta(meta, db_path):
+    info = db_path / "genome_info.yaml"
+    named = (yaml.safe_load(info.read_text()) or {}).get("name") if info.exists() else None
+    assert meta["genome"] == (named or db_path.resolve().name)
     assert len(meta["tracks"]) > 0
     assert meta["has_cytoband"] is True
     assert meta["has_genes"] is True
 
 
-def test_cytobands(client):
+def test_cytobands(client, chrom_sizes):
     cyto = client.get("/api/cytobands", params={"chrom": "chr1"}).json()
-    assert cyto["size"] > 100_000_000
+    assert cyto["size"] == chrom_sizes["chr1"]
+    assert all(0 <= b["start"] < b["end"] <= cyto["size"] for b in cyto["bands"])
     assert len(cyto["bands"]) > 10
 
 
@@ -95,25 +137,28 @@ def test_sequence(client):
     assert not seq_wide.get("sequence")
 
 
-def test_gene_models(client):
-    genes = client.get("/api/genes", params={"chrom": "chr1", "start": 3_150_000, "end": 3_700_000}).json()
-    xkr4 = [g for g in genes["genes"] if g["geneName"] == "Xkr4"]
-    assert len(xkr4) == 1
+def test_gene_models(client, gene):
+    window = {"chrom": "chr1", "start": max(0, gene["start"] - 1_000), "end": gene["end"] + 1_000}
+    genes = client.get("/api/genes", params=window).json()
+    matched = [g for g in genes["genes"] if g["geneName"] == gene["geneName"]]
+    assert len(matched) == 1
     # Exons are shared between transcripts via ';'-joined names; each model must be a
-    # real transcript, never a joined list, and Xkr4's canonical models have 3 exons.
-    assert ";" not in xkr4[0]["name"]
-    assert len(xkr4[0]["exons"]) >= 3
+    # real transcript, never a joined list.
+    assert ";" not in matched[0]["name"]
+    assert len(matched[0]["exons"]) >= 3
 
-    all_tx = client.get(
-        "/api/genes", params={"chrom": "chr1", "start": 3_150_000, "end": 3_700_000, "collapse": False}
-    ).json()
+    all_tx = client.get("/api/genes", params={**window, "collapse": False}).json()
     assert all(";" not in g["name"] for g in all_tx["genes"])
 
 
-def test_intervals(client):
-    iv_small = client.get("/api/intervals", params={"name": "cres", "chrom": "chr1", "start": 3_600_000, "end": 3_700_000}).json()
+def test_intervals(client, meta):
+    # A set with features around 3.6 Mb and more than 3,000 on chr1: cCREs, or repeats.
+    name = next((n for n in ("cres", "rmsk") if n in meta["intervals"]), None)
+    if name is None:
+        pytest.skip("DB has neither a 'cres' nor an 'rmsk' interval set")
+    iv_small = client.get("/api/intervals", params={"name": name, "chrom": "chr1", "start": 3_600_000, "end": 3_700_000}).json()
     assert iv_small["mode"] == "items" and iv_small["total"] > 0
-    iv_wide = client.get("/api/intervals", params={"name": "cres", "chrom": "chr1", "start": 0, "end": 195_000_000}).json()
+    iv_wide = client.get("/api/intervals", params={"name": name, "chrom": "chr1", "start": 0, "end": 195_000_000}).json()
     assert iv_wide["mode"] == "density" and iv_wide["total"] > 3_000
 
 
@@ -193,17 +238,18 @@ def test_vtracks(client, dense_t):
     assert client.delete("/api/vtracks/cg_frac_250bp").status_code == 200
 
 
-def test_search(client):
-    sr_gene = client.get("/api/search", params={"q": "Hand1"}).json()
-    assert any(r["type"] == "gene" and r["label"].lower() == "hand1" for r in sr_gene["results"])
+def test_search(client, gene):
+    symbol = gene["geneName"]
+    sr_gene = client.get("/api/search", params={"q": symbol}).json()
+    assert any(r["type"] == "gene" and r["label"].lower() == symbol.lower() for r in sr_gene["results"])
     sr_loc = client.get("/api/search", params={"q": "chr1:3,670,000-3,680,000"}).json()
     assert sr_loc["results"][0]["type"] == "locus" and sr_loc["results"][0]["start"] == 3_670_000
 
 
-def test_quantile_and_screen(client, dense_t):
+def test_quantile_and_screen(client, dense_t, side_chrom):
     import math
 
-    qr = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.99, "chrom": "chr19"})
+    qr = client.post("/api/quantile", json={"expr": dense_t, "percentile": 0.99, "chrom": side_chrom})
     assert qr.status_code == 200, qr.text
     q_res = qr.json()
     assert q_res["percentile"] == 0.99 and q_res["value"] is not None
@@ -211,7 +257,7 @@ def test_quantile_and_screen(client, dense_t):
 
     r = client.post(
         "/api/screen",
-        json={"expr": f"{dense_t} > {q_res['value']}", "chrom": "chr19", "iterator": 20, "max_regions": 50, "rank_track": dense_t},
+        json={"expr": f"{dense_t} > {q_res['value']}", "chrom": side_chrom, "iterator": 20, "max_regions": 50, "rank_track": dense_t},
     )
     assert r.status_code == 200, r.text
     data = r.json()
@@ -219,31 +265,31 @@ def test_quantile_and_screen(client, dense_t):
     assert len(data["regions"]) <= 50
     assert data["ranked"] is True
     for reg in data["regions"]:
-        assert reg["chrom"] == "chr19" and reg["start"] < reg["end"]
+        assert reg["chrom"] == side_chrom and reg["start"] < reg["end"]
     scores = [x["score"] for x in data["regions"] if x.get("score") is not None]
     assert len(scores) == len(data["regions"])
     assert scores == sorted(scores, reverse=True)
 
 
-def test_screen_uses_session_vtracks(client, dense_t):
+def test_screen_uses_session_vtracks(client, dense_t, side_chrom):
     """gscreen runs in the worker process, which must see session virtual tracks."""
     assert client.post("/api/vtracks", json={"name": "scr_vt", "src": dense_t, "func": "max"}).status_code == 200
     try:
-        r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
+        r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": side_chrom, "iterator": 1000, "max_regions": 5})
         assert r.status_code == 200, r.text
         data = r.json()
         assert isinstance(data["regions"], list)
         assert data["total"] >= len(data["regions"])
         assert len(data["regions"]) <= 5
         for reg in data["regions"]:
-            assert reg["chrom"] == "chr19" and reg["start"] < reg["end"]
+            assert reg["chrom"] == side_chrom and reg["start"] < reg["end"]
     finally:
         client.delete("/api/vtracks/scr_vt")
-    r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": "chr19", "iterator": 1000, "max_regions": 5})
+    r = client.post("/api/screen", json={"expr": "scr_vt > 0.5", "chrom": side_chrom, "iterator": 1000, "max_regions": 5})
     assert r.status_code == 400  # removed from the worker too
 
 
-def test_heavy_jobs_fall_back_in_process(client, dense_t, monkeypatch):
+def test_heavy_jobs_fall_back_in_process(client, dense_t, side_chrom, monkeypatch):
     """If the worker process cannot be used, quantile/screen run in-process without resetting main vtracks."""
     import pymisha as pm
 
@@ -254,7 +300,7 @@ def test_heavy_jobs_fall_back_in_process(client, dense_t, monkeypatch):
             raise PermissionError("semaphores disabled")
 
         monkeypatch.setattr(eng, "_get_pool", broken_pool)
-        r = client.post("/api/quantile", json={"expr": "fb_keep_vt", "percentile": 0.5, "chrom": "chr19"})
+        r = client.post("/api/quantile", json={"expr": "fb_keep_vt", "percentile": 0.5, "chrom": side_chrom})
         assert r.status_code == 200 and r.json()["value"] is not None
         assert "fb_keep_vt" in (pm.gvtrack_ls() or [])
     finally:
@@ -289,7 +335,7 @@ def test_heavy_job_errors_are_not_retried(client, monkeypatch):
     assert submits == [in_process_run]
 
 
-def test_pssms(client):
+def test_pssms(client, ebox_pos):
     pssms = client.get("/api/pssms").json()["pssms"]
     assert len(pssms) >= 8 and any(p["id"] == "CTCF" for p in pssms)
 
@@ -306,17 +352,18 @@ def test_pssms(client):
 
     hits = client.get(
         "/api/pssm/hits",
-        params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr11", "start": 57_826_700, "end": 57_831_700, "rel_thresh": 0.85},
+        params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr1", "start": ebox_pos - 2_000, "end": ebox_pos + 3_000, "rel_thresh": 0.85},
     ).json()
     assert hits["mode"] == "hits" and hits["total"] >= 1
     assert all(h["strand"] in (1, -1) and len(h["seq"]) == 6 for h in hits["hits"])
 
     dens = client.get(
         "/api/pssm/hits",
-        params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr11", "start": 57_000_000, "end": 58_000_000, "rel_thresh": 0.90},
+        params={"pssm_id": "Ebox_CAGCTG", "chrom": "chr1", "start": ebox_pos - 500_000, "end": ebox_pos + 500_000, "rel_thresh": 0.90},
     ).json()
     assert dens["mode"] == "density" and len(dens["counts"]) > 10
 
+    pwm_start = ebox_pos // 100 * 100 - 500  # bin-aligned window around the site
     pwm = _signals(
         client,
         [
@@ -324,9 +371,9 @@ def test_pssms(client):
             {"id": "pwm_1bp", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.max", "strand_mode": "fwd", "binsize": 1},
             {"id": "pwm_cnt", "kind": "pwm", "pssm_id": "Ebox_CAGCTG", "func": "pwm.count", "strand_mode": "bidirect", "rel_thresh": 0.85, "binsize": 50},
         ],
-        chrom="chr11",
-        start=57_828_000,
-        end=57_829_000,
+        chrom="chr1",
+        start=pwm_start,
+        end=pwm_start + 1_000,
     ).json()
     by_id = {t["id"]: t for t in pwm["tracks"]}
     assert "error" not in by_id["pwm_20"] and len(by_id["pwm_20"]["values"]) == 50
@@ -359,11 +406,11 @@ def test_native_fallback_vtracks_do_not_accumulate(client, sparse_t):
     assert len(fb_after_2) <= 3
 
 
-def test_reload(client, meta):
+def test_reload(client, meta, gene):
     after = client.post("/api/reload").json()
     assert after["has_genes"] is True and len(after["chromosomes"]) == len(meta["chromosomes"])
     # Gene search index is rebuilt after reload.
-    sr = client.get("/api/search", params={"q": "Hand1"}).json()
+    sr = client.get("/api/search", params={"q": gene["geneName"]}).json()
     assert any(r["type"] == "gene" for r in sr["results"])
 
 

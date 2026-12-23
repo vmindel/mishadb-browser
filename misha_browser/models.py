@@ -11,10 +11,12 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import logging
 import math
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,8 @@ import numpy as np
 import pandas as pd
 import pymisha as pm
 
+
+log = logging.getLogger(__name__)
 
 DEFAULT_MODEL_BATCH_SIZE = 32
 DEFAULT_MAX_MODEL_WINDOWS = 128
@@ -46,20 +50,41 @@ _CODE_OHE_LUT = np.array(
     dtype=np.float32,
 )
 
-# Lab default search locations (WEXAC Linux + mounted macOS SMB volume).
+def _checkout_root() -> Path:
+    """Root of this checkout; a linked git worktree maps back to its main checkout."""
+    root = Path(__file__).resolve().parents[1]
+    dot_git = root / ".git"
+    try:
+        if dot_git.is_file():
+            # "gitdir: <main>/.git/worktrees/<name>"
+            gitdir = Path(dot_git.read_text(encoding="utf-8").partition("gitdir:")[2].strip())
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parents[2]
+    except OSError:
+        pass
+    return root
+
+
+# Default search locations are relative to this checkout, which sits next to its sibling
+# libraries (.../<lab user>/VOVA_MODULES/{mishadb-browser,pymisha_nn,pyvplot}).
+_MODULES_DIR = _checkout_root().parent
+_LAB_USER_DIR = _MODULES_DIR.parent
 _DEFAULT_PYMISHA_NN_DIRS = (
-    "/home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn",
-    "/Volumes/barkailab/vovam/VOVA_MODULES/pymisha_nn",
-    "/home/labs/barkailab/vovam/projects/pymisha_nn",
-    "/Volumes/barkailab/vovam/projects/pymisha_nn",
+    str(_MODULES_DIR / "pymisha_nn"),
+    str(_LAB_USER_DIR / "projects" / "pymisha_nn"),
 )
-_DEFAULT_CUTHEAD_PKG_DIRS = (
+# Legacy absolute lab paths (WEXAC + mounted macOS volume), consulted last: the vplot2d /
+# cuthead_v4 sources are not part of the sibling-module layout.
+_LEGACY_LAB_DEFAULT_CUTHEAD_DIRS = (
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d",
     "/Volumes/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d",
 )
+_DEFAULT_CUTHEAD_PKG_DIRS = _LEGACY_LAB_DEFAULT_CUTHEAD_DIRS
 _DEFAULT_ALPHAGENOME_WEIGHTS = (
-    "/home/labs/barkailab/vovam/projects/skeleton_mpra_alphagenome/weights/alphagenome_pytorch/model_all_folds.safetensors",
-    "/Volumes/barkailab/vovam/projects/skeleton_mpra_alphagenome/weights/alphagenome_pytorch/model_all_folds.safetensors",
+    str(
+        _LAB_USER_DIR
+        / "projects/skeleton_mpra_alphagenome/weights/alphagenome_pytorch/model_all_folds.safetensors"
+    ),
 )
 
 # Value-source aggregators accepted by pymisha model virtual tracks.
@@ -182,6 +207,14 @@ def _probe_torch() -> tuple[bool, str | None, list[str]]:
 def resolve_device(requested: str | None = "auto") -> str:
     """Resolve 'auto' | 'cuda' | 'mps' | 'cpu' to an available torch device."""
     req = (requested or "auto").strip().lower()
+    resolved = _pick_device(req)
+    if req != "auto" and resolved != req:
+        msg = f"Requested torch device '{req}' is not available; using '{resolved}' instead."
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    return resolved
+
+
+def _pick_device(req: str) -> str:
     has_torch, _, avail = _probe_torch()
     if not has_torch:
         return "cpu"
@@ -294,6 +327,52 @@ def import_pymisha_nn(pymisha_nn_dir: str | None = None) -> Any:
             ) from exc
 
 
+# Process-lifetime cache of the expensive, static part of get_ml_capabilities().
+_ML_STATIC_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _static_ml_capabilities(pymisha_nn_dir: str | None, cuthead_pkg_dir: str | None) -> dict[str, Any]:
+    """Probe torch, adapters and search dirs once per distinct search-dir configuration."""
+    key = (
+        pymisha_nn_dir,
+        cuthead_pkg_dir,
+        os.environ.get("PYMISHA_NN_DIR"),
+        os.environ.get("CUTHEAD_PKG_DIR"),
+        os.environ.get("ALPHAGENOME_WEIGHTS"),
+    )
+    cached = _ML_STATIC_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    has_torch, torch_ver, avail_devs = _probe_torch()
+    has_pmnn = False
+    pmnn_ver: str | None = None
+    if has_torch:
+        try:
+            pmnn = import_pymisha_nn(pymisha_nn_dir)
+            has_pmnn = True
+            pmnn_ver = str(getattr(pmnn, "__version__", ""))
+        except Exception:
+            has_pmnn = False
+    has_ag = bool(has_torch and has_pmnn and importlib.util.find_spec("alphagenome_pytorch") is not None)
+    info = {
+        "pymisha_version": str(getattr(pm, "__version__", "")),
+        "supports_model_vtracks": pymisha_supports_models(),
+        "has_torch": has_torch,
+        "torch_version": torch_ver,
+        "available_devices": avail_devs,
+        "default_device": resolve_device("auto") if has_torch else "cpu",
+        "has_pymisha_nn": has_pmnn,
+        "pymisha_nn_version": pmnn_ver,
+        "pymisha_nn_dir": resolve_pymisha_nn_dir(pymisha_nn_dir),
+        "cuthead_pkg_dir": resolve_cuthead_pkg_dir(cuthead_pkg_dir),
+        "has_alphagenome": has_ag,
+        "default_alphagenome_weights": resolve_default_alphagenome_weights(),
+    }
+    _ML_STATIC_CACHE[key] = info
+    return info
+
+
 def get_ml_capabilities(
     *,
     pymisha_nn_dir: str | None = None,
@@ -306,31 +385,10 @@ def get_ml_capabilities(
     chrom_sizes: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Inspect ML / pymisha_nn availability for /api/meta and UI hints."""
-    has_torch, torch_ver, avail_devs = _probe_torch()
-    has_pmnn = False
-    pmnn_ver: str | None = None
-    if has_torch:
-        try:
-            pmnn = import_pymisha_nn(pymisha_nn_dir)
-            has_pmnn = True
-            pmnn_ver = str(getattr(pmnn, "__version__", ""))
-        except Exception:
-            has_pmnn = False
-    has_ag = bool(has_torch and has_pmnn and importlib.util.find_spec("alphagenome_pytorch") is not None)
-    resolved_cuthead = resolve_cuthead_pkg_dir(cuthead_pkg_dir)
+    static = _static_ml_capabilities(pymisha_nn_dir, cuthead_pkg_dir)
     return {
-        "pymisha_version": str(getattr(pm, "__version__", "")),
-        "supports_model_vtracks": pymisha_supports_models(),
-        "has_torch": has_torch,
-        "torch_version": torch_ver,
-        "available_devices": avail_devs,
-        "default_device": resolve_device("auto") if has_torch else "cpu",
-        "has_pymisha_nn": has_pmnn,
-        "pymisha_nn_version": pmnn_ver,
-        "pymisha_nn_dir": resolve_pymisha_nn_dir(pymisha_nn_dir),
-        "cuthead_pkg_dir": resolved_cuthead,
-        "has_alphagenome": has_ag,
-        "default_alphagenome_weights": resolve_default_alphagenome_weights(),
+        **static,
+        "available_devices": list(static["available_devices"]),
         "default_alphagenome_organism": infer_organism_from_genome(genome_name, chrom_sizes),
         "allow_runtime_load": bool(allow_runtime_load),
         "models_root": models_root,
@@ -1462,6 +1520,40 @@ def _fetch_ref_padded(chrom: str, a: int, b: int, chrom_len: int) -> str:
     return out[:length]
 
 
+def _private_edited_ohe(
+    chrom_ops_full: list[tuple[str, int, int, str]],
+    chrom_idx: int,
+    chrom_names: list[str],
+    win_starts: list[int],
+    seq_len: int,
+    anchor: str | None,
+) -> np.ndarray:
+    """One-hot edited windows through pymisha's private helpers (checked against pymisha 0.36)."""
+    raw_df = pd.DataFrame(
+        {
+            "chrom": [c for c, _, _, _ in chrom_ops_full],
+            "start": [s for _, s, _, _ in chrom_ops_full],
+            "end": [e for _, _, e, _ in chrom_ops_full],
+            "op": ["seq"] * len(chrom_ops_full),
+            "seq": [alt for _, _, _, alt in chrom_ops_full],
+        }
+    )
+    lit_df = pm._vt_edits.literal(raw_df, anchor=anchor, name="vplot2d")
+    ws_arr = np.asarray(win_starts, dtype=np.int64)
+    w = pm._model_vt.Windows(
+        chrom=np.full(len(ws_arr), chrom_idx, dtype=np.int64),
+        seq_start=ws_arr,
+        pred_start=ws_arr,
+        pred_end=ws_arr + seq_len,
+    )
+    codes, _ = pm._model_vt.edited_codes(w, chrom_names, seq_len, lit_df, None, anchor)
+    codes_arr = np.asarray(codes, dtype=np.int64)
+    if codes_arr.shape != (len(ws_arr), seq_len):
+        raise TypeError(f"edited_codes returned shape {codes_arr.shape}")
+    codes_c = np.clip(codes_arr, 0, 4)
+    return np.ascontiguousarray(_CODE_OHE_LUT[codes_c].transpose(0, 2, 1))
+
+
 def extract_window_ohe_batch(
     chrom: str,
     win_starts: list[int],
@@ -1470,12 +1562,15 @@ def extract_window_ohe_batch(
     *,
     literal_ops: list[tuple[str, int, int, str]] | None = None,
     anchor: str | None = "center",
+    chrom_names: list[str] | None = None,
 ) -> np.ndarray:
     """Extract a batch of ``(B, 4, seq_len)`` float32 one-hot DNA windows with optional edits.
 
     Uses ``pymisha._vt_edits.literal`` + ``pymisha._model_vt.edited_codes`` when available
     for exact 1D-vs-2D sequence parity across all anchors (``"center"``, ``"left"``,
-    ``"right"``, ``None``), with a pure-Python fallback if those helpers are absent.
+    ``"right"``, ``None``), with a pure-Python fallback if those helpers are absent or
+    their signatures changed. ``chrom_names`` (the DB's canonical chromosome names) avoids
+    a ``pm.gintervals_all()`` call per batch.
 
     Caller must hold the engine lock (calls ``pm.gseq_extract``).
     """
@@ -1493,29 +1588,21 @@ def extract_window_ohe_batch(
         and hasattr(pm, "_vt_edits")
         and hasattr(pm._vt_edits, "literal")
     ):
-        chrom_names = pm.gintervals_all()["chrom"].astype(str).tolist()
+        if chrom_names is None:
+            chrom_names = pm.gintervals_all()["chrom"].astype(str).tolist()
         if chrom in chrom_names:
-            raw_df = pd.DataFrame(
-                {
-                    "chrom": [c for c, _, _, _ in chrom_ops_full],
-                    "start": [s for _, s, _, _ in chrom_ops_full],
-                    "end": [e for _, _, e, _ in chrom_ops_full],
-                    "op": ["seq"] * len(chrom_ops_full),
-                    "seq": [alt for _, _, _, alt in chrom_ops_full],
-                }
-            )
-            lit_df = pm._vt_edits.literal(raw_df, anchor=anchor, name="vplot2d")
-            chrom_idx = chrom_names.index(chrom)
-            ws_arr = np.asarray(win_starts, dtype=np.int64)
-            w = pm._model_vt.Windows(
-                chrom=np.full(len(ws_arr), chrom_idx, dtype=np.int64),
-                seq_start=ws_arr,
-                pred_start=ws_arr,
-                pred_end=ws_arr + seq_len,
-            )
-            codes, _ = pm._model_vt.edited_codes(w, chrom_names, seq_len, lit_df, None, anchor)
-            codes_c = np.clip(np.asarray(codes, dtype=np.int64), 0, 4)
-            return np.ascontiguousarray(_CODE_OHE_LUT[codes_c].transpose(0, 2, 1))
+            try:
+                return _private_edited_ohe(
+                    chrom_ops_full, chrom_names.index(chrom), chrom_names, win_starts, seq_len, anchor
+                )
+            except (TypeError, AttributeError) as exc:
+                # pymisha's private helpers changed shape: use the public-API fallback below.
+                log.warning(
+                    "pymisha private edit helpers are incompatible (%s: %s); "
+                    "using the pure-Python edit fallback.",
+                    type(exc).__name__,
+                    exc,
+                )
 
     # Pure-Python fallback (matches pymisha semantics for all anchors including None)
     chrom_ops = [(s, e, alt) for (_, s, e, alt) in chrom_ops_full]
@@ -1808,7 +1895,8 @@ def resample_2d_vplot_grid(
     else:
         px = np.floor(np.arange(span, dtype=np.float64) * (eff_pos / float(span))).astype(np.int64)
         px = np.clip(px, 0, eff_pos - 1)
-        g_x = np.zeros((grid_act.shape[0], eff_pos), dtype=np.float32)
-        np.add.at(g_x, (slice(None), px), grid_act)
+        # px is non-decreasing and hits every bin (eff_pos < span), so each bin is one run.
+        starts = np.searchsorted(px, np.arange(eff_pos))
+        g_x = np.add.reduceat(grid_act, starts, axis=1, dtype=np.float64).astype(np.float32)
 
     return W[:, active] @ g_x

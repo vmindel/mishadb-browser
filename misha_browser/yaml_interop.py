@@ -6,9 +6,11 @@ Schema reference: https://github.com/tanaylab/misha.browser
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
+import reprlib
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +58,97 @@ _R_COLOR_MAP: dict[str, str] = {
     "lightgray": "#d3d3d3",
     "darkgrey": "#a9a9a9",
     "darkgray": "#a9a9a9",
+    # CSS-only names (not in R's colors()) that hand-written configs tend to use.
+    "aqua": "#00ffff",
+    "crimson": "#dc143c",
+    "fuchsia": "#ff00ff",
+    "indigo": "#4b0082",
+    "lime": "#00ff00",
+    "silver": "#c0c0c0",
 }
+
+# The rest of R's colors() (the grey ramp is computed in r_color_to_hex) as "name:rrggbb",
+# numbered variants as "base:hex1,hex2,hex3,hex4". Entries above take precedence.
+_R_COLORS_PLAIN = """
+    aliceblue:f0f8ff antiquewhite:faebd7 aquamarine:7fffd4 azure:f0ffff beige:f5f5dc
+    bisque:ffe4c4 blanchedalmond:ffebcd blueviolet:8a2be2 burlywood:deb887 cadetblue:5f9ea0
+    chartreuse:7fff00 chocolate:d2691e cornflowerblue:6495ed cornsilk:fff8dc darkcyan:008b8b
+    darkgoldenrod:b8860b darkkhaki:bdb76b darkmagenta:8b008b darkolivegreen:556b2f
+    darkorchid:9932cc darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b
+    darkslategray:2f4f4f darkslategrey:2f4f4f darkturquoise:00ced1 darkviolet:9400d3
+    deeppink:ff1493 deepskyblue:00bfff dimgray:696969 dimgrey:696969 floralwhite:fffaf0
+    gainsboro:dcdcdc ghostwhite:f8f8ff goldenrod:daa520 greenyellow:adff2f honeydew:f0fff0
+    hotpink:ff69b4 indianred:cd5c5c ivory:fffff0 khaki:f0e68c lavender:e6e6fa
+    lavenderblush:fff0f5 lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6
+    lightcoral:f08080 lightcyan:e0ffff lightgoldenrod:eedd82 lightgoldenrodyellow:fafad2
+    lightgreen:90ee90 lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa
+    lightskyblue:87cefa lightslateblue:8470ff lightslategray:778899 lightslategrey:778899
+    lightsteelblue:b0c4de lightyellow:ffffe0 limegreen:32cd32 linen:faf0e6
+    mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db
+    mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a
+    mediumturquoise:48d1cc mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa
+    mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead navyblue:000080 oldlace:fdf5e6
+    olivedrab:6b8e23 orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98
+    paleturquoise:afeeee palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f
+    plum:dda0dd powderblue:b0e0e6 rosybrown:bc8f8f saddlebrown:8b4513 sandybrown:f4a460
+    seagreen:2e8b57 seashell:fff5ee sienna:a0522d skyblue:87ceeb slateblue:6a5acd snow:fffafa
+    springgreen:00ff7f tan:d2b48c thistle:d8bfd8 violetred:d02090 wheat:f5deb3
+    whitesmoke:f5f5f5 yellowgreen:9acd32
+"""
+_R_COLORS_NUMBERED = """
+    antiquewhite:ffefdb,eedfcc,cdc0b0,8b8378 aquamarine:7fffd4,76eec6,66cdaa,458b74
+    azure:f0ffff,e0eeee,c1cdcd,838b8b bisque:ffe4c4,eed5b7,cdb79e,8b7d6b
+    blue:0000ff,0000ee,0000cd,00008b brown:ff4040,ee3b3b,cd3333,8b2323
+    burlywood:ffd39b,eec591,cdaa7d,8b7355 cadetblue:98f5ff,8ee5ee,7ac5cd,53868b
+    chartreuse:7fff00,76ee00,66cd00,458b00 chocolate:ff7f24,ee7621,cd661d,8b4513
+    coral:ff7256,ee6a50,cd5b45,8b3e2f cornsilk:fff8dc,eee8cd,cdc8b1,8b8878
+    cyan:00ffff,00eeee,00cdcd,008b8b darkgoldenrod:ffb90f,eead0e,cd950c,8b6508
+    darkolivegreen:caff70,bcee68,a2cd5a,6e8b3d darkorange:ff7f00,ee7600,cd6600,8b4500
+    darkorchid:bf3eff,b23aee,9a32cd,68228b darkseagreen:c1ffc1,b4eeb4,9bcd9b,698b69
+    darkslategray:97ffff,8deeee,79cdcd,528b8b deeppink:ff1493,ee1289,cd1076,8b0a50
+    deepskyblue:00bfff,00b2ee,009acd,00688b dodgerblue:1e90ff,1c86ee,1874cd,104e8b
+    firebrick:ff3030,ee2c2c,cd2626,8b1a1a gold:ffd700,eec900,cdad00,8b7500
+    goldenrod:ffc125,eeb422,cd9b1d,8b6914 green:00ff00,00ee00,00cd00,008b00
+    honeydew:f0fff0,e0eee0,c1cdc1,838b83 hotpink:ff6eb4,ee6aa7,cd6090,8b3a62
+    indianred:ff6a6a,ee6363,cd5555,8b3a3a ivory:fffff0,eeeee0,cdcdc1,8b8b83
+    khaki:fff68f,eee685,cdc673,8b864e lavenderblush:fff0f5,eee0e5,cdc1c5,8b8386
+    lemonchiffon:fffacd,eee9bf,cdc9a5,8b8970 lightblue:bfefff,b2dfee,9ac0cd,68838b
+    lightcyan:e0ffff,d1eeee,b4cdcd,7a8b8b lightgoldenrod:ffec8b,eedc82,cdbe70,8b814c
+    lightpink:ffaeb9,eea2ad,cd8c95,8b5f65 lightsalmon:ffa07a,ee9572,cd8162,8b5742
+    lightskyblue:b0e2ff,a4d3ee,8db6cd,607b8b lightsteelblue:cae1ff,bcd2ee,a2b5cd,6e7b8b
+    lightyellow:ffffe0,eeeed1,cdcdb4,8b8b7a magenta:ff00ff,ee00ee,cd00cd,8b008b
+    maroon:ff34b3,ee30a7,cd2990,8b1c62 mediumorchid:e066ff,d15fee,b452cd,7a378b
+    mediumpurple:ab82ff,9f79ee,8968cd,5d478b mistyrose:ffe4e1,eed5d2,cdb7b5,8b7d7b
+    navajowhite:ffdead,eecfa1,cdb38b,8b795e olivedrab:c0ff3e,b3ee3a,9acd32,698b22
+    orange:ffa500,ee9a00,cd8500,8b5a00 orangered:ff4500,ee4000,cd3700,8b2500
+    orchid:ff83fa,ee7ae9,cd69c9,8b4789 palegreen:9aff9a,90ee90,7ccd7c,548b54
+    paleturquoise:bbffff,aeeeee,96cdcd,668b8b palevioletred:ff82ab,ee799f,cd6889,8b475d
+    peachpuff:ffdab9,eecbad,cdaf95,8b7765 pink:ffb5c5,eea9b8,cd919e,8b636c
+    plum:ffbbff,eeaeee,cd96cd,8b668b purple:9b30ff,912cee,7d26cd,551a8b
+    red:ff0000,ee0000,cd0000,8b0000 rosybrown:ffc1c1,eeb4b4,cd9b9b,8b6969
+    royalblue:4876ff,436eee,3a5fcd,27408b salmon:ff8c69,ee8262,cd7054,8b4c39
+    seagreen:54ff9f,4eee94,43cd80,2e8b57 seashell:fff5ee,eee5de,cdc5bf,8b8682
+    sienna:ff8247,ee7942,cd6839,8b4726 skyblue:87ceff,7ec0ee,6ca6cd,4a708b
+    slateblue:836fff,7a67ee,6959cd,473c8b slategray:c6e2ff,b9d3ee,9fb6cd,6c7b8b
+    snow:fffafa,eee9e9,cdc9c9,8b8989 springgreen:00ff7f,00ee76,00cd66,008b45
+    steelblue:63b8ff,5cacee,4f94cd,36648b tan:ffa54f,ee9a49,cd853f,8b5a2b
+    thistle:ffe1ff,eed2ee,cdb5cd,8b7b8b tomato:ff6347,ee5c42,cd4f39,8b3626
+    turquoise:00f5ff,00e5ee,00c5cd,00868b violetred:ff3e96,ee3a8c,cd3278,8b2252
+    wheat:ffe7ba,eed8ae,cdba96,8b7e66 yellow:ffff00,eeee00,cdcd00,8b8b00
+"""
+for _tok in _R_COLORS_PLAIN.split():
+    _name, _hex = _tok.split(":")
+    _R_COLOR_MAP.setdefault(_name, f"#{_hex}")
+for _tok in _R_COLORS_NUMBERED.split():
+    _name, _hexes = _tok.split(":")
+    for _i, _hex in enumerate(_hexes.split(","), start=1):
+        _R_COLOR_MAP[f"{_name}{_i}"] = f"#{_hex}"
+
+_NEUTRAL_COLOR = "#94a3b8"
+
+# What misha.browser's validate_vtrack() (R/config.R) assigns to a vtrack without `func`,
+# both for top-level `vtracks` and for inline panel entries. (misha's own default is "avg".)
+_DEFAULT_VTRACK_FUNC = "sum"
 
 _DEFAULT_PALETTE = [
     "#38bdf8",
@@ -88,24 +180,34 @@ _PLOT_TYPE_TO_STYLE = {
 }
 
 
-def r_color_to_hex(color: Any, fallback: str = "#38bdf8") -> str:
-    """Convert an R/ggplot color name or hex color into a browser-safe CSS hex color."""
-    if not color or not isinstance(color, str):
+def r_color_to_hex(color: Any, fallback: str = "#38bdf8", warnings: list[str] | None = None) -> str:
+    """Convert an R/ggplot color name or hex color into ``#rrggbb``.
+
+    ``<input type="color">`` accepts nothing else. A missing color gives ``fallback``;
+    an unrecognised one gives a neutral grey and is reported in ``warnings``.
+    """
+    if color is None or (isinstance(color, str) and not color.strip()):
         return fallback
-    s = color.strip()
-    if re.match(r"^#[0-9a-fA-F]{3,8}$", s):
-        return s
-    low = s.lower()
-    if low in _R_COLOR_MAP:
-        return _R_COLOR_MAP[low]
-    m = re.match(r"^gr[ae]y(\d{1,3})$", low)
-    if m:
-        pct = max(0, min(100, int(m.group(1))))
-        v = round(pct * 255 / 100)
-        return f"#{v:02x}{v:02x}{v:02x}"
-    if re.match(r"^[a-zA-Z]{3,20}$", s):
-        return low
-    return fallback
+    if isinstance(color, str):
+        s = color.strip()
+        m = re.fullmatch(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)", s)
+        if m:
+            digits = m.group(1)
+            if len(digits) == 3:
+                digits = "".join(ch * 2 for ch in digits)
+            return f"#{digits[:6]}"
+        low = s.lower()
+        if low in _R_COLOR_MAP:
+            return _R_COLOR_MAP[low]
+        m = re.fullmatch(r"gr[ae]y([0-9]{1,3})", low)
+        if m and int(m.group(1)) <= 100:
+            v = round(int(m.group(1)) * 255 / 100)
+            return f"#{v:02x}{v:02x}{v:02x}"
+    if warnings is not None:
+        msg = f"Unrecognised color {reprlib.repr(color)} — using {_NEUTRAL_COLOR}."
+        if msg not in warnings:
+            warnings.append(msg)
+    return _NEUTRAL_COLOR
 
 
 def py_expr_to_r(expr: str) -> str:
@@ -269,10 +371,62 @@ def _parse_positive_int(val: Any) -> int | None:
         return val if val >= 1 else None
     if isinstance(val, str):
         s = val.strip()
-        if s.isdigit():
-            n = int(s)
+        if s.isdecimal():
+            try:
+                n = int(s)
+            except ValueError:  # beyond Python's int-from-str digit limit
+                return None
             return n if n >= 1 else None
     return None
+
+
+def _to_int(val: Any) -> int:
+    """``int(val)`` for untrusted input; every failure is a ``ValueError``."""
+    if isinstance(val, bool):
+        raise ValueError("boolean is not an integer")
+    try:
+        if isinstance(val, str) and not val.strip().lstrip("+-").isdecimal():
+            val = float(val)  # "100.0", "1e3"
+        return int(val)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _to_float(val: Any) -> float:
+    """Finite ``float(val)`` for untrusted input; every failure is a ``ValueError``."""
+    try:
+        out = float(val)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(str(exc)) from exc
+    if not math.isfinite(out):
+        raise ValueError(f"non-finite number: {out}")
+    return out
+
+
+def _export_int(val: Any, what: str, default: int = 0) -> int:
+    if not val:
+        return default
+    try:
+        return _to_int(val)
+    except ValueError:
+        raise ValueError(f"{what} must be an integer, got {reprlib.repr(val)}.") from None
+
+
+def _export_float(val: Any, what: str) -> float:
+    try:
+        return _to_float(val)
+    except ValueError:
+        raise ValueError(f"{what} must be a finite number, got {reprlib.repr(val)}.") from None
+
+
+def _export_dict_list(session: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    items = session.get(key) or []
+    if not isinstance(items, (list, tuple)):
+        raise ValueError(f"Session '{key}' must be a list.")
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Session '{key}[{i}]' must be an object, got {type(item).__name__}.")
+    return list(items)
 
 
 def resolve_yaml_misha_root(yaml_path: str | Path, profile: str | None = None) -> str | None:
@@ -330,14 +484,18 @@ def export_misha_browser_yaml(
 ) -> str:
     """Export a mishadb-browser session dict into a tanaylab/misha.browser YAML string."""
     gene_sets = gene_sets or {}
+    if not isinstance(session, dict):
+        raise ValueError("Session must be an object.")
     locus = session.get("locus") or {}
+    if not isinstance(locus, dict):
+        raise ValueError("Session 'locus' must be an object.")
     chrom = str(locus.get("chrom") or "chr1")
-    start = int(locus.get("start") or 0)
-    end = int(locus.get("end") or 50_000)
+    start = _export_int(locus.get("start"), "locus 'start'")
+    end = _export_int(locus.get("end"), "locus 'end'", 50_000)
     span = max(1, end - start)
 
-    tracks = session.get("tracks") or []
-    user_vtracks = session.get("vtracks") or []
+    tracks = _export_dict_list(session, "tracks")
+    user_vtracks = _export_dict_list(session, "vtracks")
 
     # Collect numeric binsizes & smoothing to choose plot.iterator & extraction_mode
     numeric_bins: list[int] = []
@@ -350,7 +508,7 @@ def export_misha_browser_yaml(
                 numeric_bins.append(parsed_b)
             else:
                 any_auto = True
-            if int(t.get("smoothWindow") or 0) > 1:
+            if _export_int(t.get("smoothWindow"), "track 'smoothWindow'") > 1:
                 any_smooth = True
 
     base_iter = min(numeric_bins) if numeric_bins else 32
@@ -373,7 +531,7 @@ def export_misha_browser_yaml(
             entry["func"] = func
             params: dict[str, Any] = {"kmer": str(vt.get("kmer") or "CG")}
             if vt.get("strand") not in (None, 0):
-                params["strand"] = int(vt["strand"])
+                params["strand"] = _export_int(vt["strand"], "vtrack 'strand'")
             entry["params"] = params
         else:
             if vt.get("src"):
@@ -382,9 +540,9 @@ def export_misha_browser_yaml(
             if vt.get("params") not in (None, ""):
                 entry["params"] = vt["params"]
         if vt.get("sshift"):
-            entry["sshift"] = int(vt["sshift"])
+            entry["sshift"] = _export_int(vt["sshift"], "vtrack 'sshift'")
         if vt.get("eshift"):
-            entry["eshift"] = int(vt["eshift"])
+            entry["eshift"] = _export_int(vt["eshift"], "vtrack 'eshift'")
         yaml_vtracks.append(entry)
 
     # 2. Build panels
@@ -402,8 +560,8 @@ def export_misha_browser_yaml(
 
     used_panel_names: set[str] = {"ideogram"}
 
-    def unique_panel_name(raw: str) -> str:
-        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.strip()).strip("_") or "panel"
+    def unique_panel_name(raw: Any) -> str:
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw).strip()).strip("_") or "panel"
         cand = base
         k = 2
         while cand in used_panel_names:
@@ -414,7 +572,7 @@ def export_misha_browser_yaml(
 
     def build_transforms(t: dict[str, Any]) -> list[dict[str, Any]]:
         transforms: list[dict[str, Any]] = []
-        sw = int(t.get("smoothWindow") or 0)
+        sw = _export_int(t.get("smoothWindow"), "track 'smoothWindow'")
         if sw > 1:
             transforms.append({"type": "smooth", "window": sw})
         if t.get("logScale") or t.get("transform") == "log2":
@@ -425,19 +583,25 @@ def export_misha_browser_yaml(
 
     def build_hlines(t: dict[str, Any]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for hl in t.get("hlines") or []:
+        hlines = t.get("hlines") or []
+        if not isinstance(hlines, (list, tuple)):
+            raise ValueError("Track 'hlines' must be a list.")
+        for hl in hlines:
             if not isinstance(hl, dict):
                 continue
             item: dict[str, Any] = {}
             if hl.get("y") is not None:
                 try:
-                    item["y"] = float(hl["y"])
-                except (TypeError, ValueError):
+                    item["y"] = _to_float(hl["y"])
+                except ValueError:
                     continue
             elif hl.get("stat") in ("mean", "median", "quantile", "quantile_global"):
                 item["stat"] = str(hl["stat"])
                 if item["stat"] in ("quantile", "quantile_global"):
-                    item["q"] = float(hl.get("q", 0.95))
+                    try:
+                        item["q"] = _to_float(hl.get("q", 0.95))
+                    except ValueError:
+                        item["q"] = 0.95
             else:
                 continue
             item["color"] = str(hl.get("color") or "#94a3b8")
@@ -457,7 +621,10 @@ def export_misha_browser_yaml(
         if kind == "fragments":
             omitted_frags += 1
             continue
-        height_px = float(t.get("height") or 86)
+        try:
+            height_px = min(_to_float(t.get("height") or 86), 10_000.0)
+        except ValueError:
+            height_px = 86.0
         panel_h = round(max(0.5, min(10.0, height_px / 45.0)), 2)
 
         if kind == "genes":
@@ -493,8 +660,8 @@ def export_misha_browser_yaml(
             if not tname:
                 continue
             func = str(t.get("func") or "avg")
-            sshift = int(t.get("sshift") or 0)
-            eshift = int(t.get("eshift") or 0)
+            sshift = _export_int(t.get("sshift"), "track 'sshift'")
+            eshift = _export_int(t.get("eshift"), "track 'eshift'")
             nan_as_zero = bool(t.get("nanAsZero"))
 
             ref_name = tname
@@ -539,10 +706,10 @@ def export_misha_browser_yaml(
                 # scale_color_manual / scale_fill_manual when panel$fill is set.
                 panel["bar_width"] = max(1, round(panel_iter * 0.85))
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
-                panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
+                panel["ylim"] = [_export_float(t["yMin"], "track 'yMin'"), _export_float(t["yMax"], "track 'yMax'")]
             elif isinstance(t.get("scaleMode"), str) and t["scaleMode"].startswith("group:"):
                 panel["x_mishadb_scale_group"] = t["scaleMode"]
-            sw = int(t.get("smoothWindow") or 0)
+            sw = _export_int(t.get("smoothWindow"), "track 'smoothWindow'")
             if sw > 1:
                 panel["smooth_window"] = sw
             transforms = build_transforms(t)
@@ -591,10 +758,10 @@ def export_misha_browser_yaml(
             elif plot_type == "histogram":
                 panel["bar_width"] = max(1, round(panel_iter * 0.85))
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
-                panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
+                panel["ylim"] = [_export_float(t["yMin"], "track 'yMin'"), _export_float(t["yMax"], "track 'yMax'")]
             elif isinstance(t.get("scaleMode"), str) and t["scaleMode"].startswith("group:"):
                 panel["x_mishadb_scale_group"] = t["scaleMode"]
-            sw = int(t.get("smoothWindow") or 0)
+            sw = _export_int(t.get("smoothWindow"), "track 'smoothWindow'")
             if sw > 1:
                 panel["smooth_window"] = sw
             transforms = build_transforms(t)
@@ -606,12 +773,15 @@ def export_misha_browser_yaml(
             panels.append(panel)
 
         elif kind == "heatmap":
-            hm_tracks = [str(x).strip() for x in (t.get("tracks") or []) if str(x).strip()]
+            raw_hm_tracks = t.get("tracks") or []
+            if not isinstance(raw_hm_tracks, (list, tuple)):
+                raise ValueError(f"Session 'tracks[{idx}].tracks' must be a list.")
+            hm_tracks = [str(x).strip() for x in raw_hm_tracks if str(x).strip()]
             if not hm_tracks:
                 continue
             func = str(t.get("func") or "")
-            sshift = int(t.get("sshift") or 0)
-            eshift = int(t.get("eshift") or 0)
+            sshift = _export_int(t.get("sshift"), "track 'sshift'")
+            eshift = _export_int(t.get("eshift"), "track 'eshift'")
             nan_as_zero = bool(t.get("nanAsZero"))
 
             ref_tracks: list[str] = []
@@ -679,7 +849,7 @@ def export_misha_browser_yaml(
             if hm_grouping is not None:
                 panel["grouping"] = hm_grouping
             if t.get("scaleMode") == "fixed" and t.get("yMin") is not None and t.get("yMax") is not None:
-                panel["ylim"] = [float(t["yMin"]), float(t["yMax"])]
+                panel["ylim"] = [_export_float(t["yMin"], "track 'yMin'"), _export_float(t["yMax"], "track 'yMax'")]
             transforms = build_transforms(t)
             if transforms:
                 panel["transforms"] = transforms
@@ -742,20 +912,50 @@ def export_misha_browser_yaml(
 
 def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     """Parse a tanaylab/misha.browser YAML config into a mishadb-browser session + warnings."""
-    raw = yaml.safe_load(yaml_text)
+    try:
+        raw = yaml.safe_load(yaml_text)
+    except (AttributeError, RecursionError) as exc:  # malformed tags / absurd nesting
+        raise ValueError(f"Could not parse YAML ({type(exc).__name__}).") from exc
     if not isinstance(raw, dict):
         raise ValueError("YAML root must be a mapping/object.")
 
     warnings: list[str] = []
-    db_tracks = set(engine._track_names)
-    db_intervals = set(engine._interval_names)
+    # One consistent view of the catalog: other threads may switch the DB or mount datasets.
+    # The lock must not be held around search_genes (gene-index lock order).
+    lock = getattr(engine, "_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        db_tracks = set(engine._track_names)
+        db_intervals = set(engine._interval_names)
+        exons_set = getattr(engine, "exons_set", None)
+        chrom_sizes = dict(getattr(engine, "chrom_sizes", None) or {})
+        genome_name = engine.genome_name
+        db_path = engine.db_path
+
+    def _coerce_int(val: Any, default: int | None, ctx: str) -> int | None:
+        if val is None or val == "":
+            return default
+        try:
+            return _to_int(val)
+        except ValueError:
+            msg = f"{ctx}: invalid integer {reprlib.repr(val)} — using {default}."
+            if msg not in warnings:
+                warnings.append(msg)
+            return default
+
+    def _as_list(val: Any, ctx: str) -> list[Any]:
+        if val is None:
+            return []
+        if isinstance(val, list):
+            return val
+        warnings.append(f"Ignored {ctx}: expected a list, got {type(val).__name__}.")
+        return []
 
     # 1. Colors map (global)
     global_colors: dict[str, str] = {}
     if isinstance(raw.get("colors"), dict):
         for k, v in raw["colors"].items():
             if k != "_default":
-                global_colors[str(k)] = r_color_to_hex(v)
+                global_colors[str(k)] = r_color_to_hex(v, warnings=warnings)
 
     # 2. Plot defaults
     plot_cfg = raw.get("plot") if isinstance(raw.get("plot"), dict) else {}
@@ -764,9 +964,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     default_binsize: str | int = "auto"
     if ext_mode == "fixed" and raw_iter is not None:
         try:
-            default_binsize = max(1, int(raw_iter))
-        except (TypeError, ValueError):
-            default_binsize = "auto"
+            default_binsize = max(1, _to_int(raw_iter))
+        except ValueError:
+            warnings.append(f"Invalid plot.iterator {reprlib.repr(raw_iter)} — using auto.")
 
     # 3. Start locus (coords or gene)
     locus: dict[str, Any] | None = None
@@ -783,8 +983,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                         warnings.append(
                             f"Start coordinates ({raw_s!r}, {raw_e!r}) contained null — defaulted missing bound."
                         )
-                    s_in = 0 if raw_s is None else int(raw_s)
-                    e_in = 50_000 if raw_e is None else int(raw_e)
+                    s_in = 0 if raw_s is None else _to_int(raw_s)
+                    e_in = 50_000 if raw_e is None else _to_int(raw_e)
                     c, s, e = engine.clamp_region(resolved, s_in, e_in)
                     locus = {"chrom": c, "start": s, "end": e}
                 except (TypeError, ValueError):
@@ -797,16 +997,22 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 locus = parsed
         elif start_cfg.get("gene"):
             gene_q = str(start_cfg["gene"]).strip()
-            hits = [r for r in engine.search_genes(gene_q, limit=5) if r.get("type") == "gene"]
+            from .engine import StaleRequestError
+
+            try:
+                hits = [r for r in engine.search_genes(gene_q, limit=5) if r.get("type") == "gene"]
+            except StaleRequestError:
+                warnings.append("DB changed during import — start gene was not resolved.")
+                hits = []
             if hits:
                 g = hits[0]
                 span_bp = start_cfg.get("span_bp")
                 if span_bp:
                     try:
-                        want_span = max(1000, int(span_bp))
+                        want_span = max(1000, _to_int(span_bp))
                         half = want_span // 2
                         mid = (int(g.get("gene_start", g["start"])) + int(g.get("gene_end", g["end"]))) // 2
-                        chrom_len = engine.chrom_sizes.get(g["chrom"], mid + half)
+                        chrom_len = chrom_sizes.get(g["chrom"], mid + half)
                         s0 = mid - half
                         e0 = s0 + want_span
                         if s0 < 0:
@@ -818,6 +1024,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                         c, s, e = engine.clamp_region(g["chrom"], s0, e0)
                         locus = {"chrom": c, "start": s, "end": e}
                     except (TypeError, ValueError):
+                        warnings.append(f"Invalid start.span_bp {reprlib.repr(span_bp)} — using the gene's span.")
                         locus = {"chrom": g["chrom"], "start": g["start"], "end": g["end"]}
                 else:
                     locus = {"chrom": g["chrom"], "start": g["start"], "end": g["end"]}
@@ -834,8 +1041,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     pure_vt_exprs: set[str] = set()
     vt_transforms: dict[str, list[dict[str, Any]]] = {}
 
-    for vt in raw.get("vtracks") or []:
+    for vt in _as_list(raw.get("vtracks"), "'vtracks'"):
         if not isinstance(vt, dict) or not vt.get("name"):
+            warnings.append("Skipped a vtracks entry that is not a mapping with a 'name'.")
             continue
         vname = str(vt["name"]).strip()
         src = vt.get("src") or vt.get("track")
@@ -845,8 +1053,10 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             vt_transforms[vname] = [x for x in vt["transforms"] if isinstance(x, dict)]
 
         it_cfg = vt.get("iterator") if isinstance(vt.get("iterator"), dict) else {}
-        sshift = int(vt.get("sshift") if vt.get("sshift") is not None else (it_cfg.get("sshift") or 0))
-        eshift = int(vt.get("eshift") if vt.get("eshift") is not None else (it_cfg.get("eshift") or 0))
+        raw_ss = vt.get("sshift") if vt.get("sshift") is not None else it_cfg.get("sshift")
+        raw_es = vt.get("eshift") if vt.get("eshift") is not None else it_cfg.get("eshift")
+        sshift = _coerce_int(raw_ss, 0, f"VTrack '{vname}' sshift")
+        eshift = _coerce_int(raw_es, 0, f"VTrack '{vname}' eshift")
 
         # Pure expression vtrack (no src and no func)
         if expr and not src and not func:
@@ -873,7 +1083,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     "sshift": sshift,
                     "eshift": eshift,
                     "kmer": str(kmer).upper(),
-                    "strand": int(strand) if strand is not None else None,
+                    "strand": _coerce_int(strand, None, f"VTrack '{vname}' strand"),
                 }
                 session_vtracks.append(spec)
                 vt_defs[vname] = spec
@@ -892,7 +1102,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             warnings.append(f"VTrack '{vname}' references missing source '{src_str}' — skipped.")
             continue
 
-        vt_func = str(func or "sum")
+        vt_func = str(func or _DEFAULT_VTRACK_FUNC)
         raw_params = vt.get("params")
         if isinstance(raw_params, list) and len(raw_params) == 1:
             raw_params = raw_params[0]
@@ -900,6 +1110,13 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             warnings.append(
                 f"VTrack '{vname}': dict params are not supported for func='{vt_func}' and were dropped."
             )
+            raw_params = None
+        # The session is returned as JSON, which has no NaN/inf, dates or bytes.
+        if raw_params is not None and not all(
+            isinstance(x, (str, int)) or (isinstance(x, float) and math.isfinite(x))
+            for x in (raw_params if isinstance(raw_params, list) else [raw_params])
+        ):
+            warnings.append(f"VTrack '{vname}': unsupported params {reprlib.repr(raw_params)} were dropped.")
             raw_params = None
         spec = {
             "name": vname,
@@ -958,8 +1175,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             if not math.isfinite(h_f) or h_f <= 0:
                 warnings.append(f"Panel '{pname_ctx}': invalid height '{val}' — using default.")
                 return default
-            return h_f
-        except (TypeError, ValueError):
+            return min(h_f, 1000.0)  # callers clamp further; this keeps h * px finite
+        except (TypeError, ValueError, OverflowError):
             warnings.append(f"Panel '{pname_ctx}': invalid height '{val}' — using default.")
             return default
 
@@ -972,16 +1189,16 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             candidates.append(track_name.split(".")[-1])
         for c in candidates:
             if c in p_colors:
-                return r_color_to_hex(p_colors[c])
+                return r_color_to_hex(p_colors[c], warnings=warnings)
         if single_item and panel_cfg.get("color"):
-            return r_color_to_hex(panel_cfg["color"])
+            return r_color_to_hex(panel_cfg["color"], warnings=warnings)
         for c in candidates:
             if c in global_colors:
                 return global_colors[c]
         if panel_cfg.get("color"):
-            return r_color_to_hex(panel_cfg["color"])
+            return r_color_to_hex(panel_cfg["color"], warnings=warnings)
         if panel_cfg.get("fill"):
-            return r_color_to_hex(panel_cfg["fill"])
+            return r_color_to_hex(panel_cfg["fill"], warnings=warnings)
         return _DEFAULT_PALETTE[idx_fallback % len(_DEFAULT_PALETTE)]
 
     def parse_transforms(tlist: list[Any]) -> tuple[int, bool, bool]:
@@ -993,10 +1210,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 continue
             ttype = str(tr.get("type") or "").lower()
             if ttype == "smooth":
-                try:
-                    smooth_w = max(0, int(tr.get("window") or 10))
-                except (TypeError, ValueError):
-                    smooth_w = 10
+                smooth_w = max(0, _coerce_int(tr.get("window") or 10, 10, "Smooth transform window"))
             elif ttype in ("log2", "log10"):
                 log_scale = True
             elif ttype == "zscore":
@@ -1009,7 +1223,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             if not isinstance(hl, dict):
                 continue
             item: dict[str, Any] = {
-                "color": r_color_to_hex(hl.get("color"), "#94a3b8"),
+                "color": r_color_to_hex(hl.get("color"), "#94a3b8", warnings=warnings),
                 "linetype": str(hl.get("linetype") or "dashed"),
             }
             if hl.get("label"):
@@ -1018,16 +1232,17 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             y_val = hl.get("y") if "y" in hl else hl.get(True)
             if y_val is not None:
                 try:
-                    item["y"] = float(y_val)
+                    item["y"] = _to_float(y_val)
                     out.append(item)
-                except (TypeError, ValueError):
-                    pass
+                except ValueError:
+                    warnings.append(f"Skipped hline with invalid y {reprlib.repr(y_val)}.")
             elif hl.get("stat") in ("mean", "median", "quantile", "quantile_global"):
                 item["stat"] = str(hl["stat"])
                 if hl.get("q") is not None:
                     try:
-                        item["q"] = float(hl["q"])
-                    except (TypeError, ValueError):
+                        item["q"] = _to_float(hl["q"])
+                    except ValueError:
+                        warnings.append(f"Invalid hline q {reprlib.repr(hl['q'])} — using 0.95.")
                         item["q"] = 0.95
                 out.append(item)
         return out
@@ -1040,8 +1255,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     group_letters = ["A", "B", "C"]
     group_cursor = 0
 
-    for panel in raw.get("panels") or []:
+    for panel in _as_list(raw.get("panels"), "'panels'"):
         if not isinstance(panel, dict):
+            warnings.append("Skipped a panels entry that is not a mapping.")
             continue
         ptype = str(panel.get("type") or "data").lower()
         pname = str(panel.get("name") or "panel")
@@ -1050,14 +1266,14 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             continue  # always displayed in fixed top stack
 
         if ptype == "annotation":
-            if engine.exons_set:
+            if exons_set:
                 out_tracks.append(
                     {
                         "kind": "genes",
                         "label": "Gene Models",
                         "height": max(64, min(140, round(_parse_height(panel.get("height"), 1.0, pname) * 76))),
                         "collapseIsoforms": True,
-                        "color": r_color_to_hex(panel.get("color"), "#60a5fa"),
+                        "color": r_color_to_hex(panel.get("color"), "#60a5fa", warnings=warnings),
                     }
                 )
             else:
@@ -1073,7 +1289,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                         "intervalName": iv_name,
                         "label": pname or iv_name,
                         "height": max(44, min(120, round(_parse_height(panel.get("height"), 1.0, pname) * 54))),
-                        "color": r_color_to_hex(panel.get("color"), _DEFAULT_PALETTE[color_idx % len(_DEFAULT_PALETTE)]),
+                        "color": r_color_to_hex(
+                            panel.get("color"), _DEFAULT_PALETTE[color_idx % len(_DEFAULT_PALETTE)], warnings=warnings
+                        ),
                     }
                 )
                 color_idx += 1
@@ -1088,14 +1306,17 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         raw_panel_tracks = panel.get("tracks") or []
         if isinstance(raw_panel_tracks, str):
             raw_panel_tracks = [raw_panel_tracks]
+        raw_panel_tracks = _as_list(raw_panel_tracks, f"Panel '{pname}' tracks")
 
-        panel_smooth, panel_log, panel_z = parse_transforms(panel.get("transforms") or [])
+        panel_smooth, panel_log, panel_z = parse_transforms(
+            _as_list(panel.get("transforms"), f"Panel '{pname}' transforms")
+        )
         if panel_smooth == 0 and panel.get("smooth_window") is not None:
             try:
-                sw_val = int(panel["smooth_window"])
+                sw_val = _to_int(panel["smooth_window"])
                 if sw_val > 1:
                     panel_smooth = sw_val
-            except (TypeError, ValueError):
+            except ValueError:
                 warnings.append(f"Panel '{pname}': invalid smooth_window '{panel.get('smooth_window')}' — ignored.")
         panel_binsize: str | int = default_binsize
         if panel.get("iterator") is not None:
@@ -1104,7 +1325,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 panel_binsize = p_iter
             else:
                 warnings.append(f"Panel '{pname}': invalid iterator '{panel.get('iterator')}' — using default.")
-        panel_hlines = parse_hlines(panel.get("hlines") or [])
+        panel_hlines = parse_hlines(_as_list(panel.get("hlines"), f"Panel '{pname}' hlines"))
         style = _PLOT_TYPE_TO_STYLE.get(str(panel.get("plot_type") or "line").lower(), "line")
         ylim = panel.get("ylim")
         has_ylim = False
@@ -1120,7 +1341,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                         has_ylim = True
                     else:
                         warnings.append(f"Panel '{pname}': non-finite ylim {ylim!r} — using auto scale.")
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     warnings.append(f"Panel '{pname}': invalid ylim {ylim!r} — using auto scale.")
             else:
                 warnings.append(f"Panel '{pname}': partial ylim {ylim!r} with null bound — using auto scale.")
@@ -1138,8 +1359,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             ]
             if valid_hm:
                 hm_func = str(panel.get("x_mishadb_hm_func") or "auto")
-                hm_sshift = int(panel.get("x_mishadb_hm_sshift") or 0)
-                hm_eshift = int(panel.get("x_mishadb_hm_eshift") or 0)
+                hm_sshift = _coerce_int(panel.get("x_mishadb_hm_sshift"), 0, f"Panel '{pname}' heatmap sshift")
+                hm_eshift = _coerce_int(panel.get("x_mishadb_hm_eshift"), 0, f"Panel '{pname}' heatmap eshift")
                 hm_nan_zero = bool(panel.get("x_mishadb_hm_nan_as_zero", False))
                 hm_iter_raw = panel.get("x_mishadb_hm_iterator")
                 hm_binsize = _parse_positive_int(hm_iter_raw) if hm_iter_raw is not None else panel_binsize
@@ -1207,9 +1428,9 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                                 "mode": "track",
                                 "name": src_s,
                                 "label": str(entry.get("name") or src_s),
-                                "func": str(entry.get("func") or "avg"),
-                                "sshift": int(entry.get("sshift") or 0),
-                                "eshift": int(entry.get("eshift") or 0),
+                                "func": str(entry.get("func") or _DEFAULT_VTRACK_FUNC),
+                                "sshift": _coerce_int(entry.get("sshift"), 0, f"Inline track '{src_s}' sshift"),
+                                "eshift": _coerce_int(entry.get("eshift"), 0, f"Inline track '{src_s}' eshift"),
                             }
                         )
                     else:
@@ -1339,15 +1560,17 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         if orphan_hm:
             session_vtracks = [vt for vt in session_vtracks if vt["name"] not in orphan_hm]
 
-    if raw.get("vlines"):
+    vlines = raw.get("vlines")
+    if vlines:
+        n_vlines = len(vlines) if isinstance(vlines, (list, dict)) else 1
         warnings.append(
-            f"Note: {len(raw['vlines'])} vlines layer(s) in YAML are not yet rendered as vertical overlays."
+            f"Note: {n_vlines} vlines layer(s) in YAML are not yet rendered as vertical overlays."
         )
 
     session = {
         "version": 1,
-        "genome": engine.genome_name,
-        "db_path": engine.db_path,
+        "genome": genome_name,
+        "db_path": db_path,
         "locus": locus,
         "tracks": out_tracks,
         "vtracks": session_vtracks,

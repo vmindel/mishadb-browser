@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 import math
 import multiprocessing as mp
+import os
 import re
 import threading
 from collections import OrderedDict
-from concurrent.futures import CancelledError, ProcessPoolExecutor
+from concurrent.futures import CancelledError, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -82,6 +85,11 @@ from .pssm import (
 )
 
 
+log = logging.getLogger(__name__)
+
+# Wall-clock limit for one genome-wide job in the worker process.
+DEFAULT_HEAVY_QUERY_TIMEOUT = 300.0
+
 MAX_BINS_PER_TRACK = 25_000
 MAX_HEATMAP_TRACKS = 200
 MAX_HEATMAP_BINS = 2_000
@@ -116,12 +124,18 @@ MAX_PSSM_HITS_RETURNED = 1_500
 INTERVAL_CACHE_LIMIT = 24
 INTERVAL_COLOR_CATEGORIES = 40  # max distinct text values for a column to be offered as a colour category
 INTERVAL_COLOR_INT_CATEGORIES = 12  # integer columns with at most this many distinct values are categories
+INTERVAL_DESCRIBE_MAX_ROWS = 200_000  # rows used to describe an interval set's columns
+INTERVAL_DESCRIBE_MAX_SHARDS = 64  # leading chromosomes read from a big (directory) interval set
+# Above this many tracks, catalog load reads track headers instead of calling gtrack_info on each.
+LARGE_DB_TRACK_LIMIT = 500
+TRACK_HEADER_THREADS = 16
 GENE_CACHE_LIMIT = 12
 VIEW_CLIENT_LIMIT = 256
 # Exons of one transcript name further apart than this are treated as separate loci.
 MAX_TRANSCRIPT_EXON_GAP = 5_000_000
 
 _UNSET = object()
+_COMPLEMENT = str.maketrans("ACGT", "TGCA")
 
 _GENE_SYMBOL_COLS = ("geneName", "geneSymbol", "gene_name", "symbol", "gene", "gene_id")
 _TX_ID_COLS = ("name", "kgID", "transcript", "txName", "transcript_id", "id")
@@ -160,25 +174,204 @@ VALID_FUNCS = {
 SIGNAL_FUNCS = {"avg", "max", "min", "sum", "stdev", "lse", "area", "weighted.sum"}
 
 
-def _natural_chrom_key(chrom: str) -> tuple[int, int, str]:
-    """Sort main chromosomes first (chr1..chr22, chrX, chrY, chrM), then alt/random."""
-    is_alt = any(tok in chrom.lower() for tok in ("_", "random", "un", "alt", "fix"))
-    group = 1 if is_alt else 0
-    m = re.match(r"^(?:chr)?(\d+)$", chrom, re.IGNORECASE)
-    if m:
-        return (group, int(m.group(1)), chrom)
+_ROMAN_CHROM_RE = re.compile(r"^(?=[IVX])X{0,3}(?:IX|IV|V?I{0,3})$")
+_ROMAN_DIGITS = {"I": 1, "V": 5, "X": 10}
+_MITO_CHROM_NAMES = ("m", "mt", "mito", "mtdna")
+
+
+def _chrom_suffix(chrom: str) -> str:
+    return chrom[3:] if chrom[:3].lower() == "chr" else chrom
+
+
+def _is_alt_chrom(chrom: str) -> bool:
+    """Alt / random / unplaced contigs: ``chrUn...``, or a ``_random`` / ``_alt`` / ``_fix`` style name."""
     lower = chrom.lower()
-    if lower in ("chrx", "x"):
-        return (group, 1000, chrom)
-    if lower in ("chry", "y"):
-        return (group, 1001, chrom)
-    if lower in ("chrm", "chrmt", "m", "mt"):
-        return (group, 1002, chrom)
-    return (group + 2, 0, chrom)
+    return "_" in lower or "random" in lower or re.match(r"^(?:chrun|un(?![a-z]))", lower) is not None
+
+
+def _roman_value(numeral: str) -> int:
+    values = [_ROMAN_DIGITS[c] for c in numeral]
+    return sum(-v if v < nxt else v for v, nxt in zip(values, values[1:] + [0]))
+
+
+def _make_chrom_sort_key(names: list[str]) -> Callable[[str], tuple[int, int, str, str]]:
+    """Sort key for one genome's chromosome names: main (numbered, arms, X, Y, M), other, alt.
+
+    Whether ``I``/``V``/``X`` are Roman numerals depends on the whole set: ``chrX`` is
+    chromosome 10 in yeast (which has ``chrIX``/``chrXI``) but a sex chromosome in
+    C. elegans (``chrI``..``chrV``) and in human / mouse.
+    """
+    suffixes = {_chrom_suffix(n) for n in names if not _is_alt_chrom(n)}
+    roman = (
+        not any(re.match(r"^\d+[LR]?$", s) for s in suffixes)
+        and sum(1 for s in suffixes if "I" in s and _ROMAN_CHROM_RE.match(s)) >= 2
+    )
+    x_is_ten = "IX" in suffixes or "XI" in suffixes
+
+    def key(chrom: str) -> tuple[int, int, str, str]:
+        if _is_alt_chrom(chrom):
+            return (3, 0, "", chrom)
+        suffix = _chrom_suffix(chrom)
+        m = re.match(r"^(\d+)([LR]?)$", suffix)
+        if m:
+            return (0, int(m.group(1)), m.group(2), chrom)
+        if roman and _ROMAN_CHROM_RE.match(suffix) and (suffix != "X" or x_is_ten):
+            return (0, _roman_value(suffix), "", chrom)
+        lower = suffix.lower()
+        if lower == "x":
+            return (0, 1000, "", chrom)
+        if lower == "y":
+            return (0, 1001, "", chrom)
+        if lower in _MITO_CHROM_NAMES:
+            return (0, 1002, "", chrom)
+        return (2, 0, "", chrom)
+
+    return key
+
+
+_TRACK_HEADER_SIGNATURES: dict[int, tuple[str, int]] = {
+    -1: ("sparse", 1),
+    -8: ("array", 1),
+    -9: ("rectangles", 2),
+    -10: ("points", 2),
+}
+
+
+def _sniff_track_dir(path: str) -> tuple[str, int, int | None] | None:
+    """(type, dimensions, bin_size) from a track directory's header bytes; None if unrecognised.
+
+    Indexed tracks keep the type in ``track.idx``; per-chromosome tracks start every data
+    file with an int32 signature (positive = dense bin size).
+    """
+
+    def read(name: str, size: int) -> bytes:
+        with open(os.path.join(path, name), "rb") as fh:
+            return fh.read(size)
+
+    def from_signature(data: bytes) -> tuple[str, int, int | None] | None:
+        if len(data) < 4:
+            return None
+        sig = int.from_bytes(data[:4], "little", signed=True)
+        if sig > 0:
+            return ("dense", 1, sig)
+        known = _TRACK_HEADER_SIGNATURES.get(sig)
+        return (*known, None) if known else None
+
+    try:
+        idx = read("track.idx", 16)
+    except FileNotFoundError:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or not entry.is_file():
+                    continue
+                data = read(entry.name, 4)
+                if len(data) == 4:
+                    return from_signature(data)
+        return None
+    if len(idx) < 16:
+        return None
+    kind = int.from_bytes(idx[12:16], "little")
+    if idx[:8] == b"MISHT2D\x00":
+        return ("points" if kind == 1 else "rectangles", 2, None)
+    if idx[:8] != b"MISHATDX":
+        return None
+    if kind == 1:
+        return ("sparse", 1, None)
+    if kind == 2:
+        return ("array", 1, None)
+    if kind == 0:
+        found = from_signature(read("track.dat", 4))
+        return found if found and found[0] == "dense" else None
+    return None
+
+
+def _read_track_attributes_file(path: str) -> dict[str, str]:
+    """Track attributes straight from the track directory (same files pymisha reads)."""
+    try:
+        with open(os.path.join(path, ".attributes"), "rb") as fh:
+            parts = [p.decode("utf-8", errors="replace") for p in fh.read().split(b"\x00") if p]
+        return dict(zip(parts[::2], parts[1::2]))
+    except FileNotFoundError:
+        pass
+    try:
+        with open(os.path.join(path, ".attributes.yaml"), encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+    except FileNotFoundError:
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if v is not None}
+
+
+def _read_track_header_info(item: tuple[str, str]) -> dict[str, Any] | None:
+    """Catalog entry for (name, directory) using file I/O only, so it is safe in a thread."""
+    track, path = item
+    try:
+        found = _sniff_track_dir(path)
+        if found is None:
+            return None
+        attrs = _read_track_attributes_file(path)
+    except Exception:
+        return None
+    return {
+        "name": track,
+        "type": found[0],
+        "dimensions": found[1],
+        "bin_size": found[2],
+        "description": attrs.get("description", ""),
+        "attributes": attrs,
+    }
+
+
+def _sample_interval_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Deterministic row subsample used to describe the columns of big interval sets."""
+    if len(df) <= INTERVAL_DESCRIBE_MAX_ROWS:
+        return df
+    picked = np.random.default_rng(0).choice(len(df), INTERVAL_DESCRIBE_MAX_ROWS, replace=False)
+    return df.iloc[np.sort(picked)]
 
 
 # Placeholder / predicted gene symbols across common genomes (mouse Gm123, human LOC123, RIKEN clones...).
 _PREDICTED_GENE_RE = re.compile(r"^(Gm\d+|LOC\d+|LINC\d+|ENS[A-Z]*G\d+)$|Rik$|^\d")
+
+
+class HeavyQueryTimeout(RuntimeError):
+    """A genome-wide job exceeded the time limit, or the worker stayed busy for that long."""
+
+
+class _EditSig(NamedTuple):
+    """Identity of a sequence edit as far as cached predictions are concerned."""
+
+    edit_id: str
+    anchor: str | None
+    ops: tuple[Any, ...]
+
+
+class _VPlotKey(NamedTuple):
+    alias: str
+    runner_uid: int | None
+    runner_cache_key: Any
+    cond: int
+    rc_average: bool
+    bias_free: bool
+    scale: str
+    chrom: str
+    edit_sig: _EditSig | None
+    tile_start: int
+
+
+class _HicKey(NamedTuple):
+    alias: str
+    runner_uid: int
+    chrom: str
+    win_start: int
+    window: int
+    head: str
+    rc_average: bool
+    edit_sig: _EditSig | None
+
+
+def _is_resource_error(exc: BaseException) -> bool:
+    """True for memory exhaustion, which retrying the same model expressions would just repeat."""
+    return isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
 
 
 class StaleRequestError(Exception):
@@ -297,14 +490,20 @@ class MishaEngine:
         initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
         allow_runtime_db_switch: bool = True,
         db_root: str | Path | None = None,
+        heavy_query_timeout: float | None = DEFAULT_HEAVY_QUERY_TIMEOUT,
     ):
         self.db_path = str(Path(db_path).expanduser().resolve())
         self.datasets = [str(Path(d).expanduser().resolve()) for d in (datasets or [])]
         self._lock = threading.RLock()
+        # Serialises everything that runs or reconfigures a model (one lock for all models:
+        # they share the GPU, and channel/condition views share one nn.Module).
+        # Lock order: _infer_lock before _lock. Never wait for _infer_lock while holding _lock.
+        self._infer_lock = threading.RLock()
 
         # Guards the OrderedDict caches, which are touched outside self._lock.
         self._cache_lock = threading.Lock()
         self._iv_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._iv_columns_cache: dict[str, list[dict[str, Any]]] = {}  # per set, not per chrom
         self._gene_chrom_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cytoband_cache: dict[str, list[dict[str, Any]]] = {}
         self._gene_index: list[dict[str, Any]] | None = None
@@ -329,10 +528,10 @@ class MishaEngine:
         self._seq_edits: dict[str, dict[str, Any]] = {}
         self._edit_seq_counter = 0
         self._runner_seq = 0
-        self._vplot_2d_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray | None]] = OrderedDict()
+        self._vplot_2d_cache: OrderedDict[_VPlotKey, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = OrderedDict()
         self._vplot_2d_cache_bytes = 0
         self._vplot_2d_cache_max_bytes = 128 * 1024 * 1024
-        self._hic_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+        self._hic_cache: OrderedDict[_HicKey, np.ndarray] = OrderedDict()
         self._hic_cache_bytes = 0
         self._hic_cache_max_bytes = 128 * 1024 * 1024
 
@@ -367,6 +566,12 @@ class MishaEngine:
         self._pool: ProcessPoolExecutor | None = None
         self._closing = False
         self._pool_lock = threading.Lock()
+        # One job per worker at a time, so the timeout measures a job and not the queue.
+        # Replaced together with the pool.
+        self._heavy_gate = threading.Lock()
+        self.heavy_query_timeout = (
+            float(heavy_query_timeout) if heavy_query_timeout and heavy_query_timeout > 0 else None
+        )
 
         with self._lock:
             pm.CONFIG["multitasking"] = False
@@ -422,7 +627,8 @@ class MishaEngine:
                     except Exception:
                         cname = raw_c
                     chrom_records.append({"chrom": cname, "size": size})
-        chrom_records.sort(key=lambda r: _natural_chrom_key(r["chrom"]))
+        sort_key = _make_chrom_sort_key([r["chrom"] for r in chrom_records])
+        chrom_records.sort(key=lambda r: sort_key(r["chrom"]))
         self.chromosomes: list[dict[str, Any]] = chrom_records
         self.chrom_sizes: dict[str, int] = {r["chrom"]: r["size"] for r in chrom_records}
 
@@ -444,9 +650,14 @@ class MishaEngine:
         self._track_names: list[str] = sorted(pm.gtrack_ls() or [])
         self._interval_names: list[str] = sorted(pm.gintervals_ls() or [])
         self._track_info_cache: dict[str, dict[str, Any]] = {}
-        if len(self._track_names) <= 500:
+        # Partial records (no size/format) for large DBs, kept apart so that
+        # _get_track_info_locked still returns full info.
+        self._track_header_cache: dict[str, dict[str, Any]] = {}
+        if len(self._track_names) <= LARGE_DB_TRACK_LIMIT:
             for t in self._track_names:
                 self._get_track_info_locked(t)
+        else:
+            self._track_header_cache = self._read_track_headers_locked(self._track_names)
 
         self.cytoband_set = self._find_interval_set(["cytoband", "intervs.global.cytoband"])
         self.exons_set = self._find_interval_set(
@@ -558,49 +769,82 @@ class MishaEngine:
             pass
 
     def _run_heavy(self, fn, *args: Any, ctx: dict[str, Any] | None = None) -> Any:
-        """Run a worker function in the worker process; fall back in-process only on pool start/submit failure."""
+        """Run a worker function in the worker process; fall back in-process only on pool start/submit failure.
+
+        A job that exceeds ``heavy_query_timeout`` raises HeavyQueryTimeout and its worker
+        process is killed, so later jobs get a fresh one. A second worker is deliberately not
+        used: it would hold another copy of the pymisha state and memory, and killing one
+        stuck process of a shared ProcessPoolExecutor breaks the whole pool.
+        """
         if ctx is None:
             ctx = self._worker_ctx()
+        timeout = self.heavy_query_timeout
         broken_crashes = 0
-        for _attempt in range(2):  # a crashed worker gets replaced once
+        failures = 0  # a crashed worker gets replaced once
+        unavailable: Exception | None = None
+        while failures < 2:
             with self._lock:
                 if ctx["catalog_version"] != self._catalog_version:
                     raise StaleRequestError("Heavy query superseded by DB/dataset reload")
-            pool: ProcessPoolExecutor | None = None
-            # Starting / submitting to the pool: any failure here means the worker is
-            # unusable (e.g. PermissionError where semaphores are disabled, or
-            # "cannot schedule new futures after shutdown").
+            gate = self._heavy_gate
+            if not gate.acquire(timeout=-1 if timeout is None else timeout):
+                raise HeavyQueryTimeout(
+                    f"The heavy-query worker was still busy after {timeout:g} s; try again later."
+                )
             try:
-                pool = self._get_pool()
-                future = pool.submit(fn, ctx, *args)
-            except (OSError, RuntimeError):
-                if pool is not None:
+                if gate is not self._heavy_gate:
+                    continue  # the pool was replaced while we waited
+                pool: ProcessPoolExecutor | None = None
+                # Starting / submitting to the pool: any failure here means the worker is
+                # unusable (e.g. PermissionError where semaphores are disabled, or
+                # "cannot schedule new futures after shutdown").
+                try:
+                    pool = self._get_pool()
+                    future = pool.submit(fn, ctx, *args)
+                    # Taken now because shutdown() drops the pool's process table.
+                    procs = list((getattr(pool, "_processes", None) or {}).values())
+                except (OSError, RuntimeError) as exc:
+                    unavailable = exc
+                    failures += 1
+                    if pool is not None:
+                        self._discard_pool(expected=pool)
+                    with self._pool_lock:
+                        if self._closing:
+                            raise RuntimeError("Engine is shutting down")
+                    continue
+                # Waiting for the result: only BrokenProcessPool means the worker died.
+                # CancelledError means a DB/dataset reload replaced this pool mid-flight.
+                # Anything else (OSError, RuntimeError, ValueError...) was raised by the job
+                # itself and must propagate unchanged rather than being retried.
+                try:
+                    try:
+                        res = future.result(timeout=timeout)
+                    except FuturesTimeoutError as exc:
+                        if not future.done():
+                            self._kill_pool(pool, procs)
+                            raise HeavyQueryTimeout(
+                                f"Heavy query exceeded the {timeout:g} s time limit and was stopped. "
+                                "Restrict it to one chromosome or use a coarser iterator."
+                            ) from exc
+                        res = future.result()  # finished just now, or the job raised TimeoutError
+                except CancelledError as exc:
+                    raise StaleRequestError("Heavy query cancelled by DB/dataset reload") from exc
+                except BrokenProcessPool as exc:
+                    broken_crashes += 1
+                    failures += 1
                     self._discard_pool(expected=pool)
-                with self._pool_lock:
-                    if self._closing:
-                        raise RuntimeError("Engine is shutting down")
-                continue
-            # Waiting for the result: only BrokenProcessPool means the worker died.
-            # CancelledError means a DB/dataset reload replaced this pool mid-flight.
-            # Anything else (OSError, RuntimeError, ValueError...) was raised by the job
-            # itself and must propagate unchanged rather than being retried.
-            try:
-                res = future.result()
-            except CancelledError as exc:
-                raise StaleRequestError("Heavy query cancelled by DB/dataset reload") from exc
-            except BrokenProcessPool as exc:
-                broken_crashes += 1
-                self._discard_pool(expected=pool)
-                if broken_crashes >= 2:
-                    raise RuntimeError(
-                        "Worker process crashed (possibly out of memory); "
-                        "try narrowing the region or using a coarser iterator."
-                    ) from exc
-                continue
-            with self._lock:
-                if ctx["catalog_version"] != self._catalog_version:
-                    raise StaleRequestError("Heavy query superseded by DB/dataset reload")
-            return res
+                    if broken_crashes >= 2:
+                        raise RuntimeError(
+                            "Worker process crashed (possibly out of memory); "
+                            "try narrowing the region or using a coarser iterator."
+                        ) from exc
+                    continue
+                with self._lock:
+                    if ctx["catalog_version"] != self._catalog_version:
+                        raise StaleRequestError("Heavy query superseded by DB/dataset reload")
+                return res
+            finally:
+                gate.release()
         # Do NOT run a crashing (e.g. OOM) query in-process under self._lock.
         if broken_crashes > 0:
             raise RuntimeError(
@@ -609,16 +853,34 @@ class MishaEngine:
             )
         # Fallback: run in-process under self._lock with ctx=None so we reuse the main
         # process's existing gsetroot and vtracks instead of calling gsetroot again.
+        log.warning(
+            "Heavy-query worker unavailable (%s: %s); running %s in-process under the engine lock. "
+            "Other requests are blocked until it finishes and no time limit applies.",
+            type(unavailable).__name__,
+            unavailable,
+            getattr(fn, "__name__", "job"),
+        )
         with self._lock:
             if ctx["catalog_version"] != self._catalog_version:
                 raise StaleRequestError("Heavy query superseded by DB/dataset reload")
             return fn(None, *args)
+
+    def _kill_pool(self, pool: ProcessPoolExecutor, procs: list[Any]) -> None:
+        """Kill the worker process(es) of a stuck job and drop the pool."""
+        for proc in procs:
+            try:
+                proc.kill()
+                proc.join(timeout=5)
+            except Exception:
+                log.warning("Could not kill stuck heavy-query worker", exc_info=True)
+        self._discard_pool(expected=pool)
 
     def _discard_pool(self, expected: ProcessPoolExecutor | None = None) -> None:
         with self._pool_lock:
             if expected is not None and self._pool is not expected:
                 return
             pool, self._pool = self._pool, None
+            self._heavy_gate = threading.Lock()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -646,6 +908,18 @@ class MishaEngine:
             if c in iv_set:
                 return c
         return None
+
+    def _read_track_headers_locked(self, tracks: list[str]) -> dict[str, dict[str, Any]]:
+        """Classify many tracks cheaply; unrecognised ones are left out (listed as 'unknown')."""
+        dirs: list[tuple[str, str]] = []
+        for t in tracks:
+            try:
+                dirs.append((t, str(pm.gtrack_path(t))))
+            except Exception:
+                continue
+        # Threads only do file I/O (latency-bound on network filesystems); no pymisha calls.
+        with ThreadPoolExecutor(max_workers=TRACK_HEADER_THREADS) as pool:
+            return {info["name"]: info for info in pool.map(_read_track_header_info, dirs) if info}
 
     def _get_track_info_locked(self, track: str) -> dict[str, Any]:
         cached = self._track_info_cache.get(track)
@@ -797,6 +1071,7 @@ class MishaEngine:
             "_chrom_aliases": self._chrom_aliases,
             "_track_names": self._track_names,
             "_track_info_cache": self._track_info_cache,
+            "_track_header_cache": self._track_header_cache,
             "_interval_names": self._interval_names,
             "exons_set": self.exons_set,
             "tss_set": self.tss_set,
@@ -813,6 +1088,7 @@ class MishaEngine:
         self._chrom_aliases = snap["_chrom_aliases"]
         self._track_names = snap["_track_names"]
         self._track_info_cache = snap["_track_info_cache"]
+        self._track_header_cache = snap["_track_header_cache"]
         self._interval_names = snap["_interval_names"]
         self.exons_set = snap["exons_set"]
         self.tss_set = snap["tss_set"]
@@ -824,6 +1100,7 @@ class MishaEngine:
     def _clear_catalog_caches(self) -> None:
         with self._cache_lock:
             self._iv_cache.clear()
+            self._iv_columns_cache.clear()
             self._gene_chrom_cache.clear()
             self._cytoband_cache.clear()
 
@@ -832,6 +1109,7 @@ class MishaEngine:
         with self._cache_lock:
             self._catalog_version += 1
             self._iv_cache.clear()
+            self._iv_columns_cache.clear()
             self._gene_chrom_cache.clear()
             self._cytoband_cache.clear()
 
@@ -1141,6 +1419,8 @@ class MishaEngine:
                     try:
                         self._load_catalog_locked()
                         catalog_ok = True
+                        # Same DB, caches may stay warm: keep the label already resolved for it.
+                        self.gene_label_col = prev_snap["gene_label_col"]
                     except Exception:
                         self._restore_catalog_snapshot_locked(prev_snap)
                     if restored_datasets != prev_datasets:
@@ -1211,10 +1491,12 @@ class MishaEngine:
 
     def get_metadata(self) -> dict[str, Any]:
         with self._lock:
+            # First: picking the default locus loads genes, which resolves gene_label_col.
+            default_locus = self._suggest_default_locus()
             tracks = []
             tracks_2d = []
             for t in self._track_names:
-                info = self._track_info_cache.get(t)
+                info = self._track_info_cache.get(t) or self._track_header_cache.get(t)
                 if info is not None:
                     if info["dimensions"] == 2:
                         tracks_2d.append(
@@ -1272,7 +1554,7 @@ class MishaEngine:
                 "fragments": self.list_fragment_stores(),
                 "fragment_caps": self.get_fragment_capabilities(),
                 "pssms": [serialize_pssm(p) for p in self._pssms.values()],
-                "default_locus": self._suggest_default_locus(),
+                "default_locus": default_locus,
             }
 
     def _suggest_default_locus(self) -> dict[str, Any]:
@@ -1446,6 +1728,11 @@ class MishaEngine:
         with self._lock:
             return [serialize_sequence_edit(e) for e in self._seq_edits.values()]
 
+    def _drop_model_caches_locked(self, alias: str | None = None) -> None:
+        """Forget every cached prediction of one model alias (or of all of them)."""
+        self._clear_vplot_2d_cache_locked(alias)
+        self._clear_hic_cache_locked(alias)
+
     def _clear_alias_vtracks_locked(self, alias: str) -> None:
         for vt_name in [k for k, v in self._model_vtracks.items() if v.get("model_alias") == alias]:
             try:
@@ -1484,7 +1771,7 @@ class MishaEngine:
             replaced = rec["alias"] in self._models
             self._clear_alias_vtracks_locked(rec["alias"])
             if replaced:
-                self._clear_vplot_2d_cache_locked(rec["alias"])
+                self._drop_model_caches_locked(rec["alias"])
                 _clear_gvtrack_cache_safe()
             rec["_runner_uid"] = self._next_runner_uid_locked()
             self._models[rec["alias"]] = rec
@@ -1745,8 +2032,7 @@ class MishaEngine:
                 replaced = rec["alias"] in self._models
                 self._clear_alias_vtracks_locked(rec["alias"])
                 if replaced:
-                    self._clear_vplot_2d_cache_locked(rec["alias"])
-                    self._clear_hic_cache_locked(rec["alias"])
+                    self._drop_model_caches_locked(rec["alias"])
                     _clear_gvtrack_cache_safe()
                 rec["_runner_uid"] = self._next_runner_uid_locked()
                 self._models[rec["alias"]] = rec
@@ -1827,7 +2113,7 @@ class MishaEngine:
         max_windows: int | None = None,
     ) -> dict[str, Any]:
         """Update inference settings on a loaded model without reloading weights from disk."""
-        with self._lock:
+        with self._infer_lock, self._lock:
             rec = self._models.get(alias)
             if rec is None:
                 raise ValueError(f"Model not found: {alias}")
@@ -2027,8 +2313,9 @@ class MishaEngine:
 
             if rc_changed or runner_changed:
                 _clear_gvtrack_cache_safe()
-            self._clear_vplot_2d_cache_locked(alias)
-            self._clear_hic_cache_locked(alias)
+            # Settings changed: inference already planned with the old ones must be discarded.
+            rec["_runner_uid"] = self._next_runner_uid_locked()
+            self._drop_model_caches_locked(alias)
             return serialize_model_record(rec, self._model_vtracks, self.max_model_windows)
 
     def unload_model(self, alias: str) -> bool:
@@ -2037,8 +2324,7 @@ class MishaEngine:
             if rec is None:
                 return False
             self._clear_alias_vtracks_locked(alias)
-            self._clear_vplot_2d_cache_locked(alias)
-            self._clear_hic_cache_locked(alias)
+            self._drop_model_caches_locked(alias)
             _clear_gvtrack_cache_safe()
         del rec
         gc.collect()
@@ -2054,11 +2340,10 @@ class MishaEngine:
         return True
 
     def clear_model_cache(self, reset_stats: bool = False) -> dict[str, Any]:
-        with self._lock:
+        with self._infer_lock, self._lock:
             if hasattr(pm, "gvtrack_cache_clear"):
                 pm.gvtrack_cache_clear()
-            self._clear_vplot_2d_cache_locked(None)
-            self._clear_hic_cache_locked(None)
+            self._drop_model_caches_locked(None)
             for rec in self._models.values():
                 if hasattr(rec["runner"], "clear_embedding_cache"):
                     rec["runner"].clear_embedding_cache()
@@ -2071,7 +2356,7 @@ class MishaEngine:
             self._vplot_2d_cache.clear()
             self._vplot_2d_cache_bytes = 0
             return
-        for k in [key for key in self._vplot_2d_cache if key[0] == alias]:
+        for k in [key for key in self._vplot_2d_cache if key.alias == alias]:
             L, R, M = self._vplot_2d_cache.pop(k)
             self._vplot_2d_cache_bytes -= L.nbytes + R.nbytes + (M.nbytes if M is not None else 0)
         self._vplot_2d_cache_bytes = max(0, self._vplot_2d_cache_bytes)
@@ -2080,7 +2365,7 @@ class MishaEngine:
         for k in [
             key
             for key in self._vplot_2d_cache
-            if len(key) >= 9 and isinstance(key[8], tuple) and key[8][0] == edit_id
+            if key.edit_sig is not None and key.edit_sig.edit_id == edit_id
         ]:
             L, R, M = self._vplot_2d_cache.pop(k)
             self._vplot_2d_cache_bytes -= L.nbytes + R.nbytes + (M.nbytes if M is not None else 0)
@@ -2091,7 +2376,7 @@ class MishaEngine:
             self._hic_cache.clear()
             self._hic_cache_bytes = 0
             return
-        for k in [key for key in self._hic_cache if key[0] == alias]:
+        for k in [key for key in self._hic_cache if key.alias == alias]:
             arr = self._hic_cache.pop(k)
             self._hic_cache_bytes -= arr.nbytes
         self._hic_cache_bytes = max(0, self._hic_cache_bytes)
@@ -2100,7 +2385,7 @@ class MishaEngine:
         for k in [
             key
             for key in self._hic_cache
-            if len(key) >= 8 and isinstance(key[7], tuple) and key[7][0] == edit_id
+            if key.edit_sig is not None and key.edit_sig.edit_id == edit_id
         ]:
             arr = self._hic_cache.pop(k)
             self._hic_cache_bytes -= arr.nbytes
@@ -2301,6 +2586,90 @@ class MishaEngine:
                 found.append(tok)
         return found
 
+    # ------------------------------------------------------------------
+    # Locking around model inference
+    # ------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _query_lock(self, uses_models: Callable[[], bool]):
+        """Hold self._lock for a pymisha query, plus self._infer_lock if it evaluates models.
+
+        Model virtual tracks are computed by pymisha calling back into the runner from inside
+        gextract / gscreen / gquantiles, so that inference cannot leave self._lock. Taking
+        _infer_lock first means such a query waits for an in-flight direct prediction without
+        holding the engine lock. ``uses_models`` is evaluated under self._lock.
+        """
+        with self._lock:
+            if not uses_models():
+                yield
+                return
+        with self._infer_lock, self._lock:
+            yield
+
+    @contextlib.contextmanager
+    def _unlocked_inference(self):
+        """Caller holds self._lock exactly once: swap it for self._infer_lock for the block.
+
+        Inside the block, take self._lock again for any pymisha or shared-state access.
+        """
+        self._lock.release()
+        try:
+            if self._lock._is_owned():
+                raise RuntimeError("Model inference entered with the engine lock held recursively.")
+            with self._infer_lock:
+                yield
+        finally:
+            self._lock.acquire()
+
+    def _check_catalog_current_locked(self, version: int) -> None:
+        if version != self._catalog_version:
+            raise StaleRequestError("Model query superseded by DB/dataset reload")
+
+    def _inference_token_locked(self, rec: dict[str, Any], edit_id: str | None) -> tuple[Any, ...]:
+        """Snapshot of everything a prediction of ``rec`` depends on."""
+        return (
+            self._catalog_version,
+            rec.get("_runner_uid"),
+            self._seq_edits.get(edit_id) if edit_id else None,
+        )
+
+    def _check_inference_current_locked(
+        self,
+        token: tuple[Any, ...],
+        rec: dict[str, Any],
+        edit_id: str | None,
+    ) -> None:
+        """Raise if the DB, the model or the edit changed since ``token`` was taken."""
+        version, runner_uid, edit_rec = token
+        if version != self._catalog_version:
+            raise StaleRequestError("Model query superseded by DB/dataset reload")
+        alias = rec["alias"]
+        if self._models.get(alias) is not rec or rec.get("_runner_uid") != runner_uid:
+            raise RuntimeError(
+                f"Model '{alias}' was unloaded, replaced or reconfigured during prediction; "
+                "the result was discarded."
+            )
+        if edit_id and self._seq_edits.get(edit_id) is not edit_rec:
+            raise RuntimeError(
+                f"Sequence edit '{edit_id}' changed during prediction; the result was discarded."
+            )
+
+    def _signals_use_models_locked(self, tracks: list[dict[str, Any]]) -> bool:
+        """Whether a query_signals request can end up evaluating a model."""
+        if not self._models:
+            return False
+        for req in tracks:
+            kind = str(req.get("kind", "track"))
+            if kind == "model":
+                return True
+            if kind == "expr" and self._referenced_model_vtracks_locked(str(req.get("expr", ""))):
+                return True
+            if kind == "heatmap":
+                raw = req.get("tracks")
+                if isinstance(raw, (list, tuple)) and any(str(x).strip() in self._model_vtracks for x in raw):
+                    return True
+        return False
+
     def _effective_model_window_cap_locked(
         self,
         rec: dict[str, Any],
@@ -2397,7 +2766,7 @@ class MishaEngine:
                     except Exception:
                         pass
 
-        with self._lock, _cleanup_temp_model_vts():
+        with self._query_lock(lambda: self._signals_use_models_locked(tracks)), _cleanup_temp_model_vts():
             # Requests queue on this lock; skip ones superseded while waiting.
             self.check_view(view_token)
             chrom, start, end = self.clamp_region(chrom, start, end)
@@ -2907,7 +3276,10 @@ class MishaEngine:
                         clamped = req_bin < min_safe_bin
                         eff_bin = min_safe_bin if clamped else req_bin
 
-                        # Fast 1bp path per pymisha-advanced §4 & A21: extend end by L-1, extend=False
+                        # Fast 1bp path per pymisha-advanced §4 & A21: extend end by L-1, extend=False.
+                        # One path serves "pwm" and "pwm.max": a 1 bp bin holds a single window
+                        # (strands combined by log-sum-exp in both vtracks), so sum == max, and
+                        # mode="scores" matches them exactly, including at Ns and chromosome ends.
                         if (
                             eff_bin == 1
                             and pwm_func in ("pwm", "pwm.max")
@@ -3111,45 +3483,79 @@ class MishaEngine:
                     results[tid] = {"id": tid, "error": str(exc)}
 
             # Execute unified gextract per effective_binsize group (Rule 2 / A10)
-            for eff_bin, jobs in binned_groups.items():
+            def is_model_job(j: dict[str, Any]) -> bool:
+                return (
+                    j.get("track_type") in ("model", "model_expr")
+                    or j.get("row_track") in self._model_vtracks
+                )
+
+            def record_failure(j: dict[str, Any], exc: Exception) -> None:
+                hm_id = j.get("heatmap_id")
+                if hm_id:
+                    heatmap_specs[hm_id]["row_errors"][j["row_track"]] = str(exc)
+                else:
+                    results[j["id"]] = {
+                        "id": j["id"],
+                        "error": str(exc),
+                        "requested_binsize": j["requested_binsize"],
+                        "effective_binsize": j["effective_binsize"],
+                    }
+
+            def try_extract(eff_bin: int, jobs: list[dict[str, Any]]) -> Exception | None:
                 self.check_view(view_token)
-                exprs = [j["expr"] for j in jobs]
-                cols = [j["col"] for j in jobs]
                 try:
                     df = pm.gextract(
-                        exprs,
+                        [j["expr"] for j in jobs],
                         intervals=vp,
                         iterator=eff_bin,
-                        colnames=cols,
+                        colnames=[j["col"] for j in jobs],
                     )
                     self._unpack_binned_df(df, jobs, results, heatmap_bins)
                 except StaleRequestError:
                     raise
-                except Exception:
-                    # Isolate faulty expression(s) without breaking sibling tracks
+                except Exception as exc:
+                    return exc
+                return None
+
+            def isolate_failures(eff_bin: int, jobs: list[dict[str, Any]], exc: Exception) -> None:
+                # Isolate faulty expression(s) of a failed batch without breaking sibling tracks.
+                # Every extract can repeat model inference, so keep the number of calls low.
+                if len(jobs) == 1:
+                    record_failure(jobs[0], exc)
+                    return
+                if _is_resource_error(exc) and any(is_model_job(j) for j in jobs):
                     for j in jobs:
-                        self.check_view(view_token)
-                        try:
-                            df_one = pm.gextract(
-                                j["expr"],
-                                intervals=vp,
-                                iterator=eff_bin,
-                                colnames=[j["col"]],
-                            )
-                            self._unpack_binned_df(df_one, [j], results, heatmap_bins)
-                        except StaleRequestError:
-                            raise
-                        except Exception as exc:
-                            hm_id = j.get("heatmap_id")
-                            if hm_id:
-                                heatmap_specs[hm_id]["row_errors"][j["row_track"]] = str(exc)
-                            else:
-                                results[j["id"]] = {
-                                    "id": j["id"],
-                                    "error": str(exc),
-                                    "requested_binsize": j["requested_binsize"],
-                                    "effective_binsize": eff_bin,
-                                }
+                        if is_model_job(j):
+                            record_failure(j, exc)
+                    rest = [j for j in jobs if not is_model_job(j)]
+                    err = try_extract(eff_bin, rest) if rest else None
+                    if err is not None:
+                        isolate_failures(eff_bin, rest, err)
+                    return
+                mid = len(jobs) // 2
+                failed = []
+                for half in (jobs[:mid], jobs[mid:]):
+                    err = try_extract(eff_bin, half)
+                    if err is not None:
+                        failed.append((half, err))
+                if len(failed) == 1:
+                    isolate_failures(eff_bin, *failed[0])
+                    return
+                # Both halves failed, so the cause is probably shared: bisecting further would
+                # only add calls. Try their members one by one.
+                for half, err in failed:
+                    if len(half) == 1 or (_is_resource_error(err) and any(is_model_job(j) for j in half)):
+                        isolate_failures(eff_bin, half, err)
+                        continue
+                    for j in half:
+                        err_one = try_extract(eff_bin, [j])
+                        if err_one is not None:
+                            record_failure(j, err_one)
+
+            for eff_bin, jobs in binned_groups.items():
+                exc = try_extract(eff_bin, jobs)
+                if exc is not None:
+                    isolate_failures(eff_bin, jobs, exc)
 
             # Assemble compact heatmap payloads (single starts/ends array shared by all rows)
             for hm_id, spec in heatmap_specs.items():
@@ -3309,7 +3715,8 @@ class MishaEngine:
         if not (0.0 <= p <= 1.0):
             raise ValueError("percentile must be between 0 and 1.")
         chrom = (chrom.strip() if isinstance(chrom, str) else chrom) or None
-        with self._lock:
+        # Model expressions run in-process (chromosome scope only), so they also need _infer_lock.
+        with self._query_lock(lambda: bool(chrom and self._referenced_model_vtracks_locked(expr))):
             if chrom:
                 resolved = self.resolve_chrom(chrom)
                 if resolved is None:
@@ -3365,7 +3772,15 @@ class MishaEngine:
         max_regions = max(1, min(2_000, int(max_regions)))
         chrom = (chrom.strip() if isinstance(chrom, str) else chrom) or None
 
-        with self._lock:
+        with self._query_lock(
+            lambda: bool(
+                chrom
+                and (
+                    self._referenced_model_vtracks_locked(expr)
+                    or self._referenced_model_vtracks_locked(rank_track or "")
+                )
+            )
+        ):
             if chrom:
                 resolved = self.resolve_chrom(chrom)
                 if resolved is None:
@@ -3540,6 +3955,23 @@ class MishaEngine:
                 continue
         return out
 
+    def _load_bigset_rows_locked(self, name: str) -> pd.DataFrame | None:
+        """Rows of a big (directory) interval set from its first chromosomes, in catalog order."""
+        frames: list[pd.DataFrame] = []
+        rows = 0
+        for rec in self.chromosomes[:INTERVAL_DESCRIBE_MAX_SHARDS]:
+            try:
+                part = pm.gintervals_load(name, chrom=rec["chrom"])
+            except Exception:
+                continue
+            if part is None or len(part) == 0:
+                continue
+            frames.append(part)
+            rows += len(part)
+            if rows >= INTERVAL_DESCRIBE_MAX_ROWS:
+                break
+        return pd.concat(frames, ignore_index=True) if frames else None
+
     def _load_interval_chrom(self, name: str, chrom: str) -> dict[str, Any]:
         key = (name, chrom)
         with self._cache_lock:
@@ -3552,7 +3984,30 @@ class MishaEngine:
             ver = self._catalog_version
             if not pm.gintervals_exists(name):
                 raise ValueError(f"Interval set not found: {name}")
-            df = pm.gintervals_load(name, chrom=chrom)
+            # Columns are described once per set, so colours don't change between chromosomes.
+            with self._cache_lock:
+                columns = self._iv_columns_cache.get(name)
+            described = None  # rows to describe the set by, on a columns-cache miss
+            if columns is None and not pm.gintervals_is_bigset(name):
+                # A single-file set is read whole even for one chromosome, so load it once.
+                df = described = pm.gintervals_load(name)
+                if df is not None and "chrom" in df.columns:
+                    df = df[df["chrom"] == chrom]
+            else:
+                df = pm.gintervals_load(name, chrom=chrom)
+                if columns is None:
+                    described = self._load_bigset_rows_locked(name)
+                    if described is None:  # nothing on the main chromosomes: use this one
+                        described = df
+
+        if columns is None:
+            if described is None or len(described) == 0:
+                columns = []  # not cached: a chromosome with rows may still describe the set
+            else:
+                columns = self._describe_interval_columns(_sample_interval_rows(described))
+                with self._cache_lock:
+                    if self._catalog_version == ver:
+                        self._iv_columns_cache[name] = columns
 
         if df is None or len(df) == 0:
             entry = {
@@ -3560,7 +4015,7 @@ class MishaEngine:
                 "starts": np.empty(0, dtype=np.int64),
                 "ends": np.empty(0, dtype=np.int64),
                 "prefix_max_end": np.empty(0, dtype=np.int64),
-                "columns": [],
+                "columns": columns,
             }
         else:
             if not {"start", "end"}.issubset(df.columns):
@@ -3574,7 +4029,7 @@ class MishaEngine:
                 "starts": starts,
                 "ends": ends,
                 "prefix_max_end": prefix_max_end,
-                "columns": self._describe_interval_columns(df),
+                "columns": columns,
             }
 
         with self._cache_lock:
@@ -3691,6 +4146,15 @@ class MishaEngine:
                     self._gene_chrom_cache.popitem(last=False)
         return entry
 
+    def _resolve_gene_label_col(self, columns: Any, ver: int) -> str | None:
+        """Pick the gene label column (symbol, else transcript id); the only writer of gene_label_col."""
+        label_col = _pick_col(columns, _GENE_SYMBOL_COLS + _TX_ID_COLS)
+        if label_col:
+            with self._lock:
+                if self._catalog_version == ver:
+                    self.gene_label_col = label_col
+        return label_col
+
     def _load_genes_for_chrom(self, chrom: str) -> dict[str, Any]:
         with self._cache_lock:
             cached = self._gene_chrom_cache.get(chrom)
@@ -3721,10 +4185,7 @@ class MishaEngine:
         tx_i = col_idx[tx_col] if tx_col else None
         strand_i = col_idx["strand"] if "strand" in col_idx else None
 
-        if gene_col:
-            with self._lock:
-                if self._catalog_version == ver:
-                    self.gene_label_col = gene_col
+        self._resolve_gene_label_col(cols, ver)
 
         # An exon row's transcript column may list every transcript sharing it ("NM_1;XM_2"),
         # so assign the exon to each listed transcript rather than to the joined string.
@@ -3870,7 +4331,7 @@ class MishaEngine:
                         self._gene_index_version = ver
                 return []
 
-            label_col = _pick_col(df.columns, _GENE_SYMBOL_COLS + _TX_ID_COLS)
+            label_col = self._resolve_gene_label_col(df.columns, ver)
             if not label_col:
                 with self._lock:
                     if self._catalog_version == ver:
@@ -3889,6 +4350,8 @@ class MishaEngine:
 
             # Split distant same-name loci separated by > MAX_TRANSCRIPT_EXON_GAP
             # (matching _load_genes_for_chrom) and prefer canonical chromosomes.
+            # chrom_sizes is built in catalog sort order.
+            chrom_rank = {c: i for i, c in enumerate(chrom_sizes_snap)}
             by_sym_chrom: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
             for row in work.itertuples(index=False, name=None):
                 sym = str(row[0]).strip()
@@ -3913,7 +4376,7 @@ class MishaEngine:
                         c_end = max(c_end, en_i)
                 clusters.append((c_start, c_end, c_strand))
                 cl_start, cl_end, cl_strand = max(clusters, key=lambda c: (c[1] - c[0], -c[0]))
-                rank = _natural_chrom_key(chrom)
+                rank = chrom_rank[chrom]
                 cur = best_by_gene.get(sym)
                 if cur is None or rank < cur["_rank"]:
                     best_by_gene[sym] = {
@@ -3931,7 +4394,6 @@ class MishaEngine:
                 r.pop("_rank", None)
             with self._lock:
                 if self._catalog_version == ver:
-                    self.gene_label_col = label_col
                     self._gene_index = index
                     self._gene_index_version = ver
                     return index
@@ -4165,10 +4627,10 @@ class MishaEngine:
                         "start": start,
                         "end": end,
                         "mode": "density",
-                        "abs_thresh": abs_thresh,
+                        "abs_thresh": round(abs_thresh, 3),
                         "rel_thresh": rel_thresh,
-                        "min_score": min_sc,
-                        "max_score": max_sc,
+                        "min_score": round(min_sc, 3),
+                        "max_score": round(max_sc, 3),
                         "total": 0,
                         "bin_starts": [],
                         "bin_ends": [],
@@ -4183,10 +4645,10 @@ class MishaEngine:
                     "start": start,
                     "end": end,
                     "mode": "density",
-                    "abs_thresh": abs_thresh,
+                    "abs_thresh": round(abs_thresh, 3),
                     "rel_thresh": rel_thresh,
-                    "min_score": min_sc,
-                    "max_score": max_sc,
+                    "min_score": round(min_sc, 3),
+                    "max_score": round(max_sc, 3),
                     "total": int(counts.sum()),
                     "bin_starts": df["start"].astype(np.int64).tolist(),
                     "bin_ends": df["end"].astype(np.int64).tolist(),
@@ -4252,6 +4714,7 @@ class MishaEngine:
         for offset, st, sc in zip(all_offsets.tolist(), all_strands.tolist(), all_scores.tolist()):
             rel = max(0.0, min(1.0, (sc - min_sc) / score_range))
             pos = start + offset
+            seq = seq_upper[offset : offset + pssm_len]  # genomic (plus strand)
             hits.append(
                 {
                     "start": pos,
@@ -4259,7 +4722,9 @@ class MishaEngine:
                     "strand": int(st),
                     "score": round(sc, 3),
                     "rel_score": round(rel, 3),
-                    "seq": seq_upper[offset : offset + pssm_len],
+                    "seq": seq,
+                    # As the motif reads it: reverse complement for minus-strand hits.
+                    "match_seq": seq[::-1].translate(_COMPLEMENT) if st < 0 else seq,
                 }
             )
 
@@ -4415,8 +4880,12 @@ class MishaEngine:
         scale: str,
         want_midpoints: bool,
         edit_id: str | None,
+        view_token: tuple[str, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Tile, cache, and stitch 2D fragment predictions across [start, end) at 1 bp X resolution."""
+        """Tile, cache, and stitch 2D fragment predictions across [start, end) at 1 bp X resolution.
+
+        Caller holds self._lock exactly once; it is released while the model runs.
+        """
         alias = rec["alias"]
         seq_len = int(rec["seq_len"])
         out_w = int(rec["out_window"])
@@ -4453,66 +4922,83 @@ class MishaEngine:
 
         runner_cache_key = getattr(rec["runner"], "cache_key", None)
         use_cache = runner_cache_key is not None
-        base_key = (
-            alias,
-            rec.get("_runner_uid"),
-            runner_cache_key,
-            cond,
-            rc_avg,
-            bool(bias_free),
-            str(scale),
-            chrom,
-            edit_sig,
-        )
-        missing_starts: list[int] = []
+        runner_uid = rec.get("_runner_uid")
+
+        def tile_key(os_bp: int) -> _VPlotKey:
+            return _VPlotKey(
+                alias=alias,
+                runner_uid=runner_uid,
+                runner_cache_key=runner_cache_key,
+                cond=cond,
+                rc_average=rc_avg,
+                bias_free=bool(bias_free),
+                scale=str(scale),
+                chrom=chrom,
+                edit_sig=_EditSig(*edit_sig) if edit_sig is not None else None,
+                tile_start=os_bp,
+            )
+
         tile_map: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
-        if use_cache:
+
+        def missing_tiles() -> list[int]:
+            missing: list[int] = []
             for os_bp in tile_out_starts:
-                ck = (*base_key, os_bp)
-                cached = self._vplot_2d_cache.get(ck)
+                if os_bp in tile_map:
+                    continue
+                cached = self._vplot_2d_cache.get(tile_key(os_bp)) if use_cache else None
                 if cached is None or (want_midpoints and cached[2] is None):
-                    missing_starts.append(os_bp)
+                    missing.append(os_bp)
                 else:
                     tile_map[os_bp] = cached
-        else:
-            missing_starts = list(tile_out_starts)
+            return missing
 
-        if missing_starts:
-            win_starts = [os_bp - flank for os_bp in missing_starts]
-            x_ohe = extract_window_ohe_batch(
-                chrom,
-                win_starts,
-                seq_len,
-                chrom_len,
-                literal_ops=literal_ops,
-                anchor=anchor,
-            )
-            pred_L, pred_R, pred_M = run_predict_2d_vplot(
-                rec,
-                x_ohe,
-                bias_free=bias_free,
-                scale=scale,
-                include_midpoints=want_midpoints,
-            )
-            for idx, os_bp in enumerate(missing_starts):
-                l_tile = np.array(pred_L[idx], dtype=np.float32, copy=True, order="C")
-                r_tile = np.array(pred_R[idx], dtype=np.float32, copy=True, order="C")
-                m_tile = (
-                    np.array(pred_M[idx], dtype=np.float32, copy=True, order="C")
-                    if pred_M is not None
-                    else None
-                )
-                tile_map[os_bp] = (l_tile, r_tile, m_tile)
-                if use_cache:
-                    ck = (*base_key, os_bp)
-                    old = self._vplot_2d_cache.pop(ck, None)
-                    if old is not None:
-                        self._vplot_2d_cache_bytes -= old[0].nbytes + old[1].nbytes + (old[2].nbytes if old[2] is not None else 0)
-                    self._vplot_2d_cache[ck] = (l_tile, r_tile, m_tile)
-                    self._vplot_2d_cache_bytes += l_tile.nbytes + r_tile.nbytes + (m_tile.nbytes if m_tile is not None else 0)
-                    while self._vplot_2d_cache_bytes > self._vplot_2d_cache_max_bytes and len(self._vplot_2d_cache) > 1:
-                        _, ev = self._vplot_2d_cache.popitem(last=False)
-                        self._vplot_2d_cache_bytes -= ev[0].nbytes + ev[1].nbytes + (ev[2].nbytes if ev[2] is not None else 0)
+        if missing_tiles():
+            token = self._inference_token_locked(rec, edit_id)
+            with self._unlocked_inference():
+                with self._lock:
+                    self.check_view(view_token)
+                    self._check_inference_current_locked(token, rec, edit_id)
+                    missing_starts = missing_tiles()  # another request may have filled some
+                    if missing_starts:
+                        x_ohe = extract_window_ohe_batch(
+                            chrom,
+                            [os_bp - flank for os_bp in missing_starts],
+                            seq_len,
+                            chrom_len,
+                            literal_ops=literal_ops,
+                            anchor=anchor,
+                            chrom_names=list(self.chrom_sizes),
+                        )
+                if missing_starts:
+                    pred_L, pred_R, pred_M = run_predict_2d_vplot(
+                        rec,
+                        x_ohe,
+                        bias_free=bias_free,
+                        scale=scale,
+                        include_midpoints=want_midpoints,
+                    )
+                    for idx, os_bp in enumerate(missing_starts):
+                        l_tile = np.array(pred_L[idx], dtype=np.float32, copy=True, order="C")
+                        r_tile = np.array(pred_R[idx], dtype=np.float32, copy=True, order="C")
+                        m_tile = (
+                            np.array(pred_M[idx], dtype=np.float32, copy=True, order="C")
+                            if pred_M is not None
+                            else None
+                        )
+                        tile_map[os_bp] = (l_tile, r_tile, m_tile)
+                    with self._lock:
+                        self._check_inference_current_locked(token, rec, edit_id)
+                        for os_bp in missing_starts if use_cache else ():
+                            l_tile, r_tile, m_tile = tile_map[os_bp]
+                            ck = tile_key(os_bp)
+                            old = self._vplot_2d_cache.pop(ck, None)
+                            if old is not None:
+                                self._vplot_2d_cache_bytes -= old[0].nbytes + old[1].nbytes + (old[2].nbytes if old[2] is not None else 0)
+                            self._vplot_2d_cache[ck] = (l_tile, r_tile, m_tile)
+                            self._vplot_2d_cache_bytes += l_tile.nbytes + r_tile.nbytes + (m_tile.nbytes if m_tile is not None else 0)
+                            while self._vplot_2d_cache_bytes > self._vplot_2d_cache_max_bytes and len(self._vplot_2d_cache) > 1:
+                                _, ev = self._vplot_2d_cache.popitem(last=False)
+                                self._vplot_2d_cache_bytes -= ev[0].nbytes + ev[1].nbytes + (ev[2].nbytes if ev[2] is not None else 0)
 
         first_tile = tile_map[tile_out_starts[0]]
         n_mlen = int(first_tile[0].shape[0])
@@ -4526,7 +5012,7 @@ class MishaEngine:
         for os_bp in tile_out_starts:
             l_tile, r_tile, m_tile = tile_map[os_bp]
             if use_cache:
-                ck = (*base_key, os_bp)
+                ck = tile_key(os_bp)
                 if ck in self._vplot_2d_cache:
                     self._vplot_2d_cache.move_to_end(ck)
             # Tile covers [os_bp, os_bp + out_span); expand bin_size > 1 per-bp density
@@ -4578,6 +5064,7 @@ class MishaEngine:
         with self._lock:
             self.check_view(view_token)
             chrom, start, end = self.clamp_region(chrom, start, end)
+            catalog_version = self._catalog_version  # self._lock is released during inference
             span = max(1, end - start)
             cap_2d = max(1, min(self.max_model_windows, max(DEFAULT_MAX_2D_WINDOWS, self.max_model_windows // 4)))
             eff_pos_bins = max(80, min(MAX_2D_POS_BINS, min(span, max(240, int(width_px or 1000)))))
@@ -4585,6 +5072,7 @@ class MishaEngine:
                 eff_pos_bins = span
             for spec in tracks:
                 self.check_view(view_token)
+                self._check_catalog_current_locked(catalog_version)
                 tid = str(spec.get("id") or "")
                 alias = str(spec.get("model_alias") or "").strip()
                 rec = self._models.get(alias)
@@ -4656,6 +5144,7 @@ class MishaEngine:
                             )
 
                     want_mid = feat == "midpoint"
+                    spec_token = self._inference_token_locked(rec, edit_id)
                     L_main, R_main, M_main = self._tile_predict_2d_locked(
                         rec,
                         chrom,
@@ -4665,6 +5154,7 @@ class MishaEngine:
                         scale=scale,
                         want_midpoints=want_mid,
                         edit_id=edit_id,
+                        view_token=view_token,
                     )
 
                     def _rs(arr: np.ndarray) -> np.ndarray:
@@ -4690,7 +5180,10 @@ class MishaEngine:
                             scale=scale,
                             want_midpoints=want_mid,
                             edit_id=None,
+                            view_token=view_token,
                         )
+                        # The edited half was predicted before the reference half: still valid?
+                        self._check_inference_current_locked(spec_token, rec, edit_id)
                         if feat == "midpoint":
                             if M_main is None or M_wt is None:
                                 out_tracks.append(
@@ -4843,6 +5336,7 @@ class MishaEngine:
                 except Exception as exc:
                     out_tracks.append({"id": tid, "model_alias": alias, "error": str(exc)})
 
+            self._check_catalog_current_locked(catalog_version)
             model_stats = {
                 al: {
                     "n_forward_passes": int(getattr(r["runner"], "n_forward_passes", 0)),
@@ -4963,49 +5457,71 @@ class MishaEngine:
         win_start: int,
         head: str,
         edit_id: str | None,
+        view_token: tuple[str, int] | None = None,
     ) -> np.ndarray:
-        """Compute or retrieve a cached (S_pair, S_pair) float32 predicted contact matrix."""
-        runner = rec["runner"]
-        alias = rec["alias"]
+        """Compute or retrieve a cached (S_pair, S_pair) float32 predicted contact matrix.
+
+        Caller holds self._lock exactly once; it is released while the model runs.
+        """
         W = int(rec["seq_len"])
         rc_avg = bool(rec.get("rc_average", False))
         edit_rec = self._seq_edits.get(edit_id) if edit_id is not None else None
         edit_sig = (
-            (edit_id, edit_rec["anchor"], tuple(edit_rec["_literal_ops"]))
+            _EditSig(edit_id, edit_rec["anchor"], tuple(edit_rec["_literal_ops"]))
             if edit_rec is not None
             else None
         )
-        key = (alias, int(rec.get("_runner_uid", 0)), chrom, int(win_start), W, head, rc_avg, edit_sig)
+        key = _HicKey(
+            alias=rec["alias"],
+            runner_uid=int(rec.get("_runner_uid", 0)),
+            chrom=chrom,
+            win_start=int(win_start),
+            window=W,
+            head=head,
+            rc_average=rc_avg,
+            edit_sig=edit_sig,
+        )
         cached = self._hic_cache.get(key)
         if cached is not None:
             self._hic_cache.move_to_end(key)
             return cached
 
-        chrom_len = int(self.chrom_sizes[chrom])
-        x_ohe = extract_window_ohe_batch(
-            chrom,
-            [int(win_start)],
-            W,
-            chrom_len,
-            literal_ops=edit_rec["_literal_ops"] if edit_rec is not None else None,
-            anchor=edit_rec["anchor"] if edit_rec is not None else "center",
-        )
-        preds = runner.predict_contact_maps(x_ohe, [head], rc_average=rc_avg)
-        mat = np.asarray(preds[head][0], dtype=np.float32)
-        mat = np.ascontiguousarray(0.5 * (mat + mat.T))
+        token = self._inference_token_locked(rec, edit_id)
+        with self._unlocked_inference():
+            with self._lock:
+                self.check_view(view_token)
+                self._check_inference_current_locked(token, rec, edit_id)
+                cached = self._hic_cache.get(key)  # another request may have computed it
+                if cached is not None:
+                    return cached
+                runner = rec["runner"]
+                x_ohe = extract_window_ohe_batch(
+                    chrom,
+                    [int(win_start)],
+                    W,
+                    int(self.chrom_sizes[chrom]),
+                    literal_ops=edit_rec["_literal_ops"] if edit_rec is not None else None,
+                    anchor=edit_rec["anchor"] if edit_rec is not None else "center",
+                    chrom_names=list(self.chrom_sizes),
+                )
+            preds = runner.predict_contact_maps(x_ohe, [head], rc_average=rc_avg)
+            mat = np.asarray(preds[head][0], dtype=np.float32)
+            mat = np.ascontiguousarray(0.5 * (mat + mat.T))
 
-        nbytes = int(mat.nbytes)
-        if nbytes <= self._hic_cache_max_bytes:
-            prev = self._hic_cache.pop(key, None)
-            if prev is not None:
-                self._hic_cache_bytes -= prev.nbytes
-            self._hic_cache[key] = mat
-            self._hic_cache.move_to_end(key)
-            self._hic_cache_bytes += nbytes
-            while self._hic_cache_bytes > self._hic_cache_max_bytes and len(self._hic_cache) > 1:
-                _, old = self._hic_cache.popitem(last=False)
-                self._hic_cache_bytes -= old.nbytes
-            self._hic_cache_bytes = max(0, self._hic_cache_bytes)
+            with self._lock:
+                self._check_inference_current_locked(token, rec, edit_id)
+                nbytes = int(mat.nbytes)
+                if nbytes <= self._hic_cache_max_bytes:
+                    prev = self._hic_cache.pop(key, None)
+                    if prev is not None:
+                        self._hic_cache_bytes -= prev.nbytes
+                    self._hic_cache[key] = mat
+                    self._hic_cache.move_to_end(key)
+                    self._hic_cache_bytes += nbytes
+                    while self._hic_cache_bytes > self._hic_cache_max_bytes and len(self._hic_cache) > 1:
+                        _, old = self._hic_cache.popitem(last=False)
+                        self._hic_cache_bytes -= old.nbytes
+                    self._hic_cache_bytes = max(0, self._hic_cache_bytes)
         return mat
 
     def _find_covering_hic_win_start_locked(
@@ -5024,7 +5540,7 @@ class MishaEngine:
         rc_avg = bool(rec.get("rc_average", False))
         edit_rec = self._seq_edits.get(edit_id) if edit_id is not None else None
         edit_sig = (
-            (edit_id, edit_rec["anchor"], tuple(edit_rec["_literal_ops"]))
+            _EditSig(edit_id, edit_rec["anchor"], tuple(edit_rec["_literal_ops"]))
             if edit_rec is not None
             else None
         )
@@ -5034,15 +5550,15 @@ class MishaEngine:
         margin = min(int(rec.get("hic_bin_size") or 2048) * 2, max(0, (W - span) // 4))
         for k in reversed(list(self._hic_cache.keys())):
             if (
-                k[0] == alias
-                and k[1] == uid
-                and k[2] == chrom
-                and k[4] == W
-                and k[5] == head
-                and k[6] == rc_avg
-                and k[7] == edit_sig
+                k.alias == alias
+                and k.runner_uid == uid
+                and k.chrom == chrom
+                and k.window == W
+                and k.head == head
+                and k.rc_average == rc_avg
+                and k.edit_sig == edit_sig
             ):
-                ws = int(k[3])
+                ws = int(k.win_start)
                 we = ws + W
                 if ws <= start - margin and we >= end + margin:
                     return ws
@@ -5063,12 +5579,14 @@ class MishaEngine:
         with self._lock:
             self.check_view(view_token)
             chrom, start, end = self.clamp_region(chrom, start, end)
+            catalog_version = self._catalog_version  # self._lock is released during inference
             chrom_len = int(self.chrom_sizes[chrom])
             span = max(1, end - start)
             auto_bin = self._pick_auto_hic_bin(span, width_px)
 
             for spec in tracks:
                 self.check_view(view_token)
+                self._check_catalog_current_locked(catalog_version)
                 tid = str(spec.get("id") or "")
                 kind = str(spec.get("kind") or "misha_2d").strip().lower()
 
@@ -5247,10 +5765,17 @@ class MishaEngine:
                                     "Δ Hi-C bins near the edit may be offset."
                                 )
 
-                        mat_main = self._predict_hic_window_locked(rec, chrom, win_start, head, edit_id)
+                        spec_token = self._inference_token_locked(rec, edit_id)
+                        mat_main = self._predict_hic_window_locked(
+                            rec, chrom, win_start, head, edit_id, view_token
+                        )
                         if diff_mode:
                             self.check_view(view_token)
-                            mat_wt = self._predict_hic_window_locked(rec, chrom, win_start, head, None)
+                            mat_wt = self._predict_hic_window_locked(
+                                rec, chrom, win_start, head, None, view_token
+                            )
+                            # The edited map was predicted before the reference one: still valid?
+                            self._check_inference_current_locked(spec_token, rec, edit_id)
                             mat_full = mat_main.astype(np.float64) - mat_wt.astype(np.float64)
                         else:
                             mat_full = mat_main.astype(np.float64)
@@ -5300,6 +5825,7 @@ class MishaEngine:
                 else:
                     out_tracks.append({"id": tid, "error": f"Unsupported Hi-C track kind: {kind}"})
 
+            self._check_catalog_current_locked(catalog_version)
             model_stats = {
                 al: {
                     "n_forward_passes": int(getattr(r["runner"], "n_forward_passes", 0)),

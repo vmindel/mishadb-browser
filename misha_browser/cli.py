@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -13,13 +15,14 @@ from pathlib import Path
 
 import uvicorn
 
+from .engine import DEFAULT_HEAVY_QUERY_TIMEOUT
 from .models import (
     DEFAULT_MAX_MODEL_WINDOWS,
     DEFAULT_MODEL_BATCH_SIZE,
     load_model_from_python_spec,
     parse_cli_alias_path,
 )
-from .server import create_app
+from .server import ModelStartupError, create_app, is_valid_auth_token
 from .yaml_interop import resolve_yaml_misha_root
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -89,6 +92,21 @@ def _validate_max_windows(raw: str) -> int:
     return mw
 
 
+def _validate_heavy_query_timeout(raw: str) -> float:
+    try:
+        seconds = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --heavy-query-timeout '{raw}': must be a number of seconds."
+        ) from exc
+    # The chained comparison also rejects nan and inf; the upper bound is what a lock wait accepts.
+    if not (0 <= seconds <= threading.TIMEOUT_MAX):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --heavy-query-timeout '{raw}': must be a positive number of seconds, or 0 for no limit."
+        )
+    return seconds
+
+
 def _validate_allowed_host(pattern: str) -> str:
     p = pattern.strip()
     if not p or any(c.isspace() for c in p):
@@ -118,6 +136,37 @@ def _validate_allowed_host(pattern: str) -> str:
             f"Invalid --allowed-host '{pattern}': wildcard must be '*' or a leading '*.example.com' prefix."
         )
     return p
+
+
+def _resolve_auth_token(args: argparse.Namespace, *, is_loopback: bool) -> str | None:
+    """--no-token > --token > $MISHA_BROWSER_TOKEN > auto-generated (non-loopback binds only)."""
+    if args.no_token:
+        return None
+    token = args.token
+    if token is None:
+        token = os.environ.get("MISHA_BROWSER_TOKEN") or None
+    if token is None:
+        return None if is_loopback else secrets.token_urlsafe(24)
+    if not is_valid_auth_token(token):
+        print(
+            "Error: --token / MISHA_BROWSER_TOKEN must be non-empty and use only A-Z a-z 0-9 . _ ~ -",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return token
+
+
+def _has_display() -> bool:
+    """False only on a Unix session with nothing to open a browser on."""
+    if sys.platform == "darwin" or sys.platform.startswith(("win", "cygwin")):
+        return True
+    # $BROWSER covers remote-IDE sessions that forward URLs without an X display.
+    return any(os.environ.get(v) for v in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"))
+
+
+def _exit_model_error(message: str) -> None:
+    print(f"Error: {message}\n(re-run with --debug for the full traceback)", file=sys.stderr)
+    sys.exit(1)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -172,6 +221,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-open",
         action="store_true",
         help="Do not automatically open the browser tab",
+    )
+    auth_grp = parser.add_mutually_exclusive_group()
+    auth_grp.add_argument(
+        "--token",
+        default=None,
+        help=(
+            "Access token required by every request (or set MISHA_BROWSER_TOKEN, which is not "
+            "visible in 'ps'). Auto-generated when binding to a non-loopback address"
+        ),
+    )
+    auth_grp.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Disable token authentication, even on a non-loopback bind",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Show the full traceback when a model fails to load at startup",
+    )
+    parser.add_argument(
+        "--heavy-query-timeout",
+        type=_validate_heavy_query_timeout,
+        default=DEFAULT_HEAVY_QUERY_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            "Time limit for one genome-wide job (gscreen / quantiles); a longer job is stopped "
+            f"(default: {DEFAULT_HEAVY_QUERY_TIMEOUT:g}; 0 = no limit)"
+        ),
     )
     ml_grp = parser.add_argument_group("ML model virtual tracks (pymisha >= 0.31 + pymisha_nn)")
     ml_grp.add_argument(
@@ -373,13 +451,23 @@ def main(argv: list[str] | None = None) -> None:
     is_loopback = bare_host.lower() in LOOPBACK_HOSTS
     is_wildcard = bare_host.lower() in WILDCARD_HOSTS
 
+    auth_token = _resolve_auth_token(args, is_loopback=is_loopback)
+
     allowed_hosts = CLI_DEFAULT_ALLOWED_HOSTS + validated_extra_hosts
     if not is_loopback:
-        print(
-            f"WARNING: binding to {raw_host} exposes this browser, and read access to every "
-            "track in the DB, to other machines on the network. There is no authentication.",
-            file=sys.stderr,
-        )
+        if auth_token is None:
+            print(
+                f"WARNING: --no-token with a bind to {raw_host}: there is NO authentication. Anyone "
+                f"who can reach port {args.port} gets read access to every track in the DB (the "
+                "Host header check does not stop them, since a client can send any Host).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"WARNING: binding to {raw_host} exposes this browser to other machines on the "
+                "network. Access requires the token in the URL below; traffic is unencrypted HTTP.",
+                file=sys.stderr,
+            )
         if is_wildcard:
             if not validated_extra_hosts:
                 print(
@@ -474,7 +562,14 @@ def main(argv: list[str] | None = None) -> None:
 
     initial_models: dict = {}
     for idx, loader_spec in enumerate(args.model_loader, start=1):
-        alias, obj = load_model_from_python_spec(loader_spec)
+        try:
+            alias, obj = load_model_from_python_spec(loader_spec)
+        except Exception as exc:
+            if args.debug:
+                raise
+            _exit_model_error(
+                f"Failed to load --model-loader '{loader_spec}': {type(exc).__name__}: {exc}"
+            )
         resolved_alias = alias or f"model_{idx}"
         if resolved_alias in initial_models:
             print(
@@ -502,37 +597,49 @@ def main(argv: list[str] | None = None) -> None:
         )
     if initial_frag_stores:
         print(f"Loading {len(initial_frag_stores)} 2D fragment store source(s)...")
-    app = create_app(
-        db_path=db_path,
-        datasets=args.dataset,
-        allowed_hosts=allowed_hosts,
-        initial_config=config_path,
-        pymisha_nn_dir=args.pymisha_nn_dir,
-        cuthead_pkg_dir=args.cuthead_dir,
-        allow_runtime_model_load=allow_runtime_model_load,
-        allow_runtime_frag_load=allow_runtime_frag_load,
-        models_root=args.models_root,
-        max_model_windows=args.model_max_windows,
-        default_model_batch_size=args.model_batch_size,
-        default_model_device=args.device,
-        default_model_amp=args.amp,
-        # Never inherit CLI --allow-unsafe-pickle into runtime HTTP /api/models/load calls.
-        allow_unsafe_pickle=False,
-        initial_models=initial_models or None,
-        initial_model_specs=initial_model_specs or None,
-        frags_root=args.frags_root,
-        initial_frag_stores=initial_frag_stores or None,
-        allow_runtime_db_switch=allow_runtime_db_switch,
-        db_root=db_root,
-    )
+    try:
+        app = create_app(
+            db_path=db_path,
+            datasets=args.dataset,
+            allowed_hosts=allowed_hosts,
+            initial_config=config_path,
+            pymisha_nn_dir=args.pymisha_nn_dir,
+            cuthead_pkg_dir=args.cuthead_dir,
+            allow_runtime_model_load=allow_runtime_model_load,
+            allow_runtime_frag_load=allow_runtime_frag_load,
+            models_root=args.models_root,
+            max_model_windows=args.model_max_windows,
+            default_model_batch_size=args.model_batch_size,
+            default_model_device=args.device,
+            default_model_amp=args.amp,
+            # Never inherit CLI --allow-unsafe-pickle into runtime HTTP /api/models/load calls.
+            allow_unsafe_pickle=False,
+            initial_models=initial_models or None,
+            initial_model_specs=initial_model_specs or None,
+            frags_root=args.frags_root,
+            initial_frag_stores=initial_frag_stores or None,
+            allow_runtime_db_switch=allow_runtime_db_switch,
+            db_root=db_root,
+            auth_token=auth_token,
+            heavy_query_timeout=args.heavy_query_timeout,
+        )
+    except ModelStartupError as exc:
+        if args.debug:
+            raise
+        _exit_model_error(str(exc))
     # A wildcard bind address is not a usable Host header; open the loopback URL instead.
     open_host = "127.0.0.1" if is_wildcard else bare_host
     if ":" in open_host:  # IPv6 literal
         open_host = f"[{open_host}]"
     url = f"http://{open_host}:{args.port}"
-    print(f"Misha Genome Browser running at {url}")
+    if auth_token is not None:
+        url += f"/?token={auth_token}"
+    # Flush: with stdout redirected to a job log, the token URL must not sit in a buffer.
+    print(f"Misha Genome Browser running at {url}", flush=True)
 
-    if not args.no_open:
+    if not args.no_open and not _has_display():
+        print("No display detected; not opening a browser. Open the URL above yourself.", flush=True)
+    elif not args.no_open:
         def _open() -> None:
             time.sleep(0.8)
             webbrowser.open(url)

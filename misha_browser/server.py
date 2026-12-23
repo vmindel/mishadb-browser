@@ -3,26 +3,32 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import inspect
+import logging
+import re
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Annotated, Any
+from urllib.parse import quote, unquote_plus, urlsplit
 
 import yaml
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import HTTPConnection
 
-from .engine import MishaEngine, StaleRequestError
+from . import __version__
+from .engine import DEFAULT_HEAVY_QUERY_TIMEOUT, MishaEngine, StaleRequestError
 from .yaml_interop import export_misha_browser_yaml, import_misha_browser_yaml
 
 
 STATIC_DIR = Path(__file__).parent / "static"
+logger = logging.getLogger(__name__)
 
 # Host names accepted by default. Rejecting any other Host header blocks DNS-rebinding
 # attacks, where a malicious web page points its own domain at 127.0.0.1 to reach this
@@ -31,6 +37,17 @@ STATIC_DIR = Path(__file__).parent / "static"
 DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]", "testserver"]
 _UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _ALLOWED_PSSM_FMTS = frozenset({"iupac", "auto", "jaspar", "meme", "homer", "matrix"})
+_DEFAULT_SCHEME_PORTS = {"http": 80, "https": 443}
+# URL- and cookie-safe characters only, so a token never needs escaping anywhere.
+_AUTH_TOKEN_RE = re.compile(r"[A-Za-z0-9._~-]+")
+
+# Size caps (characters) on free-text request fields; far above anything the UI produces.
+MAX_NAME_CHARS = 1_000
+MAX_EXPR_CHARS = 20_000
+MAX_PSSM_CHARS = 2_000_000
+MAX_YAML_CHARS = 2_000_000
+NameStr = Annotated[str, Field(max_length=MAX_NAME_CHARS)]
+ExprStr = Annotated[str, Field(max_length=MAX_EXPR_CHARS)]
 
 
 def _parse_host_header(raw: str) -> tuple[str | None, int | None]:
@@ -129,7 +146,11 @@ class SameOriginCSRFMiddleware:
                     )
                     await resp(scope, receive, send)
                     return
-                if origin_port is not None and req_port is not None and origin_port != req_port:
+                if origin_port is None:
+                    origin_port = _DEFAULT_SCHEME_PORTS[parsed_origin.scheme.lower()]
+                if req_port is None:
+                    req_port = _DEFAULT_SCHEME_PORTS.get(scope.get("scheme", "http"), 80)
+                if origin_port != req_port:
                     resp = JSONResponse(
                         status_code=403,
                         content={"detail": "Cross-site state-changing request blocked."},
@@ -140,17 +161,138 @@ class SameOriginCSRFMiddleware:
         await self.app(scope, receive, send)
 
 
+def is_valid_auth_token(token: str) -> bool:
+    return _AUTH_TOKEN_RE.fullmatch(token) is not None
+
+
+def auth_cookie_name(token: str) -> str:
+    # Cookies are not port-scoped: naming them after the token keeps instances tunnelled
+    # to different localhost ports from overwriting each other.
+    return f"mb_auth_{hashlib.sha256(token.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _strip_token_param(query: bytes) -> bytes:
+    return b"&".join(
+        part
+        for part in query.split(b"&")
+        if unquote_plus(part.split(b"=", 1)[0].decode("latin-1")) != "token"
+    )
+
+
+_UNAUTHENTICATED_DETAIL = (
+    "Not authenticated. Open the tokenised URL (?token=...) printed by misha-browser at launch, "
+    "or send 'Authorization: Bearer <token>'."
+)
+# The script carries the URL fragment (shared view state) through the sign-in form.
+_UNAUTHENTICATED_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>misha-browser: token required</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1rem; line-height: 1.5; }
+input, button { font: inherit; padding: 0.3rem 0.6rem; }
+input { width: 22rem; max-width: 100%; }
+</style>
+</head>
+<body>
+<h1>Token required</h1>
+<p>Open the tokenised URL (<code>http://&hellip;/?token=&hellip;</code>) that <code>misha-browser</code>
+printed at launch, or paste the token below.</p>
+<form method="get" action="/">
+<input type="password" name="token" aria-label="Access token" autocomplete="off" required autofocus>
+<button type="submit">Open</button>
+</form>
+<script>document.forms[0].action = "/" + window.location.hash;</script>
+</body>
+</html>
+"""
+
+
+class TokenAuthMiddleware:
+    """Require a secret token (cookie, Bearer header or ``?token=``) on every HTTP request."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._token = token.encode("utf-8")
+        self.cookie_name = auth_cookie_name(token)
+
+    def _matches(self, candidate: str) -> bool:
+        # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+        return hmac.compare_digest(candidate.encode("utf-8", "replace"), self._token)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope.get("type") != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+
+        conn = HTTPConnection(scope)
+        query_tokens = conn.query_params.getlist("token")
+        query_ok = any(self._matches(t) for t in query_tokens)
+        if query_tokens:
+            # Nothing downstream needs the secret; this also keeps it out of the access log.
+            scope["query_string"] = _strip_token_param(scope.get("query_string", b""))
+
+        if query_ok and scope.get("method") == "GET":
+            # Move the token from the address bar into a cookie. Exactly one leading slash,
+            # so the Location can never be read as protocol-relative (//other-host).
+            location = "/" + quote(scope["path"].lstrip("/"))
+            if scope["query_string"]:
+                location += "?" + scope["query_string"].decode("latin-1")
+            redirect = Response(
+                status_code=303,
+                headers={"Location": location, "Cache-Control": "no-store"},
+            )
+            redirect.set_cookie(
+                self.cookie_name,
+                self._token.decode("utf-8"),
+                path="/",
+                httponly=True,
+                samesite="strict",
+            )
+            await redirect(scope, receive, send)
+            return
+
+        scheme, _, bearer = conn.headers.get("authorization", "").partition(" ")
+        if (
+            query_ok
+            or self._matches(conn.cookies.get(self.cookie_name, ""))
+            or (scheme.lower() == "bearer" and self._matches(bearer.strip()))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {"Cache-Control": "no-store", "WWW-Authenticate": "Bearer"}
+        path = scope.get("path", "")
+        denied: Response
+        if path == "/api" or path.startswith("/api/"):
+            denied = JSONResponse(
+                status_code=401, content={"detail": _UNAUTHENTICATED_DETAIL}, headers=headers
+            )
+        else:
+            denied = HTMLResponse(status_code=401, content=_UNAUTHENTICATED_HTML, headers=headers)
+        await denied(scope, receive, send)
+
+
+class ModelStartupError(RuntimeError):
+    """A model requested at launch failed to load."""
+
+
 class SignalTrackRequest(BaseModel):
     id: str
     kind: str = "track"  # "track" | "expr" | "pwm" | "heatmap" | "model"
-    track: str | None = None
-    tracks: list[str] | None = None
-    expr: str | None = None
-    pssm_id: str | None = None
-    model_alias: str | None = None
-    head: str | None = None
-    edit_id: str | None = None
-    vtrack_name: str | None = None
+    track: ExprStr | None = None
+    tracks: list[ExprStr] | None = None
+    expr: ExprStr | None = None
+    pssm_id: NameStr | None = None
+    model_alias: NameStr | None = None
+    head: NameStr | None = None
+    edit_id: NameStr | None = None
+    vtrack_name: NameStr | None = None
     stride: int | None = Field(default=None, ge=1)
     strand_mode: str = "bidirect"  # "bidirect" | "fwd" | "rev"
     prior: float | None = Field(default=None, gt=0.0, lt=0.5, allow_inf_nan=False)
@@ -171,18 +313,18 @@ class SignalsQueryRequest(BaseModel):
 
 
 class VTrackCreateRequest(BaseModel):
-    name: str
-    src: str | None = None
+    name: NameStr
+    src: ExprStr | None = None
     func: str = "avg"
     sshift: int = 0
     eshift: int = 0
     params: Any = None
-    kmer: str | None = None
+    kmer: ExprStr | None = None
     strand: int | None = None
 
 
 class QuantileRequest(BaseModel):
-    expr: str = Field(..., min_length=1)
+    expr: str = Field(..., min_length=1, max_length=MAX_EXPR_CHARS)
     percentile: float = Field(default=0.99, ge=0.0, le=1.0, allow_inf_nan=False)
     chrom: str | None = None
     nan_as_zero: bool = False
@@ -191,8 +333,8 @@ class QuantileRequest(BaseModel):
 
 class PssmCreateRequest(BaseModel):
     fmt: str = "iupac"  # "iupac" | "auto" | "jaspar" | "meme" | "homer" | "matrix"
-    content: str
-    name: str | None = None
+    content: str = Field(..., max_length=MAX_PSSM_CHARS)
+    name: NameStr | None = None
     prior: float = Field(default=0.01, gt=0.0, lt=0.5, allow_inf_nan=False)
 
     @field_validator("fmt")
@@ -207,11 +349,11 @@ class PssmCreateRequest(BaseModel):
 
 
 class ScreenRequest(BaseModel):
-    expr: str = Field(..., min_length=1)
+    expr: str = Field(..., min_length=1, max_length=MAX_EXPR_CHARS)
     chrom: str | None = None
     iterator: int = Field(default=20, ge=1, le=1_000_000)
     max_regions: int = Field(default=500, ge=1, le=2_000)
-    rank_track: str | None = None
+    rank_track: ExprStr | None = None
 
 
 class YamlExportRequest(BaseModel):
@@ -219,7 +361,7 @@ class YamlExportRequest(BaseModel):
 
 
 class YamlImportRequest(BaseModel):
-    yaml: str
+    yaml: str = Field(..., max_length=MAX_YAML_CHARS)
 
 
 class ModelDiscoverRequest(BaseModel):
@@ -229,7 +371,7 @@ class ModelDiscoverRequest(BaseModel):
 class ModelLoadRequest(BaseModel):
     adapter: str = "cuthead"  # "cuthead" | "cuthead_runs" | "cherimoya" | "alphagenome"
     path: str
-    alias: str | None = None
+    alias: NameStr | None = None
     cond: int | str = 0
     bias_center: str | float | None = None
     track_idx: int = Field(default=0, ge=0)
@@ -246,7 +388,7 @@ class ModelLoadRequest(BaseModel):
     amp_dtype: str | None = None
     batch_size: int | None = Field(default=None, ge=1, le=1024)
     stride: int | None = Field(default=None, ge=1)
-    names: list[str] | None = None
+    names: list[NameStr] | None = None
     allow_unsafe_pickle: bool = False
 
 
@@ -265,9 +407,9 @@ class ModelUpdateRequest(BaseModel):
 
 
 class ModelVTrackCreateRequest(BaseModel):
-    head: str | None = None
-    heads: list[str] | None = None
-    name: str | None = None
+    head: NameStr | None = None
+    heads: list[NameStr] | None = None
+    name: NameStr | None = None
     func: str = "avg"
     stride: int | None = None
     edit_id: str | None = None
@@ -285,8 +427,8 @@ class ModelSettingsRequest(BaseModel):
 
 
 class SeqEditCreateRequest(BaseModel):
-    name: str | None = None
-    edit_id: str | None = None
+    name: NameStr | None = None
+    edit_id: NameStr | None = None
     anchor: str | None = "center"
     ops: list[dict[str, Any]]
 
@@ -310,8 +452,8 @@ class DbSwitchRequest(BaseModel):
 
 class FragmentLoadRequest(BaseModel):
     path: str
-    alias: str | None = None
-    names: list[str] | None = None
+    alias: NameStr | None = None
+    names: list[NameStr] | None = None
 
 
 class FragmentTrackQuerySpec(BaseModel):
@@ -395,8 +537,16 @@ def create_app(
     initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
     allow_runtime_db_switch: bool = True,
     db_root: str | Path | None = None,
+    auth_token: str | None = None,
+    heavy_query_timeout: float | None = DEFAULT_HEAVY_QUERY_TIMEOUT,
 ) -> FastAPI:
-    """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check."""
+    """Build the app. ``allowed_hosts=None`` means localhost only; ``["*"]`` disables the check.
+
+    With ``auth_token`` set, every HTTP request must carry it (see ``TokenAuthMiddleware``).
+    ``heavy_query_timeout`` is in seconds; ``0`` or ``None`` removes the limit.
+    """
+    if auth_token is not None and not is_valid_auth_token(auth_token):
+        raise ValueError("auth_token must be non-empty and use only A-Z a-z 0-9 . _ ~ -")
     engine = MishaEngine(
         db_path=db_path,
         datasets=datasets,
@@ -410,14 +560,31 @@ def create_app(
         default_model_device=default_model_device,
         default_model_amp=default_model_amp,
         allow_unsafe_pickle=allow_unsafe_pickle,
-        initial_models=initial_models,
         frags_root=frags_root,
         initial_frag_stores=initial_frag_stores,
         allow_runtime_db_switch=allow_runtime_db_switch,
         db_root=db_root,
+        heavy_query_timeout=heavy_query_timeout,
     )
+    # Launch-time models are loaded here (not in MishaEngine) so a failure names the model.
+    for alias, obj in (initial_models or {}).items():
+        try:
+            engine.register_model_object(alias, obj)
+        except Exception as exc:
+            engine.shutdown()
+            raise ModelStartupError(
+                f"Failed to load model '{alias}': {type(exc).__name__}: {exc}"
+            ) from exc
     for spec in initial_model_specs or []:
-        engine.load_model(from_cli=True, **spec)
+        try:
+            engine.load_model(from_cli=True, **spec)
+        except Exception as exc:
+            engine.shutdown()
+            label = spec.get("alias") or spec.get("path")
+            raise ModelStartupError(
+                f"Failed to load model '{label}' (adapter={spec.get('adapter')}, "
+                f"path={spec.get('path')}): {type(exc).__name__}: {exc}"
+            ) from exc
 
     initial_session: dict[str, Any] | None = None
     initial_warnings: list[str] = []
@@ -439,7 +606,7 @@ def create_app(
 
     app_kwargs: dict[str, Any] = {
         "title": "Misha Genome Browser",
-        "version": "0.1.0",
+        "version": __version__,
         "lifespan": lifespan,
     }
     if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
@@ -462,9 +629,20 @@ def create_app(
     app.add_middleware(GZipMiddleware, minimum_size=1000)
     # Block cross-site state-changing browser requests (CSRF) even when Host is trusted.
     app.add_middleware(SameOriginCSRFMiddleware)
+    # The last middleware added runs first: TrustedHost -> token auth -> CSRF -> GZip.
+    if auth_token is not None:
+        app.add_middleware(TokenAuthMiddleware, token=auth_token)
     hosts = allowed_hosts if allowed_hosts is not None else DEFAULT_ALLOWED_HOSTS
     if "*" not in hosts:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    def internal_error(where: str) -> HTTPException:
+        # Call from an except block: the traceback goes to the server log, not to the client.
+        logger.exception("Unexpected error in %s", where)
+        return HTTPException(
+            status_code=500,
+            detail=f"Internal server error in {where}; see the server log for details.",
+        )
 
     def view_token(client: str | None, seq: int | None):
         return engine.note_view_request(client, seq)
@@ -603,8 +781,8 @@ def create_app(
             raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/signals")
 
     @app.get("/api/sequence")
     def api_sequence(
@@ -649,7 +827,7 @@ def create_app(
 
     @app.get("/api/intervals")
     def api_intervals(
-        name: str = Query(...),
+        name: str = Query(..., max_length=MAX_NAME_CHARS),
         chrom: str = Query(...),
         start: int = Query(...),
         end: int = Query(...),
@@ -667,7 +845,7 @@ def create_app(
 
     @app.get("/api/search")
     def api_search(
-        q: str = Query(..., min_length=1),
+        q: str = Query(..., min_length=1, max_length=MAX_NAME_CHARS),
         limit: int = Query(default=20, ge=1, le=50),
     ) -> dict[str, Any]:
         try:
@@ -792,8 +970,8 @@ def create_app(
             raise stale(exc)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/pssm/hits")
 
     @app.get("/api/models")
     def api_list_models() -> dict[str, Any]:
@@ -992,7 +1170,7 @@ def create_app(
                     pass
             if isinstance(exc, (ValueError, RuntimeError)):
                 raise HTTPException(status_code=400, detail=str(exc))
-            raise
+            raise internal_error("model virtual track creation")
 
     @app.get("/api/edits")
     def api_list_edits() -> dict[str, Any]:

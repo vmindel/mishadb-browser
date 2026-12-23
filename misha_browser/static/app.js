@@ -106,6 +106,9 @@
     hicAbortCtrl: null,
     hicFetchTimer: null,
     hicViewSeq: 0,
+    fetchedWidthPx: 0, // canvas width the last viewport fetch was binned for
+    resizeTimer: null,
+    statusNotice: "", // appended once to the next completed viewport fetch status
     mlDiscoveredRuns: [],
     data: {
       cytobands: null,
@@ -304,18 +307,21 @@
 
   function clampRegion(chrom, start, end) {
     const size = state.chromSizes[chrom] || 1000000;
-    const ns = Number(start);
-    const ne = Number(end);
+    // Number() throws on objects such as {"toString":null}, so they are not passed to it.
+    const num = (v) => (v !== null && typeof v === "object" ? NaN : Number(v));
+    const ns = num(start);
+    const ne = num(end);
     if (!Number.isFinite(ns) || !Number.isFinite(ne)) {
       return { chrom, start: 0, end: Math.max(1, Math.min(50000, size)) };
     }
     let s = Math.round(ns);
     let e = Math.round(ne);
     if (s > e) [s, e] = [e, s];
-    if (e - s < 20) {
+    // Same 10 bp minimum as the server's clamp_region.
+    if (e - s < 10) {
       const mid = Math.floor((s + e) / 2);
-      s = mid - 10;
-      e = mid + 10;
+      s = mid - 5;
+      e = mid + 5;
     }
     if (s < 0) {
       e = Math.min(size, e - s);
@@ -910,7 +916,7 @@
   function zoomBy(factor, anchorFrac = 0.5) {
     const span = state.end - state.start;
     const anchor = state.start + span * anchorFrac;
-    const newSpan = Math.max(20, Math.min(state.chromSizes[state.chrom] || 1e9, span * factor));
+    const newSpan = Math.max(10, Math.min(state.chromSizes[state.chrom] || 1e9, span * factor));
     const ns = anchor - newSpan * anchorFrac;
     const ne = ns + newSpan;
     navigateTo(state.chrom, ns, ne, { pushHistory: false, immediate: false });
@@ -997,6 +1003,18 @@
     return [...used.values()];
   }
 
+  // Forget everything cached for a track that no longer exists.
+  function dropTrackData(id) {
+    delete state.data.signals[id];
+    delete state.data.fragments[id];
+    if (state.data.hic) delete state.data.hic[id];
+    delete state.data.pssmHits[id];
+    delete state.modelPending[id];
+    delete state.model2dPending[id];
+    if (state.hicPending) delete state.hicPending[id];
+    delete state.hitBoxes[id];
+  }
+
   function pruneTracksReferencingVtracks(removedVtNames, extraMatchFn = null) {
     const vtSet = new Set(removedVtNames || []);
     const removedIds = [];
@@ -1031,14 +1049,7 @@
     });
     for (const tid of removedIds) {
       if (state.activePopoverTrackId === tid) closeTrackPopover();
-      delete state.data.signals[tid];
-      delete state.data.fragments[tid];
-      if (state.data.hic) delete state.data.hic[tid];
-      delete state.data.pssmHits[tid];
-      delete state.modelPending[tid];
-      delete state.model2dPending[tid];
-      if (state.hicPending) delete state.hicPending[tid];
-      delete state.hitBoxes[tid];
+      dropTrackData(tid);
     }
     if (mutated) normalizeTrackGroupContiguity();
     return { removedIds, mutated };
@@ -1101,40 +1112,66 @@
     }
   }
 
-  function scheduleModelFetch(modelTracks, chrom, start, end, widthPx, delayMs) {
-    if (state.modelFetchTimer) clearTimeout(state.modelFetchTimer);
-    if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
-    state.modelPending = {};
-    if (!modelTracks || modelTracks.length === 0) {
+  // Cancels one of the decoupled viewport fetches ("model", "model2d" or "hic"): its debounce
+  // timer, in-flight request and pending markers. The *ViewSeq counter is deliberately kept,
+  // because the server drops requests whose sequence number goes backwards.
+  function cancelKindFetch(kind) {
+    if (state[`${kind}FetchTimer`]) {
+      clearTimeout(state[`${kind}FetchTimer`]);
+      state[`${kind}FetchTimer`] = null;
+    }
+    if (state[`${kind}AbortCtrl`]) state[`${kind}AbortCtrl`].abort();
+    state[`${kind}Pending`] = {};
+  }
+
+  // Cancels everything in flight for the current viewport (session restore, reset, DB switch).
+  function cancelViewportFetches() {
+    if (state.fetchTimer) {
+      clearTimeout(state.fetchTimer);
+      state.fetchTimer = null;
+    }
+    if (state.abortCtrl) state.abortCtrl.abort();
+    cancelKindFetch("model");
+    cancelKindFetch("model2d");
+    cancelKindFetch("hic");
+    state.statusNotice = "";
+  }
+
+  // Shared body of the model, model-2D and Hi-C fetches. They run apart from the batched
+  // fetch so that slow inference never blocks panning.
+  function scheduleKindFetch(spec, tracks, chrom, start, end, widthPx, delayMs) {
+    const { kind, client, url, dataKey, label, toReq } = spec;
+    const pendingKey = `${kind}Pending`;
+    cancelKindFetch(kind);
+    if (!tracks || tracks.length === 0) {
       updateTrackBadges();
       redrawAll();
       return;
     }
-    const submittedIds = modelTracks.map((t) => t.id);
-    for (const id of submittedIds) state.modelPending[id] = true;
+    for (const t of tracks) state[pendingKey][t.id] = true;
     updateTrackBadges();
     redrawAll();
 
     const run = async () => {
       const liveSet = new Set(state.tracks.map((t) => t.id));
-      const liveTracks = modelTracks.filter((t) => liveSet.has(t.id));
+      const liveTracks = tracks.filter((t) => liveSet.has(t.id));
       const liveIds = liveTracks.map((t) => t.id);
       if (liveTracks.length === 0) {
-        state.modelPending = {};
+        state[pendingKey] = {};
         updateTrackBadges();
         redrawAll();
         return;
       }
-      state.modelPending = {};
-      for (const id of liveIds) state.modelPending[id] = true;
+      state[pendingKey] = {};
+      for (const id of liveIds) state[pendingKey][id] = true;
 
       const ctrl = new AbortController();
-      state.modelAbortCtrl = ctrl;
+      state[`${kind}AbortCtrl`] = ctrl;
       const sig = ctrl.signal;
-      state.modelViewSeq += 1;
+      state[`${kind}ViewSeq`] += 1;
       const viewHeaders = {
-        "X-View-Client": `${VIEW_CLIENT_ID}:ml`,
-        "X-View-Seq": String(state.modelViewSeq),
+        "X-View-Client": `${VIEW_CLIENT_ID}:${client}`,
+        "X-View-Seq": String(state[`${kind}ViewSeq`]),
       };
       const t0 = performance.now();
       const payload = {
@@ -1142,10 +1179,10 @@
         start,
         end,
         width_px: widthPx,
-        tracks: liveTracks.map(buildSignalTrackReq),
+        tracks: liveTracks.map(toReq),
       };
       try {
-        const res = await apiJson("/api/signals", {
+        const res = await apiJson(url, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...viewHeaders },
           body: JSON.stringify(payload),
@@ -1153,16 +1190,16 @@
         });
         if (sig.aborted) return;
         const stillAlive = new Set(state.tracks.map((t) => t.id));
-        for (const id of liveIds) delete state.modelPending[id];
+        for (const id of liveIds) delete state[pendingKey][id];
         for (const tr of res.tracks || []) {
           if (stillAlive.has(tr.id)) {
-            state.data.signals[tr.id] = tr;
+            state.data[dataKey][tr.id] = tr;
           }
         }
         applyModelStats(res.model_stats);
         const ms = Math.round(performance.now() - t0);
         setStatus(
-          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 ML ${liveTracks.length} track${liveTracks.length === 1 ? "" : "s"} in ${ms} ms`
+          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 ${label} ${liveTracks.length} track${liveTracks.length === 1 ? "" : "s"} in ${ms} ms`
         );
         updateTrackBadges();
         redrawAll();
@@ -1170,216 +1207,64 @@
         if (sig.aborted || err.name === "AbortError" || err.name === "StaleError") return;
         const stillAlive = new Set(state.tracks.map((t) => t.id));
         for (const id of liveIds) {
-          delete state.modelPending[id];
+          delete state[pendingKey][id];
           if (stillAlive.has(id)) {
-            state.data.signals[id] = { id, error: err.message };
+            state.data[dataKey][id] = { id, error: err.message };
           }
         }
         updateTrackBadges();
         redrawAll();
-        setStatus(`ML query error: ${err.message}`);
+        setStatus(`${label} query error: ${err.message}`);
       }
     };
 
     if (delayMs <= 0) run();
-    else state.modelFetchTimer = setTimeout(run, delayMs);
+    else state[`${kind}FetchTimer`] = setTimeout(run, delayMs);
+  }
+
+  function scheduleModelFetch(modelTracks, chrom, start, end, widthPx, delayMs) {
+    const spec = { kind: "model", client: "ml", url: "/api/signals", dataKey: "signals", label: "ML", toReq: buildSignalTrackReq };
+    scheduleKindFetch(spec, modelTracks, chrom, start, end, widthPx, delayMs);
   }
 
   function scheduleModel2dFetch(tracks2d, chrom, start, end, widthPx, delayMs) {
-    if (state.model2dFetchTimer) clearTimeout(state.model2dFetchTimer);
-    if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
-    state.model2dPending = {};
-    if (!tracks2d || tracks2d.length === 0) {
-      updateTrackBadges();
-      redrawAll();
-      return;
-    }
-    const submittedIds = tracks2d.map((t) => t.id);
-    for (const id of submittedIds) state.model2dPending[id] = true;
-    updateTrackBadges();
-    redrawAll();
-
-    const run = async () => {
-      const liveSet = new Set(state.tracks.map((t) => t.id));
-      const liveTracks = tracks2d.filter((t) => liveSet.has(t.id));
-      const liveIds = liveTracks.map((t) => t.id);
-      if (liveTracks.length === 0) {
-        state.model2dPending = {};
-        updateTrackBadges();
-        redrawAll();
-        return;
-      }
-      state.model2dPending = {};
-      for (const id of liveIds) state.model2dPending[id] = true;
-
-      const ctrl = new AbortController();
-      state.model2dAbortCtrl = ctrl;
-      const sig = ctrl.signal;
-      state.model2dViewSeq += 1;
-      const viewHeaders = {
-        "X-View-Client": `${VIEW_CLIENT_ID}:ml2d`,
-        "X-View-Seq": String(state.model2dViewSeq),
-      };
-      const t0 = performance.now();
-      const payload = {
-        chrom,
-        start,
-        end,
-        width_px: widthPx,
-        tracks: liveTracks.map((t) => ({
-          id: t.id,
-          model_alias: t.modelAlias,
-          feature: t.feature || "cuts",
-          min_len: Number(t.minLen ?? 20),
-          max_len: Number(t.maxLen ?? 300),
-          bias_free: !!t.biasFree,
-          scale: t.scale || "expected",
-          edit_id: t.editId || null,
-          diff_mode: !!t.diffMode && !!t.editId,
-        })),
-      };
-      try {
-        const res = await apiJson("/api/models/vplot2d", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...viewHeaders },
-          body: JSON.stringify(payload),
-          signal: sig,
-        });
-        if (sig.aborted) return;
-        const stillAlive = new Set(state.tracks.map((t) => t.id));
-        for (const id of liveIds) delete state.model2dPending[id];
-        for (const tr of res.tracks || []) {
-          if (stillAlive.has(tr.id)) {
-            state.data.fragments[tr.id] = tr;
-          }
-        }
-        applyModelStats(res.model_stats);
-        const ms = Math.round(performance.now() - t0);
-        setStatus(
-          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 ML 2D ${liveTracks.length} track${liveTracks.length === 1 ? "" : "s"} in ${ms} ms`
-        );
-        updateTrackBadges();
-        redrawAll();
-      } catch (err) {
-        if (sig.aborted || err.name === "AbortError" || err.name === "StaleError") return;
-        const stillAlive = new Set(state.tracks.map((t) => t.id));
-        for (const id of liveIds) {
-          delete state.model2dPending[id];
-          if (stillAlive.has(id)) {
-            state.data.fragments[id] = { id, error: err.message };
-          }
-        }
-        updateTrackBadges();
-        redrawAll();
-        setStatus(`ML 2D query error: ${err.message}`);
-      }
-    };
-
-    if (delayMs <= 0) run();
-    else state.model2dFetchTimer = setTimeout(run, delayMs);
+    const toReq = (t) => ({
+      id: t.id,
+      model_alias: t.modelAlias,
+      feature: t.feature || "cuts",
+      min_len: Number(t.minLen ?? 20),
+      max_len: Number(t.maxLen ?? 300),
+      bias_free: !!t.biasFree,
+      scale: t.scale || "expected",
+      edit_id: t.editId || null,
+      diff_mode: !!t.diffMode && !!t.editId,
+    });
+    const spec = { kind: "model2d", client: "ml2d", url: "/api/models/vplot2d", dataKey: "fragments", label: "ML 2D", toReq };
+    scheduleKindFetch(spec, tracks2d, chrom, start, end, widthPx, delayMs);
   }
 
   function scheduleHicFetch(hicTracks, chrom, start, end, widthPx, delayMs) {
-    if (state.hicFetchTimer) clearTimeout(state.hicFetchTimer);
-    if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
-    state.hicPending = {};
-    if (!hicTracks || hicTracks.length === 0) {
-      updateTrackBadges();
-      redrawAll();
-      return;
-    }
-    const submittedIds = hicTracks.map((t) => t.id);
-    for (const id of submittedIds) state.hicPending[id] = true;
-    updateTrackBadges();
-    redrawAll();
-
-    const run = async () => {
-      const liveSet = new Set(state.tracks.map((t) => t.id));
-      const liveTracks = hicTracks.filter((t) => liveSet.has(t.id));
-      const liveIds = liveTracks.map((t) => t.id);
-      if (liveTracks.length === 0) {
-        state.hicPending = {};
-        updateTrackBadges();
-        redrawAll();
-        return;
-      }
-      state.hicPending = {};
-      for (const id of liveIds) state.hicPending[id] = true;
-
-      const ctrl = new AbortController();
-      state.hicAbortCtrl = ctrl;
-      const sig = ctrl.signal;
-      state.hicViewSeq += 1;
-      const viewHeaders = {
-        "X-View-Client": `${VIEW_CLIENT_ID}:hic`,
-        "X-View-Seq": String(state.hicViewSeq),
-      };
-      const t0 = performance.now();
-      const payload = {
-        chrom,
-        start,
-        end,
-        width_px: widthPx,
-        tracks: liveTracks.map((t) =>
-          t.kind === "model_hic"
-            ? {
-                id: t.id,
-                kind: "model_hic",
-                model_alias: t.modelAlias,
-                head: t.head || "contact_maps:mean",
-                edit_id: t.editId || null,
-                diff_mode: !!t.diffMode && !!t.editId,
-              }
-            : {
-                id: t.id,
-                kind: "misha_2d",
-                track: t.track,
-                binsize: t.binsize ?? "auto",
-                func: t.func || "auto",
-                norm: t.norm || "none",
-                max_dist: t.maxDist && t.maxDist !== "auto" && t.maxDist !== "full" ? Number(t.maxDist) : null,
-              }
-        ),
-      };
-      try {
-        const res = await apiJson("/api/hic", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...viewHeaders },
-          body: JSON.stringify(payload),
-          signal: sig,
-        });
-        if (sig.aborted) return;
-        const stillAlive = new Set(state.tracks.map((t) => t.id));
-        for (const id of liveIds) delete state.hicPending[id];
-        for (const tr of res.tracks || []) {
-          if (stillAlive.has(tr.id)) {
-            state.data.hic[tr.id] = tr;
+    const toReq = (t) =>
+      t.kind === "model_hic"
+        ? {
+            id: t.id,
+            kind: "model_hic",
+            model_alias: t.modelAlias,
+            head: t.head || "contact_maps:mean",
+            edit_id: t.editId || null,
+            diff_mode: !!t.diffMode && !!t.editId,
           }
-        }
-        applyModelStats(res.model_stats);
-        const ms = Math.round(performance.now() - t0);
-        setStatus(
-          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 Hi-C ${liveTracks.length} track${liveTracks.length === 1 ? "" : "s"} in ${ms} ms`
-        );
-        updateTrackBadges();
-        redrawAll();
-      } catch (err) {
-        if (sig.aborted || err.name === "AbortError" || err.name === "StaleError") return;
-        const stillAlive = new Set(state.tracks.map((t) => t.id));
-        for (const id of liveIds) {
-          delete state.hicPending[id];
-          if (stillAlive.has(id)) {
-            state.data.hic[id] = { id, error: err.message };
-          }
-        }
-        updateTrackBadges();
-        redrawAll();
-        setStatus(`Hi-C query error: ${err.message}`);
-      }
-    };
-
-    if (delayMs <= 0) run();
-    else state.hicFetchTimer = setTimeout(run, delayMs);
+        : {
+            id: t.id,
+            kind: "misha_2d",
+            track: t.track,
+            binsize: t.binsize ?? "auto",
+            func: t.func || "auto",
+            norm: t.norm || "none",
+            max_dist: t.maxDist && t.maxDist !== "auto" && t.maxDist !== "full" ? Number(t.maxDist) : null,
+          };
+    const spec = { kind: "hic", client: "hic", url: "/api/hic", dataKey: "hic", label: "Hi-C", toReq };
+    scheduleKindFetch(spec, hicTracks, chrom, start, end, widthPx, delayMs);
   }
 
   async function fetchViewportData(immediate = true) {
@@ -1397,6 +1282,7 @@
     const end = state.end;
     const span = end - start;
     const widthPx = getCanvasWidth();
+    state.fetchedWidthPx = widthPx;
 
     const t0 = performance.now();
     state.isLoading = true;
@@ -1599,8 +1485,10 @@
       if (sig.aborted) return;
       state.isLoading = false;
       const ms = Math.round(performance.now() - t0);
+      const notice = state.statusNotice ? ` \u2022 ${state.statusNotice}` : "";
+      state.statusNotice = "";
       setStatus(
-        `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(span)}) \u2022 ${state.tracks.length} tracks \u2022 ${ms} ms`
+        `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(span)}) \u2022 ${state.tracks.length} tracks \u2022 ${ms} ms${notice}`
       );
       updateTrackBadges();
       redrawAll();
@@ -2523,12 +2411,7 @@
       // Clean up cached data for removed members.
       for (const old of existingMembers) {
         if (!keptIds.has(old.id)) {
-          delete state.data.signals[old.id];
-          delete state.data.fragments[old.id];
-          delete state.data.pssmHits[old.id];
-          delete state.modelPending[old.id];
-          delete state.model2dPending[old.id];
-          delete state.hitBoxes[old.id];
+          dropTrackData(old.id);
           if (state.activePopoverTrackId === old.id) closeTrackPopover();
         }
       }
@@ -2605,14 +2488,7 @@
     state.tracks = state.tracks.filter((t) => t.groupId !== groupId);
     delete state.trackGroups[groupId];
     for (const id of removedIds) {
-      delete state.data.signals[id];
-      delete state.data.fragments[id];
-      if (state.data.hic) delete state.data.hic[id];
-      delete state.data.pssmHits[id];
-      delete state.modelPending[id];
-      delete state.model2dPending[id];
-      if (state.hicPending) delete state.hicPending[id];
-      delete state.hitBoxes[id];
+      dropTrackData(id);
       if (state.activePopoverTrackId === id) closeTrackPopover();
     }
     renderTrackList();
@@ -2677,39 +2553,13 @@
   function removeTrack(id) {
     markUserEdited();
     state.tracks = state.tracks.filter((t) => t.id !== id);
-    delete state.data.signals[id];
-    delete state.data.fragments[id];
-    if (state.data.hic) delete state.data.hic[id];
-    delete state.data.pssmHits[id];
-    delete state.modelPending[id];
-    delete state.model2dPending[id];
-    if (state.hicPending) delete state.hicPending[id];
-    delete state.hitBoxes[id];
+    dropTrackData(id);
     if (state.activePopoverTrackId === id) closeTrackPopover();
     normalizeTrackGroupContiguity();
-    if (!state.tracks.some((t) => isModelSignalTrack(t))) {
-      if (state.modelFetchTimer) {
-        clearTimeout(state.modelFetchTimer);
-        state.modelFetchTimer = null;
-      }
-      if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
-      state.modelPending = {};
-    }
-    if (!state.tracks.some((t) => t.kind === "model_2d")) {
-      if (state.model2dFetchTimer) {
-        clearTimeout(state.model2dFetchTimer);
-        state.model2dFetchTimer = null;
-      }
-      if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
-      state.model2dPending = {};
-    }
+    if (!state.tracks.some((t) => isModelSignalTrack(t))) cancelKindFetch("model");
+    if (!state.tracks.some((t) => t.kind === "model_2d")) cancelKindFetch("model2d");
     if (!state.tracks.some((t) => t.kind === "hic" || t.kind === "model_hic")) {
-      if (state.hicFetchTimer) {
-        clearTimeout(state.hicFetchTimer);
-        state.hicFetchTimer = null;
-      }
-      if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
-      state.hicPending = {};
+      cancelKindFetch("hic");
       state.hicHoverAnchors = null;
     }
     renderTrackList();
@@ -5260,6 +5110,14 @@
     tip.style.top = `${Math.max(8, top)}px`;
   }
 
+  // `match_seq` reads along the motif (reverse complement for minus-strand hits); `seq` is
+  // always the plus strand. Label whichever is shown so the orientation is unambiguous.
+  function hitSequenceForDisplay(h) {
+    return h.match_seq
+      ? { label: "Sequence (motif 5'\u21923')", seq: h.match_seq }
+      : { label: "Sequence (+ strand)", seq: h.seq };
+  }
+
   function updateHoverTooltip(trackId, x, y, coord, clientX, clientY, canvasH = 80) {
     if (!trackId) {
       hideTooltip();
@@ -5363,9 +5221,10 @@
       }
       const h = box.hit;
       const hasModels = (state.meta?.models || []).length > 0;
+      const shown = hitSequenceForDisplay(h);
       const html = `
         <div class="tooltip-title">${escapeHtml(t.label)} (${h.strand > 0 ? "+" : "-"} strand)</div>
-        <div class="tooltip-kv"><span class="tooltip-k">Sequence</span><span style="color:#38bdf8;font-weight:700;">${escapeHtml(h.seq)}</span></div>
+        <div class="tooltip-kv"><span class="tooltip-k">${shown.label}</span><span style="color:#38bdf8;font-weight:700;">${escapeHtml(shown.seq)}</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Coords</span><span>${R.formatCoord(h.start)}-${R.formatCoord(h.end)} (${h.end - h.start} bp)</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Log-likelihood</span><span>${h.score}</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Match</span><span>${Math.round(h.rel_score * 100)}% of consensus</span></div>
@@ -5841,9 +5700,7 @@
             });
             for (const tid of removedIds) {
               if (state.activePopoverTrackId === tid) closeTrackPopover();
-              delete state.data.signals[tid];
-              delete state.data.pssmHits[tid];
-              delete state.hitBoxes[tid];
+              dropTrackData(tid);
             }
             renderPssmSidebar();
             markUserEdited();
@@ -8161,6 +8018,16 @@
     };
   }
 
+  // Disarm autosave and URL-hash writes that were scheduled for a session being abandoned.
+  function cancelPendingSaves() {
+    for (const key of ["saveTimer", "urlSyncTimer", "urlHashTimer"]) {
+      if (state[key]) {
+        clearTimeout(state[key]);
+        state[key] = null;
+      }
+    }
+  }
+
   function scheduleAutoSave() {
     if (!state.sessionReady || state.suppressAutoSaveUntilEdit) return;
     if (state.saveTimer) clearTimeout(state.saveTimer);
@@ -8187,28 +8054,63 @@
     } catch (_) {}
   }
 
+  /* Session files, share links and autosaves are untrusted input. */
+  function isSessionEntry(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
+  }
+
+  function sessionEntries(list, what, warnings) {
+    if (list === undefined || list === null) return [];
+    if (!Array.isArray(list)) {
+      warnings.push(`Ignored malformed ${what} list`);
+      return [];
+    }
+    const out = list.filter(isSessionEntry);
+    const bad = list.length - out.length;
+    if (bad > 0) warnings.push(`Skipped ${bad} malformed ${what} ${bad === 1 ? "entry" : "entries"}`);
+    return out;
+  }
+
+  /* The locus of a session, autosave or share link as {chrom, start, end}, or null when the
+     chromosome is unknown or a coordinate is not a number, so callers use their own default. */
+  function sessionLocusOrNull(locus) {
+    const chrom = resolveChromName(locus?.chrom);
+    if (!chrom || !Object.prototype.hasOwnProperty.call(state.chromSizes, chrom)) return null;
+    // Only numbers and numeric strings: Number() would turn null, [] or true into 0 or 1.
+    const num = (v) => (typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? safeNum(v, NaN) : NaN);
+    const start = num(locus.start);
+    const end = num(locus.end);
+    return Number.isFinite(start) && Number.isFinite(end) ? { chrom, start, end } : null;
+  }
+
+  // Display defaults shared by restored line/area signal tracks.
+  function applySignalDisplayDefaults(t, style = "area") {
+    t.style = t.style || style;
+    t.scaleMode = t.scaleMode || "auto";
+    t.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(t.smoothWindow, 0))));
+    t.zscore = !!t.zscore;
+    t.hlines = Array.isArray(t.hlines) ? t.hlines.filter(isSessionEntry) : [];
+  }
+
+  // Display defaults shared by restored experimental and predicted Hi-C tracks.
+  function applyHicDisplayDefaults(t) {
+    t.displayMode = ["triangle", "arcs", "both"].includes(t.displayMode) ? t.displayMode : "triangle";
+    t.arcTopK = Math.max(10, Math.min(500, Math.trunc(safeNum(t.arcTopK, 80))));
+    t.arcRank = t.arcRank === "raw" ? "raw" : "enriched";
+    t.orientation = t.orientation === "inverted" ? "inverted" : "upright";
+    t.maxDist = t.maxDist ?? "auto";
+    t.transform = t.transform === "log1p" ? "log1p" : "none";
+    t.scaleMode = t.scaleMode || "p98";
+    t.contrast = Math.max(0.25, Math.min(4, safeNum(t.contrast, 1.0)));
+  }
+
   async function applySession(sess, { restoreLocus = true, allowEditOverwrite = false, fromShareHash = false, isUserImport = false } = {}) {
     if (!sess || !Array.isArray(sess.tracks)) return false;
     state.sessionReady = false;
     if (isUserImport) state.suppressAutoSaveUntilEdit = false;
 
-    if (state.fetchTimer) {
-      clearTimeout(state.fetchTimer);
-      state.fetchTimer = null;
-    }
-    if (state.modelFetchTimer) {
-      clearTimeout(state.modelFetchTimer);
-      state.modelFetchTimer = null;
-    }
-    if (state.model2dFetchTimer) {
-      clearTimeout(state.model2dFetchTimer);
-      state.model2dFetchTimer = null;
-    }
-    if (state.abortCtrl) state.abortCtrl.abort();
-    if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
-    if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
-    state.modelPending = {};
-    state.model2dPending = {};
+    cancelViewportFetches();
+    state.hicHoverAnchors = null;
     closeTrackPopover();
 
     const warnings = [];
@@ -8222,7 +8124,7 @@
 
     // 1. Restore custom PSSMs on backend if missing
     const pssmIdRemap = {};
-    for (const cp of sess.customPssms || []) {
+    for (const cp of sessionEntries(sess.customPssms, "custom motif", warnings)) {
       // Reuse only a custom motif with this id; a builtin/DB motif sharing the id is a
       // different matrix, so re-import (the backend then assigns a non-clashing id).
       if (state.pssmMap[cp.id]?.source === "custom") {
@@ -8246,7 +8148,7 @@
     }
 
     // 2. Restore session virtual tracks on backend
-    for (const vt of sess.vtracks || []) {
+    for (const vt of sessionEntries(sess.vtracks, "virtual track", warnings)) {
       try {
         const res = await apiJson("/api/vtracks", {
           method: "POST",
@@ -8269,8 +8171,13 @@
 
     // 2b. Restore in-silico sequence edits on backend if present
     const existingEdits = new Map((state.meta?.seq_edits || []).map((e) => [e.id, e]));
-    for (const ed of sess.seqEdits || []) {
-      if (!ed || !Array.isArray(ed.ops) || ed.ops.length === 0) continue;
+    for (const ed of sessionEntries(sess.seqEdits, "sequence edit", warnings)) {
+      if (!Array.isArray(ed.ops) || ed.ops.length === 0) continue;
+      // Applying only some of an edit's operations would change the sequence: skip it whole.
+      if (!ed.ops.every(isSessionEntry)) {
+        warnings.push(`Edit "${ed.name || ed.id}": skipped (malformed operation)`);
+        continue;
+      }
       const payloadOps = ed.ops.map(toEditPayloadOp);
       let targetEditId = ed.id;
       const existing = targetEditId ? existingEdits.get(targetEditId) : null;
@@ -8314,8 +8221,8 @@
       }
     }
     // 2c. Re-register saved model vtracks for loaded models BEFORE filtering heatmaps
-    for (const mv of sess.modelVtracks || []) {
-      if (!mv || !mv.model_alias || !mv.head) continue;
+    for (const mv of sessionEntries(sess.modelVtracks, "model virtual track", warnings)) {
+      if (!mv.model_alias || !mv.head) continue;
       if (!state.modelMap[mv.model_alias]) {
         warnings.push(`Model "${mv.model_alias}" not loaded (vtrack "${mv.name || mv.head}" skipped)`);
         continue;
@@ -8352,8 +8259,8 @@
     // 3. Restore track groups + tracks that are valid in the current DB
     const restoredGroups = {};
     const groupIdRemap = {};
-    for (const rawG of sess.trackGroups || []) {
-      if (!rawG || !rawG.id) continue;
+    for (const rawG of sessionEntries(sess.trackGroups, "track group", warnings)) {
+      if (!rawG.id) continue;
       const newGid = genId("grp");
       groupIdRemap[String(rawG.id)] = newGid;
       restoredGroups[newGid] = {
@@ -8371,9 +8278,12 @@
       ...(state.meta?.model_vtracks || []).map((v) => v.name),
     ]);
     const restored = [];
-    let droppedCount = 0;
-    for (const t of sess.tracks) {
+    const trackEntries = sessionEntries(sess.tracks, "track", warnings);
+    let droppedCount = sess.tracks.length - trackEntries.length;
+    for (const t of trackEntries) {
       const copy = { ...t, id: genId(t.kind || "tr") };
+      // A non-string scaleMode would throw later, in drawing code; drop it so the default applies.
+      if (typeof copy.scaleMode !== "string") delete copy.scaleMode;
       if (copy.kind === "track") {
         if (!state.trackMap[copy.track]) {
           droppedCount += 1;
@@ -8386,11 +8296,7 @@
         copy.nativeBin = info.bin_size ?? null;
         copy.binsize = copy.binsize ?? (info.type === "sparse" ? "1" : "auto");
         copy.func = copy.func || (info.type === "sparse" ? "sum" : "avg");
-        copy.style = copy.style || (info.type === "sparse" ? "bar" : "area");
-        copy.scaleMode = copy.scaleMode || "auto";
-        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
-        copy.zscore = !!copy.zscore;
-        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+        applySignalDisplayDefaults(copy, info.type === "sparse" ? "bar" : "area");
       } else if (copy.kind === "expr") {
         if (!copy.expr || !String(copy.expr).trim()) {
           droppedCount += 1;
@@ -8402,11 +8308,7 @@
         copy.description = `Live expression: ${copy.expr}`;
         copy.binsize = copy.binsize ?? "auto";
         copy.func = "expr";
-        copy.style = copy.style || "area";
-        copy.scaleMode = copy.scaleMode || "auto";
-        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
-        copy.zscore = !!copy.zscore;
-        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+        applySignalDisplayDefaults(copy);
       } else if (copy.kind === "heatmap") {
         const list = (Array.isArray(copy.tracks) ? copy.tracks : [])
           .map((n) => {
@@ -8439,11 +8341,7 @@
         copy.label = copy.label || `${copy.modelAlias}:${copy.head}`;
         copy.binsize = copy.binsize ?? "auto";
         copy.func = copy.func || "avg";
-        copy.style = copy.style || "area";
-        copy.scaleMode = copy.scaleMode || "auto";
-        copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
-        copy.zscore = !!copy.zscore;
-        copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+        applySignalDisplayDefaults(copy);
         if (state.modelMap[copy.modelAlias]) {
           const alreadyRegistered =
             copy.vtrackName && (state.meta?.model_vtracks || []).some((v) => v.name === copy.vtrackName);
@@ -8506,14 +8404,7 @@
         copy.func = copy.func || "auto";
         copy.norm = copy.norm === "oe" ? "oe" : "none";
         copy.colormap = copy.colormap || (copy.norm === "oe" ? "bwr" : "fall");
-        copy.displayMode = ["triangle", "arcs", "both"].includes(copy.displayMode) ? copy.displayMode : "triangle";
-        copy.arcTopK = Math.max(10, Math.min(500, Math.trunc(safeNum(copy.arcTopK, 80))));
-        copy.arcRank = copy.arcRank === "raw" ? "raw" : "enriched";
-        copy.orientation = copy.orientation === "inverted" ? "inverted" : "upright";
-        copy.maxDist = copy.maxDist ?? "auto";
-        copy.transform = copy.transform === "log1p" ? "log1p" : "none";
-        copy.scaleMode = copy.scaleMode || "p98";
-        copy.contrast = Math.max(0.25, Math.min(4, safeNum(copy.contrast, 1.0)));
+        applyHicDisplayDefaults(copy);
       } else if (copy.kind === "model_hic") {
         if (copy.editId && editIdRemap[copy.editId]) {
           copy.editId = editIdRemap[copy.editId];
@@ -8524,14 +8415,7 @@
         copy.diffMode = !!copy.diffMode && !!copy.editId;
         copy.label = copy.label || `${copy.modelAlias} · ${copy.head}`;
         copy.colormap = copy.colormap || (copy.diffMode ? "bwr" : "fall");
-        copy.displayMode = ["triangle", "arcs", "both"].includes(copy.displayMode) ? copy.displayMode : "triangle";
-        copy.arcTopK = Math.max(10, Math.min(500, Math.trunc(safeNum(copy.arcTopK, 80))));
-        copy.arcRank = copy.arcRank === "raw" ? "raw" : "enriched";
-        copy.orientation = copy.orientation === "inverted" ? "inverted" : "upright";
-        copy.maxDist = copy.maxDist ?? "auto";
-        copy.transform = copy.transform === "log1p" ? "log1p" : "none";
-        copy.scaleMode = copy.scaleMode || "p98";
-        copy.contrast = Math.max(0.25, Math.min(4, safeNum(copy.contrast, 1.0)));
+        applyHicDisplayDefaults(copy);
       } else if (copy.kind === "interval") {
         if (!ivSet.has(copy.intervalName)) {
           droppedCount += 1;
@@ -8560,11 +8444,7 @@
         if (copy.kind === "pwm") {
           copy.binsize = copy.binsize ?? "auto";
           copy.func = copy.func || "pwm.max";
-          copy.style = copy.style || "area";
-          copy.scaleMode = copy.scaleMode || "auto";
-          copy.smoothWindow = Math.max(0, Math.min(500, Math.trunc(safeNum(copy.smoothWindow, 0))));
-          copy.zscore = !!copy.zscore;
-          copy.hlines = Array.isArray(copy.hlines) ? copy.hlines : [];
+          applySignalDisplayDefaults(copy);
         }
       } else {
         droppedCount += 1;
@@ -8615,15 +8495,19 @@
     state.data.pssmHits = {};
     state.hitBoxes = {};
 
-    if (restoreLocus && sess.locus && resolveChromName(sess.locus.chrom)) {
-      const ch = resolveChromName(sess.locus.chrom);
-      const c = clampRegion(ch, sess.locus.start, sess.locus.end);
-      state.chrom = c.chrom;
-      state.start = c.start;
-      state.end = c.end;
-      state.history = [{ ...c }];
-      state.historyIdx = 0;
-      fetchCytobands(c.chrom);
+    if (restoreLocus && sess.locus) {
+      const locus = sessionLocusOrNull(sess.locus);
+      if (locus) {
+        const c = clampRegion(locus.chrom, locus.start, locus.end);
+        state.chrom = c.chrom;
+        state.start = c.start;
+        state.end = c.end;
+        state.history = [{ ...c }];
+        state.historyIdx = 0;
+        fetchCytobands(c.chrom);
+      } else {
+        warnings.push("Ignored an unusable session locus; kept the current view");
+      }
     }
 
     state.sessionReady = true;
@@ -8635,9 +8519,70 @@
     if (warnings.length > 0) {
       console.warn("Session restore warnings:", warnings);
       const extra = warnings.length > 1 ? ` (+${warnings.length - 1} more)` : "";
-      setStatus(`Session warning: ${warnings[0]}${extra}`);
+      // Also queued as a notice: the fetch started above overwrites the status when it completes.
+      state.statusNotice = `Session warning: ${warnings[0]}${extra}`;
+      setStatus(state.statusNotice);
     }
     return true;
+  }
+
+  /* Apply a session over a working view (share link, preset, file import). Returns what
+     applySession returns, or null after it threw: the previous view and its autosave state are
+     then back in place and the failure is on the status line. */
+  async function applySessionKeepingView(sess, opts, label) {
+    const keys = ["tracks", "trackGroups", "chrom", "start", "end", "history", "historyIdx"];
+    const before = Object.fromEntries(keys.map((k) => [k, state[k]]));
+    const suppressed = state.suppressAutoSaveUntilEdit;
+    const switchGen = state.dbSwitchGen;
+    try {
+      return await applySession(sess, opts);
+    } catch (err) {
+      console.warn(`Could not apply ${label}:`, err);
+      // A DB switch during the apply owns the view now; the old tracks belong to the old DB.
+      if (switchGen !== state.dbSwitchGen) return null;
+      cancelViewportFetches();
+      cancelPendingSaves(); // applySession may have armed a save before it threw
+      const chromChanged = state.chrom !== before.chrom;
+      // Untouched tracks mean the failure came before anything in the view was replaced.
+      if (state.tracks !== before.tracks) Object.assign(state, before);
+      state.suppressAutoSaveUntilEdit = suppressed;
+      state.sessionReady = true;
+      state.statusNotice = `Could not apply ${label} (${err.message}); kept the previous view`;
+      renderSidebar();
+      renderTrackList();
+      syncTopbar();
+      if (chromChanged) fetchCytobands(state.chrom);
+      scheduleFetch(0);
+      setStatus(state.statusNotice);
+      return null;
+    }
+  }
+
+  /* Restore a stored session at startup or after a DB switch. If that fails, show the starter
+     tracks instead of a half-built view and leave the stored autosave untouched. */
+  async function applySessionOrStarters(sess, opts) {
+    let reason = "not a valid session";
+    try {
+      if (await applySession(sess, opts)) return true;
+    } catch (err) {
+      console.warn("Session restore failed:", err);
+      reason = err.message;
+    }
+    cancelViewportFetches();
+    cancelPendingSaves(); // applySession may have armed a save before it threw
+    state.sessionReady = false; // no autosave while the starter tracks are added
+    loadDefaultStarterTracks();
+    state.suppressAutoSaveUntilEdit = true;
+    state.sessionReady = true;
+    state.statusNotice = [`Could not restore session (${reason}); showing starter tracks`, state.statusNotice]
+      .filter(Boolean)
+      .join(" \u2022 ");
+    renderSidebar();
+    renderTrackList();
+    syncTopbar({ syncHash: false });
+    scheduleFetch(0);
+    setStatus(state.statusNotice);
+    return false;
   }
 
   function loadDefaultStarterTracks() {
@@ -8668,6 +8613,10 @@
     const sparseSample = (meta.tracks || []).find((t) => t.type === "sparse");
     if (denseSample) addSignalTrack(denseSample.name, { binsize: "auto" });
     if (sparseSample) addSignalTrack(sparseSample.name, { binsize: "1" });
+    if (!denseSample && !sparseSample && (meta.tracks || []).length > 0) {
+      // Callers start a fetch right after this, which shows the notice when it completes.
+      state.statusNotice = "No starter signal tracks (track types unknown): add tracks from the explorer or the + Add menu";
+    }
   }
 
   function renderSessionsPopover() {
@@ -8741,26 +8690,7 @@
       try {
         localStorage.removeItem(sessionStorageKey());
       } catch (_) {}
-      if (state.fetchTimer) {
-        clearTimeout(state.fetchTimer);
-        state.fetchTimer = null;
-      }
-      if (state.modelFetchTimer) {
-        clearTimeout(state.modelFetchTimer);
-        state.modelFetchTimer = null;
-      }
-      if (state.model2dFetchTimer) {
-        clearTimeout(state.model2dFetchTimer);
-        state.model2dFetchTimer = null;
-      }
-      if (state.hicFetchTimer) {
-        clearTimeout(state.hicFetchTimer);
-        state.hicFetchTimer = null;
-      }
-      if (state.abortCtrl) state.abortCtrl.abort();
-      if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
-      if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
-      if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
+      cancelViewportFetches();
       closeTrackPopover();
       state.suppressAutoSaveUntilEdit = false;
       state.data.signals = {};
@@ -8770,9 +8700,6 @@
       state.data.genes = null;
       state.data.intervals = {};
       state.hitBoxes = {};
-      state.modelPending = {};
-      state.model2dPending = {};
-      state.hicPending = {};
       state.hicHoverAnchors = null;
       loadDefaultStarterTracks();
       renderSidebar();
@@ -8787,8 +8714,9 @@
         const p = presets[Number(row.dataset.pidx)];
         if (!p) return;
         pop.classList.add("hidden");
-        await applySession(p.session, { restoreLocus: false, isUserImport: true });
-        setStatus(`Loaded preset "${p.name}"`);
+        const ok = await applySessionKeepingView(p.session, { restoreLocus: false, isUserImport: true }, `preset "${p.name}"`);
+        if (ok) setStatus(`Loaded preset "${p.name}"`);
+        else if (ok === false) setStatus(`Preset "${p.name}" is not a valid session`);
       });
     });
 
@@ -9037,7 +8965,12 @@
         body: JSON.stringify({ yaml: yamlText }),
       });
       const sess = res.session;
-      await applySession(sess, { restoreLocus: !!sess?.locus });
+      const ok = await applySessionKeepingView(sess, { restoreLocus: !!sess?.locus }, sourceLabel);
+      if (ok === null) return; // already reported
+      if (!ok) {
+        setStatus(`YAML import failed: ${sourceLabel} produced no session`);
+        return;
+      }
       const warns = res.warnings || [];
       const nTr = state.tracks.length;
       if (warns.length > 0) {
@@ -9293,11 +9226,23 @@
     return lines.join("\n") + "\n";
   }
 
+  // Data is binned for the canvas width it was fetched at: refetch once resizing settles,
+  // if the width has moved far enough from that to matter.
+  function scheduleResizeRefetch() {
+    if (state.resizeTimer) clearTimeout(state.resizeTimer);
+    state.resizeTimer = setTimeout(() => {
+      state.resizeTimer = null;
+      if (!state.sessionReady) return;
+      if (Math.abs(getCanvasWidth() - state.fetchedWidthPx) >= 32) scheduleFetch(0);
+    }, 250);
+  }
+
   /* Bind Global Events */
   function bindEvents() {
     el.btnToggleSidebar.addEventListener("click", () => {
       el.sidebar.classList.toggle("collapsed");
       redrawAll();
+      scheduleResizeRefetch();
     });
     setupColumnResizers();
 
@@ -9447,12 +9392,9 @@
       reader.onload = async () => {
         try {
           const obj = JSON.parse(String(reader.result || "{}"));
-          const ok = await applySession(obj, { restoreLocus: true, isUserImport: true });
-          if (!ok) {
-            setStatus(`Invalid session JSON in ${file.name}: missing tracks array`);
-            return;
-          }
-          setStatus(`Imported session from ${file.name}`);
+          const ok = await applySessionKeepingView(obj, { restoreLocus: true, isUserImport: true }, file.name);
+          if (ok === false) setStatus(`Invalid session JSON in ${file.name}: missing tracks array`);
+          else if (ok) setStatus(`Imported session from ${file.name}`);
         } catch (err) {
           setStatus(`Invalid session JSON: ${err.message}`);
         }
@@ -10769,14 +10711,17 @@
       }
     });
 
-    window.addEventListener("resize", () => redrawAll());
+    window.addEventListener("resize", () => {
+      redrawAll();
+      scheduleResizeRefetch();
+    });
 
     window.addEventListener("hashchange", async () => {
       if (!state.meta) return;
       const parsed = await parseHashState();
       if (parsed.session) {
         if (parsed.locus) parsed.session.locus = parsed.locus;
-        await applySession(parsed.session, { restoreLocus: !!parsed.locus, fromShareHash: true });
+        await applySessionKeepingView(parsed.session, { restoreLocus: !!parsed.locus, fromShareHash: true }, "shared link");
       } else if (parsed.locus) {
         navigateTo(parsed.locus.chrom, parsed.locus.start, parsed.locus.end, { pushHistory: true, immediate: true });
       }
@@ -10856,7 +10801,7 @@
   }
 
   function resolveChromName(chrom) {
-    if (!chrom) return null;
+    if (!chrom || typeof chrom === "object") return null; // untrusted session loci
     if (state.chromSizes[chrom]) return chrom;
     const altAdd = `chr${chrom}`;
     if (state.chromSizes[altAdd]) return altAdd;
@@ -10902,14 +10847,11 @@
     if (params.loc) {
       const m = params.loc.match(/^([^:]+):([\d,]+)-([\d,]+)$/);
       if (m) {
-        const chrom = resolveChromName(m[1]);
-        if (chrom) {
-          locus = {
-            chrom,
-            start: parseInt(m[2].replace(/,/g, ""), 10),
-            end: parseInt(m[3].replace(/,/g, ""), 10),
-          };
-        }
+        locus = sessionLocusOrNull({
+          chrom: m[1],
+          start: parseInt(m[2].replace(/,/g, ""), 10),
+          end: parseInt(m[3].replace(/,/g, ""), 10),
+        });
       }
     }
 
@@ -11278,14 +11220,7 @@
     }
     for (const tid of removedIds) {
       if (state.activePopoverTrackId === tid) closeTrackPopover();
-      delete state.data.signals[tid];
-      delete state.data.fragments[tid];
-      if (state.data.hic) delete state.data.hic[tid];
-      delete state.data.pssmHits[tid];
-      delete state.modelPending[tid];
-      delete state.model2dPending[tid];
-      if (state.hicPending) delete state.hicPending[tid];
-      delete state.hitBoxes[tid];
+      dropTrackData(tid);
     }
     const activeTrackIds = new Set(state.tracks.map((t) => t.id));
     for (const sigId of Object.keys(state.data.signals)) {
@@ -11321,18 +11256,7 @@
     state.sessionReady = false;
     state.suppressAutoSaveUntilEdit = false;
     state.isLoading = false;
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    if (state.urlSyncTimer) {
-      clearTimeout(state.urlSyncTimer);
-      state.urlSyncTimer = null;
-    }
-    if (state.urlHashTimer) {
-      clearTimeout(state.urlHashTimer);
-      state.urlHashTimer = null;
-    }
+    cancelPendingSaves();
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -11346,26 +11270,7 @@
     try {
       history.replaceState(null, "", window.location.pathname + window.location.search);
     } catch (_) {}
-    if (state.fetchTimer) {
-      clearTimeout(state.fetchTimer);
-      state.fetchTimer = null;
-    }
-    if (state.modelFetchTimer) {
-      clearTimeout(state.modelFetchTimer);
-      state.modelFetchTimer = null;
-    }
-    if (state.model2dFetchTimer) {
-      clearTimeout(state.model2dFetchTimer);
-      state.model2dFetchTimer = null;
-    }
-    if (state.hicFetchTimer) {
-      clearTimeout(state.hicFetchTimer);
-      state.hicFetchTimer = null;
-    }
-    if (state.abortCtrl) state.abortCtrl.abort();
-    if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
-    if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
-    if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
+    cancelViewportFetches();
     closeTrackPopover();
     closeModelModal();
     closeModal();
@@ -11405,9 +11310,6 @@
       intervals: {},
     };
     state.hitBoxes = {};
-    state.modelPending = {};
-    state.model2dPending = {};
-    state.hicPending = {};
     setPeakQueue([], "No regions loaded");
     const peakErr = document.getElementById("peak-error");
     if (peakErr) {
@@ -11439,14 +11341,7 @@
         ? savedSession
         : null;
 
-    const savedLocus =
-      validSaved?.locus && resolveChromName(validSaved.locus.chrom)
-        ? {
-            chrom: resolveChromName(validSaved.locus.chrom),
-            start: validSaved.locus.start,
-            end: validSaved.locus.end,
-          }
-        : null;
+    const savedLocus = sessionLocusOrNull(validSaved?.locus);
 
     const fallbackChrom = meta.chromosomes?.[0] || { chrom: "chr1", size: 50000 };
     const initial =
@@ -11464,7 +11359,7 @@
     state.historyIdx = 0;
 
     if (validSaved) {
-      await applySession(validSaved, { restoreLocus: false });
+      await applySessionOrStarters(validSaved, { restoreLocus: false });
       fetchCytobands(state.chrom);
     } else {
       loadDefaultStarterTracks();
@@ -11650,13 +11545,7 @@
 
       const chosenSession = hashState.session || cliSession || (savedSession && Array.isArray(savedSession.tracks) && savedSession.tracks.length > 0 ? savedSession : null);
 
-      const sessionLocus = chosenSession?.locus && resolveChromName(chosenSession.locus.chrom)
-        ? {
-            chrom: resolveChromName(chosenSession.locus.chrom),
-            start: chosenSession.locus.start,
-            end: chosenSession.locus.end,
-          }
-        : null;
+      const sessionLocus = sessionLocusOrNull(chosenSession?.locus);
 
       const fallbackChrom = meta.chromosomes?.[0] || { chrom: "chr1", size: 50000 };
       const initial = hashState.locus || sessionLocus || meta.default_locus || {
@@ -11672,7 +11561,7 @@
       state.historyIdx = 0;
 
       if (chosenSession) {
-        await applySession(chosenSession, {
+        await applySessionOrStarters(chosenSession, {
           restoreLocus: false,
           allowEditOverwrite: !hashState.session && !cliSession,
           fromShareHash: !!hashState.session,

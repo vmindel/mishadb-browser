@@ -17,37 +17,20 @@ def _make_pymisha_nn_checkout(root: Path) -> Path:
 
 
 def test_default_pymisha_nn_dirs_prefer_vova_modules():
-    dirs = models._DEFAULT_PYMISHA_NN_DIRS
-    linux_vova = "/home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn"
-    mac_vova = "/Volumes/barkailab/vovam/VOVA_MODULES/pymisha_nn"
-    linux_legacy = "/home/labs/barkailab/vovam/projects/pymisha_nn"
-    mac_legacy = "/Volumes/barkailab/vovam/projects/pymisha_nn"
-
-    assert linux_vova in dirs
-    assert mac_vova in dirs
-    assert linux_legacy in dirs
-    assert mac_legacy in dirs
-    assert dirs.index(linux_vova) < dirs.index(linux_legacy)
-    assert dirs.index(mac_vova) < dirs.index(linux_legacy)
-    assert dirs.index(linux_vova) < dirs.index(mac_legacy)
-    assert dirs.index(mac_vova) < dirs.index(mac_legacy)
+    modules = models._MODULES_DIR
+    assert modules == models._checkout_root().parent
+    assert models._DEFAULT_PYMISHA_NN_DIRS == (
+        str(modules / "pymisha_nn"),
+        str(modules.parent / "projects" / "pymisha_nn"),
+    )
 
 
 def test_default_pyvplot_src_dirs_prefer_vova_modules():
-    dirs = fragments._DEFAULT_PYVPLOT_SRC_DIRS
-    linux_vova = "/home/labs/barkailab/vovam/VOVA_MODULES/pyvplot/src"
-    mac_vova = "/Volumes/barkailab/vovam/VOVA_MODULES/pyvplot/src"
-    linux_legacy = "/home/labs/barkailab/vovam/projects/pyvplot/src"
-    mac_legacy = "/Volumes/barkailab/vovam/projects/pyvplot/src"
-
-    assert linux_vova in dirs
-    assert mac_vova in dirs
-    assert linux_legacy in dirs
-    assert mac_legacy in dirs
-    assert dirs.index(linux_vova) < dirs.index(linux_legacy)
-    assert dirs.index(mac_vova) < dirs.index(linux_legacy)
-    assert dirs.index(linux_vova) < dirs.index(mac_legacy)
-    assert dirs.index(mac_vova) < dirs.index(mac_legacy)
+    modules = models._MODULES_DIR
+    assert fragments._DEFAULT_PYVPLOT_SRC_DIRS == (
+        str(modules / "pyvplot" / "src"),
+        str(modules.parent / "projects" / "pyvplot" / "src"),
+    )
 
 
 def test_default_cuthead_pkg_dirs_include_linux_and_macos():

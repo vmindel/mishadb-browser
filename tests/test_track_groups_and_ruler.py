@@ -244,6 +244,8 @@ const fns = [
   "removeTrackGroup",
   "moveTrackGroup",
   "assignTrackToGroup",
+  "cancelKindFetch",
+  "dropTrackData",
   "removeTrack",
   "moveTrack",
   "pruneTracksReferencingVtracks",

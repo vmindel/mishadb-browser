@@ -160,7 +160,14 @@ def run_screen(
                 score_expr = "_mb_scr_rank"
             else:
                 score_expr = rt
-            sc_df = pm.gextract(score_expr, intervals=peaks, iterator=peaks, colnames=["score"])
+            try:
+                sc_df = pm.gextract(score_expr, intervals=peaks, iterator=peaks, colnames=["score"])
+            finally:
+                if score_expr == "_mb_scr_rank":
+                    try:
+                        pm.gvtrack_rm("_mb_scr_rank")
+                    except Exception:
+                        pass
             scores = np.full(total, np.nan, dtype=np.float64)
             if sc_df is not None and len(sc_df) > 0:
                 # intervalID is 1-based and identifies the source row in `peaks` (A14).

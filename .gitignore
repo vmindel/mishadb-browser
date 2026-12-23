@@ -6,3 +6,7 @@ build/
 dist/
 db
 .DS_Store
+.pytest_cache/
+.benchmarks/
+logs/
+*.log
