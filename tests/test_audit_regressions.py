@@ -25,7 +25,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from misha_browser import engine as engine_mod
+from misha_browser import engine_models as engine_models_mod
 from misha_browser import fragments as frags_mod
 from misha_browser import models as models_mod
 from misha_browser import pssm as pssm_mod
@@ -222,7 +222,7 @@ def test_c1_models_root_symlink_escape_blocked(tmp_path: Path, monkeypatch):
 
     # 2. engine.load_model(adapter="cuthead_runs", ...) must reject symlink escape in discovered runs
     monkeypatch.setattr(
-        engine_mod,
+        engine_models_mod,
         "discover_cuthead_directory",
         lambda _p, pymisha_nn_dir=None: {"runA": str(symlink_pt)},
     )
@@ -261,7 +261,7 @@ def test_c2_allow_unsafe_pickle_does_not_leak_to_runtime_http(tmp_path: Path, mo
             runner=_Toy1DModel(),
         )
 
-    monkeypatch.setattr(engine_mod, "load_cherimoya_record", _fake_cherimoya)
+    monkeypatch.setattr(engine_models_mod, "load_cherimoya_record", _fake_cherimoya)
     app = create_app(
         db_dir,
         allow_runtime_model_load=True,
@@ -464,7 +464,7 @@ def test_h3_alias_replacement_clears_2d_cache_and_bumps_runner_uid(tmp_path: Pat
         val1 = out1["tracks"][0]["max_val"]
 
         monkeypatch.setattr(
-            engine_mod,
+            engine_models_mod,
             "load_cuthead_record",
             lambda path, **kw: models_mod.build_model_record(
                 alias=kw.get("alias") or "shared",

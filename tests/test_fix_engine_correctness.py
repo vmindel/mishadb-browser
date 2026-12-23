@@ -17,6 +17,8 @@ from pymisha import _r_serialize
 from pymisha import intervals as pm_intervals
 
 from misha_browser import engine as engine_mod
+from misha_browser import engine_intervals as engine_intervals_mod
+from misha_browser import engine_motifs as engine_motifs_mod
 from misha_browser.engine import MishaEngine
 
 
@@ -256,7 +258,7 @@ def test_interval_columns_stable_across_chromosomes(
 def test_directory_set_read_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db = _iv_db(tmp_path / "iv")
     _make_directory_set(db, "ivs", monkeypatch)
-    monkeypatch.setattr(engine_mod, "INTERVAL_DESCRIBE_MAX_SHARDS", 1)
+    monkeypatch.setattr(engine_intervals_mod, "INTERVAL_DESCRIBE_MAX_SHARDS", 1)
     eng = MishaEngine(db)
     try:
         # Only chr1 is read to describe the set, whichever chromosome is viewed first.
@@ -268,7 +270,7 @@ def test_directory_set_read_is_bounded(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_interval_columns_capped_sample_and_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db = _iv_db(tmp_path / "iv")
-    monkeypatch.setattr(engine_mod, "INTERVAL_DESCRIBE_MAX_ROWS", 3)
+    monkeypatch.setattr(engine_intervals_mod, "INTERVAL_DESCRIBE_MAX_ROWS", 3)
     df = pd.DataFrame({"x": range(100)})
     assert len(engine_mod._sample_interval_rows(df)) == 3
     pd.testing.assert_frame_equal(engine_mod._sample_interval_rows(df), engine_mod._sample_interval_rows(df))
@@ -303,7 +305,7 @@ def test_minus_strand_hits_report_match_seq(tmp_path: Path, monkeypatch: pytest.
             (100, 1, "GATTACA", "GATTACA"),
             (207, -1, "TGTAATC", "GATTACA"),
         ]
-        monkeypatch.setattr(engine_mod, "MAX_PSSM_HITS_SPAN", 100)
+        monkeypatch.setattr(engine_motifs_mod, "MAX_PSSM_HITS_SPAN", 100)
         dens = eng.query_pssm_hits(pssm_id, "chr1", 0, len(seq), rel_thresh=0.95)
         assert dens["mode"] == "density"
         for key in ("abs_thresh", "min_score", "max_score"):
