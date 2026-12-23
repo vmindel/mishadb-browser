@@ -196,6 +196,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Load a Cherimoya .torch checkpoint (repeatable)",
     )
     ml_grp.add_argument(
+        "--alphagenome",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]PATH",
+        help="Load an AlphaGenome .safetensors/.pth weights file or directory (repeatable)",
+    )
+    ml_grp.add_argument(
+        "--ag-organism",
+        default="auto",
+        choices=("auto", "mouse", "human"),
+        help="Organism for --alphagenome models: auto (from DB genome), mouse, or human (default: auto)",
+    )
+    ml_grp.add_argument(
+        "--ag-window",
+        type=int,
+        default=131_072,
+        help="Input context window in bp for --alphagenome (multiple of 2048; default: 131072)",
+    )
+    ml_grp.add_argument(
+        "--ag-resolution",
+        type=int,
+        default=1,
+        choices=(1, 128),
+        help="Output bin resolution in bp for --alphagenome: 1 (all 1D tracks) or 128 (fast, skips decoder)",
+    )
+    ml_grp.add_argument(
+        "--ag-metadata",
+        default=None,
+        metavar="PATH",
+        help="Optional track_metadata_{mouse,human}.parquet path for --alphagenome (auto-detected if omitted)",
+    )
+    ml_grp.add_argument(
+        "--ag-rc-average",
+        action="store_true",
+        help="Enable reverse-complement averaging on --alphagenome models (default: off for interactive speed)",
+    )
+    ml_grp.add_argument(
         "--model-loader",
         action="append",
         default=[],
@@ -418,6 +455,20 @@ def main(argv: list[str] | None = None) -> None:
                 "alias": alias,
                 "rc_average": rc_avg,
                 "allow_unsafe_pickle": bool(args.allow_unsafe_pickle),
+            }
+        )
+    for raw_spec in args.alphagenome:
+        alias, path_str = parse_cli_alias_path(raw_spec)
+        initial_model_specs.append(
+            {
+                "adapter": "alphagenome",
+                "path": path_str,
+                "alias": alias,
+                "organism": args.ag_organism,
+                "in_window": int(args.ag_window),
+                "resolution": int(args.ag_resolution),
+                "metadata_path": args.ag_metadata,
+                "rc_average": bool(args.ag_rc_average),
             }
         )
 

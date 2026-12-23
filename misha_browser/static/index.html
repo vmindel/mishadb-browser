@@ -750,6 +750,7 @@
               <option value="cuthead" selected>CutHeadV4 (.best.pt or run dir)</option>
               <option value="cuthead_runs">CutHeadV4 Run Ladder (parent dir)</option>
               <option value="cherimoya">Cherimoya (.torch)</option>
+              <option value="alphagenome">AlphaGenome (.safetensors / .pth)</option>
             </select>
           </div>
           <div class="form-row">
@@ -812,6 +813,36 @@
           <div class="form-row hidden" id="ml-cheri-group-wrap">
             <label for="ml-group-idx">Group Index <span class="label-hint">(optional)</span></label>
             <input id="ml-group-idx" type="number" min="0" placeholder="auto" />
+          </div>
+          <div class="form-row hidden" id="ml-ag-org-wrap">
+            <label for="ml-ag-organism">Organism</label>
+            <select id="ml-ag-organism">
+              <option value="auto" selected>Auto (match DB)</option>
+              <option value="mouse">Mouse (mm10)</option>
+              <option value="human">Human (hg38)</option>
+            </select>
+          </div>
+          <div class="form-row hidden" id="ml-ag-win-wrap">
+            <label for="ml-ag-window">Context Window</label>
+            <select id="ml-ag-window">
+              <option value="16384">16 kb &rarr; 8 kb (fast)</option>
+              <option value="131072" selected>131 kb &rarr; 65 kb (balanced)</option>
+              <option value="524288">524 kb &rarr; 262 kb (wide)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-2 hidden" id="ml-ag-extra-row">
+          <div class="form-row">
+            <label for="ml-ag-resolution">Output Resolution</label>
+            <select id="ml-ag-resolution">
+              <option value="1" selected>1 bp (all 1D tracks)</option>
+              <option value="128">128 bp (fast, skips 1bp decoder)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="ml-ag-meta">Track Metadata <span class="label-hint">(blank = auto)</span></label>
+            <input id="ml-ag-meta" type="text" placeholder="track_metadata_{mouse,human}.parquet" spellcheck="false" />
           </div>
         </div>
 
@@ -915,6 +946,7 @@
           </div>
           <div class="form-row">
             <label for="ed-head-select">Target Head</label>
+            <input id="ed-head-filter" type="text" class="hidden" placeholder="Filter heads (e.g. dnase, ES-E14, CTCF)…" spellcheck="false" style="margin-bottom:4px;height:24px;font-size:11px;" />
             <select id="ed-head-select"></select>
           </div>
         </div>

@@ -227,16 +227,21 @@ class ModelDiscoverRequest(BaseModel):
 
 
 class ModelLoadRequest(BaseModel):
-    adapter: str = "cuthead"  # "cuthead" | "cuthead_runs" | "cherimoya"
+    adapter: str = "cuthead"  # "cuthead" | "cuthead_runs" | "cherimoya" | "alphagenome"
     path: str
     alias: str | None = None
     cond: int | str = 0
     bias_center: str | float | None = None
     track_idx: int = Field(default=0, ge=0)
     group_idx: int | None = Field(default=None, ge=0)
-    in_window: int = Field(default=2114, ge=1)
-    out_window: int = Field(default=1000, ge=1)
-    rc_average: bool = True
+    in_window: int | None = Field(default=None, ge=1)
+    out_window: int | None = Field(default=None, ge=1)
+    out_span: int | None = Field(default=None, ge=128)
+    organism: str | None = None
+    resolution: int | None = Field(default=None, ge=1)
+    metadata_path: str | None = None
+    max_windows: int | None = Field(default=None, ge=1, le=4096)
+    rc_average: bool | None = None
     device: str | None = None
     amp_dtype: str | None = None
     batch_size: int | None = Field(default=None, ge=1, le=1024)
@@ -252,6 +257,11 @@ class ModelUpdateRequest(BaseModel):
     cond: int | str | None = None
     track_idx: int | None = Field(default=None, ge=0)
     group_idx: int | None = Field(default=None, ge=0)
+    organism: str | None = None
+    in_window: int | None = Field(default=None, ge=2048)
+    out_span: int | None = Field(default=None, ge=128)
+    resolution: int | None = Field(default=None, ge=1)
+    max_windows: int | None = Field(default=None, ge=1, le=4096)
 
 
 class ModelVTrackCreateRequest(BaseModel):
@@ -796,6 +806,11 @@ def create_app(
                 group_idx=req.group_idx,
                 in_window=req.in_window,
                 out_window=req.out_window,
+                out_span=req.out_span,
+                organism=req.organism,
+                resolution=req.resolution,
+                metadata_path=req.metadata_path,
+                max_windows=req.max_windows,
                 rc_average=req.rc_average,
                 device=req.device,
                 amp_dtype=req.amp_dtype,
@@ -867,6 +882,11 @@ def create_app(
                 cond=req.cond,
                 track_idx=req.track_idx,
                 group_idx=req.group_idx,
+                organism=req.organism,
+                in_window=req.in_window,
+                out_span=req.out_span,
+                resolution=req.resolution,
+                max_windows=req.max_windows,
             )
             return {
                 "model": updated,

@@ -49,15 +49,20 @@ from .models import (
     MODEL_VTRACK_FUNCS,
     build_model_record,
     build_sequence_edit,
+    default_alphagenome_max_windows,
     default_model_vtrack_name,
     discover_cuthead_directory,
     estimate_model_windows,
     extract_window_ohe_batch,
     get_ml_capabilities,
+    infer_organism_from_genome,
+    inspect_alphagenome_heads,
+    load_alphagenome_record,
     load_cherimoya_record,
     load_cuthead_record,
     max_span_for_windows,
     pymisha_supports_models,
+    recommended_heads_for,
     resample_2d_vplot_grid,
     run_predict_2d_vplot,
     sanitize_alias,
@@ -1376,6 +1381,8 @@ class MishaEngine:
             models_root=str(self.models_root) if self.models_root is not None else None,
             max_model_windows=self.max_model_windows,
             default_batch_size=self.default_model_batch_size,
+            genome_name=self.genome_name,
+            chrom_sizes=self.chrom_sizes,
         )
 
     def set_max_model_windows(self, max_windows: int) -> int:
@@ -1421,11 +1428,16 @@ class MishaEngine:
             raise RuntimeError(
                 f"Model virtual tracks require pymisha >= 0.31.0 (installed: {getattr(pm, '__version__', 'unknown')})."
             )
+        if adapter == "custom" and (
+            type(model_obj).__name__ == "AlphaGenomeRunner"
+            or (hasattr(model_obj, "catalog") and hasattr(model_obj, "organism_index"))
+        ):
+            adapter = "alphagenome"
         rec = build_model_record(
             alias=alias,
             adapter=adapter,
             runner=model_obj,
-            path=path,
+            path=path or getattr(model_obj, "checkpoint_path", None),
             stride=stride,
         )
         with self._lock:
@@ -1497,6 +1509,16 @@ class MishaEngine:
                     if f.is_file() and _within_root(f) and f.stem not in cherimoya_files:
                         cherimoya_files[f.stem] = str(f)
 
+        alphagenome_files: dict[str, str] = {}
+        for f in sorted(p.glob("*.safetensors")):
+            if f.is_file() and _within_root(f):
+                alphagenome_files[f.stem] = str(f)
+        for sub in sorted(p.iterdir()):
+            if sub.is_dir() and not sub.name.startswith(".") and _within_root(sub):
+                for f in sorted(sub.glob("*.safetensors")):
+                    if f.is_file() and _within_root(f) and f.stem not in alphagenome_files:
+                        alphagenome_files[f.stem] = str(f)
+
         return {
             "path": str(p),
             "cuthead_runs": [
@@ -1506,6 +1528,10 @@ class MishaEngine:
             "cherimoya_checkpoints": [
                 {"name": name, "alias": sanitize_alias(name), "path": ckpt}
                 for name, ckpt in cherimoya_files.items()
+            ],
+            "alphagenome_weights": [
+                {"name": name, "alias": sanitize_alias(f"ag_{name}"), "path": ckpt}
+                for name, ckpt in alphagenome_files.items()
             ],
         }
 
@@ -1519,9 +1545,14 @@ class MishaEngine:
         bias_center: str | float | None = None,
         track_idx: int = 0,
         group_idx: int | None = None,
-        in_window: int = 2114,
-        out_window: int = 1000,
-        rc_average: bool = True,
+        in_window: int | None = None,
+        out_window: int | None = None,
+        out_span: int | None = None,
+        organism: str | None = None,
+        resolution: int | None = None,
+        metadata_path: str | None = None,
+        max_windows: int | None = None,
+        rc_average: bool | None = None,
         device: str | None = None,
         amp_dtype: str | None = None,
         batch_size: int | None = None,
@@ -1530,7 +1561,7 @@ class MishaEngine:
         allow_unsafe_pickle: bool | None = None,
         from_cli: bool = False,
     ) -> list[dict[str, Any]]:
-        """Load one or more ML checkpoints (CutHeadV4, CutHeadV4 run directory, or Cherimoya)."""
+        """Load one or more ML checkpoints (CutHeadV4, Cherimoya, or AlphaGenome)."""
         if not pymisha_supports_models():
             raise RuntimeError(
                 f"Model virtual tracks require pymisha >= 0.31.0 (installed: {getattr(pm, '__version__', 'unknown')})."
@@ -1550,6 +1581,7 @@ class MishaEngine:
             eff_unsafe = bool(self.allow_unsafe_pickle and allow_unsafe_pickle)
 
         adapter_l = str(adapter or "cuthead").strip().lower()
+        eff_rc = (False if adapter_l == "alphagenome" else True) if rc_average is None else bool(rc_average)
         loaded_records: list[dict[str, Any]] = []
 
         if adapter_l == "cuthead_runs" or (
@@ -1586,7 +1618,7 @@ class MishaEngine:
                     alias=sanitize_alias(run_name),
                     cond=cond,
                     bias_center=bias_center,
-                    rc_average=rc_average,
+                    rc_average=eff_rc,
                     device=eff_dev,
                     amp_dtype=eff_amp,
                     batch_size=eff_bs,
@@ -1604,7 +1636,7 @@ class MishaEngine:
                 alias=alias,
                 cond=cond,
                 bias_center=bias_center,
-                rc_average=rc_average,
+                rc_average=eff_rc,
                 device=eff_dev,
                 amp_dtype=eff_amp,
                 batch_size=eff_bs,
@@ -1620,11 +1652,11 @@ class MishaEngine:
             rec = load_cherimoya_record(
                 p,
                 alias=alias,
-                in_window=in_window,
-                out_window=out_window,
+                in_window=2114 if in_window is None else int(in_window),
+                out_window=1000 if out_window is None else int(out_window),
                 track_idx=track_idx,
                 group_idx=group_idx,
-                rc_average=rc_average,
+                rc_average=eff_rc,
                 device=eff_dev,
                 amp_dtype=eff_amp,
                 batch_size=eff_bs,
@@ -1633,9 +1665,38 @@ class MishaEngine:
                 pymisha_nn_dir=self.pymisha_nn_dir,
             )
             loaded_records.append(rec)
+        elif adapter_l == "alphagenome":
+            req_org = str(organism or "auto").strip().lower()
+            eff_org = (
+                infer_organism_from_genome(self.genome_name, self.chrom_sizes)
+                if req_org in ("", "auto")
+                else req_org
+            )
+            rec = load_alphagenome_record(
+                p,
+                alias=alias,
+                organism=eff_org,
+                in_window=131_072 if in_window is None else int(in_window),
+                out_span=out_span,
+                resolution=1 if resolution is None else int(resolution),
+                metadata_path=metadata_path,
+                rc_average=eff_rc,
+                device=eff_dev,
+                amp_dtype=eff_amp,
+                # Leave batch_size=None when unset so AlphaGenome picks its VRAM-safe default.
+                batch_size=None if batch_size is None else int(batch_size),
+                stride=stride,
+                max_windows=max_windows,
+                pymisha_nn_dir=self.pymisha_nn_dir,
+                allow_runtime_load=self.allow_runtime_model_load,
+                models_root=self.models_root,
+                from_cli=from_cli,
+            )
+            loaded_records.append(rec)
         else:
             raise ValueError(
-                f"Unsupported model adapter '{adapter}'. Supported: 'cuthead', 'cuthead_runs', 'cherimoya'."
+                f"Unsupported model adapter '{adapter}'. "
+                "Supported: 'cuthead', 'cuthead_runs', 'cherimoya', 'alphagenome'."
             )
 
         out: list[dict[str, Any]] = []
@@ -1718,6 +1779,11 @@ class MishaEngine:
         cond: int | str | None = None,
         track_idx: int | None = None,
         group_idx: int | None = None,
+        organism: str | None = None,
+        in_window: int | None = None,
+        out_span: int | None = None,
+        resolution: int | None = None,
+        max_windows: int | None = None,
     ) -> dict[str, Any]:
         """Update inference settings on a loaded model without reloading weights from disk."""
         with self._lock:
@@ -1726,20 +1792,68 @@ class MishaEngine:
                 raise ValueError(f"Model not found: {alias}")
             runner = rec["runner"]
 
+            # AlphaGenome config updates (organism / in_window / out_span / resolution) via weight-sharing view.
+            do_ag_cfg = (
+                rec["adapter"] == "alphagenome"
+                and hasattr(runner, "_with_config")
+                and any(v is not None for v in (organism, in_window, out_span, resolution))
+            )
+            ag_org_changed = False
+            ag_geom_changed = False
+            next_runner = runner
+            if do_ag_cfg:
+                req_org = organism
+                if isinstance(req_org, str) and req_org.strip().lower() == "auto":
+                    req_org = infer_organism_from_genome(self.genome_name, self.chrom_sizes)
+                next_runner = runner._with_config(
+                    organism=req_org,
+                    in_window=in_window,
+                    out_span=out_span,
+                    resolution=resolution,
+                    batch_size=batch_size,
+                    stride=stride,
+                    rc_average=rc_average,
+                )
+                ag_org_changed = int(next_runner.organism_index) != int(getattr(runner, "organism_index", -1))
+                ag_geom_changed = (
+                    int(next_runner.seq_len) != int(rec["seq_len"])
+                    or int(next_runner.out_span) != int(rec["out_span"])
+                    or int(next_runner.bin_size) != int(rec["bin_size"])
+                )
+                if not ag_org_changed:
+                    # Validate existing vtracks remain legal at the new resolution (e.g. splice heads need 1 bp).
+                    for spec in self._model_vtracks.values():
+                        if spec.get("model_alias") == alias:
+                            next_runner.validate_head(spec["head"])
+                    next_runner.track_names = list(getattr(runner, "track_names", []))
+
+            eff_out_span = int(next_runner.out_span) if do_ag_cfg else int(rec["out_span"])
+            eff_bin_size = int(next_runner.bin_size) if do_ag_cfg else int(rec["bin_size"])
+
             # Validate all requested updates before mutating rec or runner.
             new_stride: int | None = None
             if stride is not None:
                 st = int(stride)
-                if st <= 0 or st > rec["out_span"] or st % rec["bin_size"] != 0:
+                if st <= 0 or st > eff_out_span or st % eff_bin_size != 0:
                     raise ValueError(
-                        f"stride={st} must be a positive multiple of bin_size={rec['bin_size']} "
-                        f"and <= output span ({rec['out_span']} bp)."
+                        f"stride={st} must be a positive multiple of bin_size={eff_bin_size} "
+                        f"and <= output span ({eff_out_span} bp)."
                     )
                 new_stride = st
+            elif do_ag_cfg and ag_geom_changed:
+                new_stride = int(getattr(next_runner, "stride", None) or eff_out_span)
 
             new_bs: int | None = None
             if batch_size is not None:
                 new_bs = max(1, min(1024, int(batch_size)))
+            elif do_ag_cfg and ag_geom_changed:
+                new_bs = int(next_runner.batch_size)
+
+            new_max_win: int | None = None
+            if max_windows is not None:
+                new_max_win = max(1, min(4096, int(max_windows)))
+            elif do_ag_cfg and ag_geom_changed:
+                new_max_win = default_alphagenome_max_windows(int(next_runner.seq_len))
 
             new_cond: int | None = None
             if cond is not None and rec["adapter"] == "cuthead" and hasattr(runner, "_with_cond"):
@@ -1770,7 +1884,6 @@ class MishaEngine:
                     raise ValueError(f"group_idx={req_g} must be >= 0.")
 
             # Build any replacement runner before mutating rec in place.
-            next_runner = runner
             if new_cond is not None and new_cond != getattr(next_runner, "cond", 0):
                 next_runner = next_runner._with_cond(new_cond)
                 next_runner.track_names = list(getattr(runner, "track_names", []))
@@ -1803,6 +1916,25 @@ class MishaEngine:
                     rec["track_idx"] = int(getattr(runner, "track_idx", req_t))
                     gval = getattr(runner, "group_idx", req_g)
                     rec["group_idx"] = int(gval) if gval is not None else None
+                if do_ag_cfg:
+                    ag_heads = inspect_alphagenome_heads(runner)
+                    mod_counts: dict[str, int] = {}
+                    for h in ag_heads:
+                        g = h["group"]
+                        mod_counts[g] = mod_counts.get(g, 0) + 1
+                    rec["organism"] = str(runner.organism)
+                    rec["organism_index"] = int(runner.organism_index)
+                    rec["resolution"] = int(runner.resolution)
+                    rec["metadata_path"] = getattr(runner, "metadata_path", None)
+                    rec["seq_len"] = int(runner.seq_len)
+                    rec["bin_size"] = int(runner.bin_size)
+                    rec["out_window"] = int(runner.out_window)
+                    rec["out_span"] = int(runner.out_span)
+                    rec["heads"] = ag_heads
+                    rec["modality_counts"] = mod_counts
+                    rec["recommended_heads"] = recommended_heads_for(rec)
+                    if ag_org_changed:
+                        self._clear_alias_vtracks_locked(alias)
 
             rc_changed = False
             if rc_average is not None:
@@ -1817,6 +1949,9 @@ class MishaEngine:
                     runner.batch_size = new_bs
                 rec["batch_size"] = new_bs
 
+            if new_max_win is not None:
+                rec["max_windows"] = new_max_win
+
             if new_stride is not None:
                 if hasattr(runner, "stride"):
                     runner.stride = new_stride
@@ -1826,7 +1961,8 @@ class MishaEngine:
                         spec["stride"] = new_stride
 
             try:
-                self._reregister_alias_vtracks_locked(alias)
+                if not ag_org_changed:
+                    self._reregister_alias_vtracks_locked(alias)
             except Exception:
                 rec.clear()
                 rec.update(prev_rec)
@@ -1837,8 +1973,7 @@ class MishaEngine:
                     except Exception:
                         pass
                 for vt_name, prev_spec in prev_vt_specs.items():
-                    if vt_name in self._model_vtracks:
-                        self._model_vtracks[vt_name] = prev_spec
+                    self._model_vtracks[vt_name] = prev_spec
                 try:
                     self._reregister_alias_vtracks_locked(alias)
                 except Exception:
@@ -1876,10 +2011,11 @@ class MishaEngine:
             if hasattr(pm, "gvtrack_cache_clear"):
                 pm.gvtrack_cache_clear()
             self._clear_vplot_2d_cache_locked(None)
-            if reset_stats:
-                for rec in self._models.values():
-                    if hasattr(rec["runner"], "reset_stats"):
-                        rec["runner"].reset_stats()
+            for rec in self._models.values():
+                if hasattr(rec["runner"], "clear_embedding_cache"):
+                    rec["runner"].clear_embedding_cache()
+                if reset_stats and hasattr(rec["runner"], "reset_stats"):
+                    rec["runner"].reset_stats()
             return {"cleared": True, "models": self.list_models()}
 
     def _clear_vplot_2d_cache_locked(self, alias: str | None = None) -> None:
@@ -2095,6 +2231,15 @@ class MishaEngine:
                 found.append(tok)
         return found
 
+    def _effective_model_window_cap_locked(
+        self,
+        rec: dict[str, Any],
+        limit_multiplier: int = 1,
+    ) -> int:
+        model_cap = rec.get("max_windows")
+        base = min(self.max_model_windows, int(model_cap)) if model_cap is not None else self.max_model_windows
+        return max(1, int(base)) * max(1, int(limit_multiplier))
+
     def _check_model_window_budget_locked(
         self,
         vt_names: list[str],
@@ -2104,7 +2249,6 @@ class MishaEngine:
         limit_multiplier: int = 1,
     ) -> dict[str, Any] | None:
         """Return a zoom_in payload if evaluating vt_names over span exceeds the window budget."""
-        cap = self.max_model_windows * max(1, int(limit_multiplier))
         worst: dict[str, Any] | None = None
         for vtn in vt_names:
             spec = self._model_vtracks.get(vtn)
@@ -2113,6 +2257,7 @@ class MishaEngine:
             rec = self._models.get(spec["model_alias"])
             if rec is None:
                 continue
+            cap = self._effective_model_window_cap_locked(rec, limit_multiplier=limit_multiplier)
             eff_stride = int(spec.get("stride") or rec["stride"])
             eff_sshift = int(spec.get("sshift", 0)) + int(extra_sshift)
             eff_eshift = int(spec.get("eshift", 0)) + int(extra_eshift)
@@ -2504,8 +2649,9 @@ class MishaEngine:
                             }
                             continue
                         n_win = estimate_model_windows(span, mrec["out_span"], eff_stride, sshift, eshift)
-                        if n_win > self.max_model_windows:
-                            raw_max_span = max_span_for_windows(self.max_model_windows, mrec["out_span"], eff_stride)
+                        eff_cap = self._effective_model_window_cap_locked(mrec)
+                        if n_win > eff_cap:
+                            raw_max_span = max_span_for_windows(eff_cap, mrec["out_span"], eff_stride)
                             max_span = max(1, raw_max_span - max(0, eshift) - max(0, -sshift))
                             max_span_lbl = f"{max_span / 1000:.0f} kb" if max_span >= 1000 else f"{max_span} bp"
                             results[tid] = {
@@ -2514,11 +2660,11 @@ class MishaEngine:
                                 "zoom_required": True,
                                 "model_alias": model_alias,
                                 "needed_windows": int(n_win),
-                                "max_windows": int(self.max_model_windows),
+                                "max_windows": int(eff_cap),
                                 "max_span": int(max_span),
                                 "message": (
                                     f"Zoom in to ≤ {max_span_lbl} to run live model '{model_alias}' "
-                                    f"({n_win:,} > {self.max_model_windows:,} window limit)"
+                                    f"({n_win:,} > {eff_cap:,} window limit)"
                                 ),
                             }
                             continue
@@ -2995,6 +3141,7 @@ class MishaEngine:
                 alias: {
                     "n_forward_passes": int(getattr(rec["runner"], "n_forward_passes", 0)),
                     "n_windows_scored": int(getattr(rec["runner"], "n_windows_scored", 0)),
+                    "n_emb_cache_hits": int(getattr(rec["runner"], "n_emb_cache_hits", 0)),
                 }
                 for alias, rec in self._models.items()
             }

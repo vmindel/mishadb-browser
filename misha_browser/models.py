@@ -57,6 +57,10 @@ _DEFAULT_CUTHEAD_PKG_DIRS = (
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d",
     "/Volumes/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d",
 )
+_DEFAULT_ALPHAGENOME_WEIGHTS = (
+    "/home/labs/barkailab/vovam/projects/skeleton_mpra_alphagenome/weights/alphagenome_pytorch/model_all_folds.safetensors",
+    "/Volumes/barkailab/vovam/projects/skeleton_mpra_alphagenome/weights/alphagenome_pytorch/model_all_folds.safetensors",
+)
 
 # Value-source aggregators accepted by pymisha model virtual tracks.
 MODEL_VTRACK_FUNCS = ("avg", "max", "min", "sum", "stddev", "lse", "first", "last")
@@ -231,6 +235,44 @@ def resolve_cuthead_pkg_dir(explicit: str | None = None) -> str | None:
     return None
 
 
+def resolve_default_alphagenome_weights() -> str | None:
+    """Locate default AlphaGenome PyTorch weights on WEXAC or mounted macOS volumes."""
+    cands = [os.environ.get("ALPHAGENOME_WEIGHTS"), *_DEFAULT_ALPHAGENOME_WEIGHTS]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
+def infer_organism_from_genome(
+    genome_name: str | None = None,
+    chrom_sizes: dict[str, int] | None = None,
+) -> str:
+    """Infer 'mouse' or 'human' from the connected Misha DB genome name / chromosome sizes."""
+    g = str(genome_name or "").strip().lower()
+    if any(tok in g for tok in ("mm10", "mm39", "mm9", "mouse", "mus")):
+        return "mouse"
+    if any(tok in g for tok in ("hg38", "hg19", "grch38", "grch37", "human", "homo")):
+        return "human"
+    if chrom_sizes:
+        c1 = chrom_sizes.get("chr1") or chrom_sizes.get("1")
+        if isinstance(c1, (int, np.integer)) and int(c1) > 220_000_000:
+            return "human"
+    return "mouse"
+
+
+def default_alphagenome_max_windows(in_window: int) -> int:
+    """Safe per-model viewport window cap for AlphaGenome so wide zoom-outs stay snappy."""
+    w = int(in_window)
+    if w >= 524_288:
+        return 4
+    if w >= 131_072:
+        return 8
+    if w >= 32_768:
+        return 16
+    return 32
+
+
 def import_pymisha_nn(pymisha_nn_dir: str | None = None) -> Any:
     """Import ``pymisha_nn``, adding an optional or known local checkout to ``sys.path``."""
     try:
@@ -260,6 +302,8 @@ def get_ml_capabilities(
     models_root: str | None = None,
     max_model_windows: int = DEFAULT_MAX_MODEL_WINDOWS,
     default_batch_size: int = DEFAULT_MODEL_BATCH_SIZE,
+    genome_name: str | None = None,
+    chrom_sizes: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Inspect ML / pymisha_nn availability for /api/meta and UI hints."""
     has_torch, torch_ver, avail_devs = _probe_torch()
@@ -272,6 +316,7 @@ def get_ml_capabilities(
             pmnn_ver = str(getattr(pmnn, "__version__", ""))
         except Exception:
             has_pmnn = False
+    has_ag = bool(has_torch and has_pmnn and importlib.util.find_spec("alphagenome_pytorch") is not None)
     resolved_cuthead = resolve_cuthead_pkg_dir(cuthead_pkg_dir)
     return {
         "pymisha_version": str(getattr(pm, "__version__", "")),
@@ -284,6 +329,9 @@ def get_ml_capabilities(
         "pymisha_nn_version": pmnn_ver,
         "pymisha_nn_dir": resolve_pymisha_nn_dir(pymisha_nn_dir),
         "cuthead_pkg_dir": resolved_cuthead,
+        "has_alphagenome": has_ag,
+        "default_alphagenome_weights": resolve_default_alphagenome_weights(),
+        "default_alphagenome_organism": infer_organism_from_genome(genome_name, chrom_sizes),
         "allow_runtime_load": bool(allow_runtime_load),
         "models_root": models_root,
         "max_model_windows": int(max_model_windows),
@@ -408,6 +456,49 @@ def inspect_cherimoya_heads(runner: Any) -> list[dict[str, Any]]:
     ]
 
 
+def inspect_alphagenome_heads(runner: Any) -> list[dict[str, Any]]:
+    """Build static head descriptors from an AlphaGenomeRunner catalog."""
+    res = int(getattr(runner, "resolution", getattr(runner, "bin_size", 1)))
+    heads: list[dict[str, Any]] = []
+    for item in getattr(runner, "catalog", []) or []:
+        mod = str(item.get("modality") or item.get("group") or "dnase")
+        grp = str(item.get("group") or mod)
+        is_1bp_only = mod in ("splice_sites", "splice_site_usage")
+        disabled_reason = (
+            "Requires 1 bp resolution (switch AlphaGenome resolution to 1 bp)."
+            if (res == 128 and is_1bp_only)
+            else None
+        )
+        search_parts = [
+            item.get("name", ""),
+            item.get("label", ""),
+            item.get("biosample_name", ""),
+            item.get("histone_mark", ""),
+            item.get("transcription_factor", ""),
+            item.get("gtex_tissue", ""),
+            item.get("ontology_curie", ""),
+            item.get("track_name", ""),
+            mod,
+        ]
+        heads.append(
+            {
+                "name": str(item["name"]),
+                "label": str(item.get("label") or item["name"]),
+                "group": grp,
+                "modality": mod,
+                "strand": str(item.get("strand") or "."),
+                "native_resolution": int(item.get("native_resolution", 1)),
+                "dna_only": False,
+                "scalar": False,
+                "bias_centered": False,
+                "disabled_reason": disabled_reason,
+                "description": str(item.get("description") or item.get("label") or item["name"]),
+                "search": " ".join(str(p) for p in search_parts if p).lower(),
+            }
+        )
+    return heads
+
+
 def inspect_generic_heads(model_obj: Any) -> list[dict[str, Any]]:
     """Build head descriptors for a GenericPyTorchRunner or raw pymisha model object."""
     names = [str(h) for h in getattr(model_obj, "track_names", []) or []]
@@ -438,6 +529,10 @@ def recommended_heads_for(record: dict[str, Any]) -> list[str]:
         return picked or [h["name"] for h in record["heads"][:4] if not h.get("disabled_reason")]
     if adapter == "cherimoya":
         return [h for h in ("profile_counts", "count") if h in avail]
+    if adapter == "alphagenome":
+        runner = record.get("runner")
+        rec_h = [h for h in (getattr(runner, "recommended_heads", None) or []) if h in avail]
+        return rec_h or [h["name"] for h in record["heads"][:4] if not h.get("disabled_reason")]
     return [h["name"] for h in record["heads"][:6] if not h.get("disabled_reason")]
 
 
@@ -518,6 +613,20 @@ def build_model_record(
             "group_idx": int(getattr(runner, "group_idx", 0 if group_idx is None else group_idx)),
             "signal_groups": [int(x) for x in sgs] if (sgs is not None and len(sgs) > 0) else None,
         }
+    elif adapter == "alphagenome":
+        heads = inspect_alphagenome_heads(runner)
+        mod_counts: dict[str, int] = {}
+        for h in heads:
+            g = h["group"]
+            mod_counts[g] = mod_counts.get(g, 0) + 1
+        extra_meta = {
+            "organism": str(getattr(runner, "organism", "mouse")),
+            "organism_index": int(getattr(runner, "organism_index", 1)),
+            "resolution": int(getattr(runner, "resolution", bin_size)),
+            "metadata_path": getattr(runner, "metadata_path", None),
+            "max_windows": default_alphagenome_max_windows(seq_len),
+            "modality_counts": mod_counts,
+        }
     else:
         heads = inspect_generic_heads(runner)
         extra_meta = {}
@@ -574,6 +683,9 @@ def serialize_model_record(
         item["vtrack"] = base_vts.get(h["name"])
         heads_out.append(item)
 
+    model_max_win = rec.get("max_windows")
+    eff_max_win = min(int(max_model_windows), int(model_max_win)) if model_max_win is not None else int(max_model_windows)
+
     out: dict[str, Any] = {
         "alias": alias,
         "adapter": rec["adapter"],
@@ -587,10 +699,12 @@ def serialize_model_record(
         "bin_size": rec["bin_size"],
         "out_window": rec["out_window"],
         "out_span": rec["out_span"],
-        "max_span_bp": max_span_for_windows(max_model_windows, rec["out_span"], rec["stride"]),
+        "max_span_bp": max_span_for_windows(eff_max_win, rec["out_span"], rec["stride"]),
+        "effective_max_windows": eff_max_win,
         "has_cache_key": getattr(runner, "cache_key", None) is not None,
         "n_forward_passes": int(getattr(runner, "n_forward_passes", 0)),
         "n_windows_scored": int(getattr(runner, "n_windows_scored", 0)),
+        "n_emb_cache_hits": int(getattr(runner, "n_emb_cache_hits", 0)),
         "heads": heads_out,
         "recommended_heads": rec.get("recommended_heads", []),
         "vtracks": all_vts,
@@ -607,6 +721,12 @@ def serialize_model_record(
         "track_idx",
         "group_idx",
         "signal_groups",
+        "organism",
+        "organism_index",
+        "resolution",
+        "metadata_path",
+        "max_windows",
+        "modality_counts",
         "supports_2d",
         "vplot_len_min",
         "vplot_len_max",
@@ -849,6 +969,84 @@ def load_cherimoya_record(
         track_idx=track_idx,
         group_idx=group_idx,
     )
+
+
+def load_alphagenome_record(
+    path: str | Path,
+    *,
+    alias: str | None = None,
+    organism: str = "mouse",
+    in_window: int = 131_072,
+    out_span: int | None = None,
+    resolution: int = 1,
+    metadata_path: str | Path | None = None,
+    rc_average: bool = False,
+    device: str = "auto",
+    amp_dtype: str | None = "auto",
+    batch_size: int | None = None,
+    stride: int | None = None,
+    max_windows: int | None = None,
+    pymisha_nn_dir: str | None = None,
+    allow_runtime_load: bool = True,
+    models_root: Path | None = None,
+    from_cli: bool = True,
+) -> dict[str, Any]:
+    """Load a pretrained AlphaGenome PyTorch checkpoint via ``pymisha_nn.AlphaGenomeRunner``."""
+    pmnn = import_pymisha_nn(pymisha_nn_dir)
+    if not hasattr(pmnn, "AlphaGenomeRunner"):
+        raise RuntimeError(
+            "Loaded pymisha_nn does not provide AlphaGenomeRunner. "
+            "Update pymisha_nn or point --pymisha-nn-dir at the latest checkout."
+        )
+    eff_device = resolve_device(device)
+    eff_amp = resolve_amp_dtype(amp_dtype, eff_device)
+
+    resolved_weights = pmnn.resolve_alphagenome_weights_path(str(Path(path).expanduser().resolve()))
+    resolved_weights = str(
+        validate_checkpoint_path(
+            resolved_weights,
+            allow_runtime_load=allow_runtime_load,
+            models_root=models_root,
+            from_cli=from_cli,
+        )
+    )
+    resolved_meta: str | None = None
+    if metadata_path is not None and str(metadata_path).strip():
+        resolved_meta = str(
+            validate_checkpoint_path(
+                metadata_path,
+                allow_runtime_load=allow_runtime_load,
+                models_root=models_root,
+                from_cli=from_cli,
+            )
+        )
+
+    runner = pmnn.AlphaGenomeRunner(
+        resolved_weights,
+        organism=organism,
+        in_window=int(in_window),
+        out_span=None if out_span is None else int(out_span),
+        resolution=int(resolution),
+        metadata_path=resolved_meta,
+        device=eff_device,
+        amp_dtype=eff_amp,
+        rc_average=bool(rc_average),
+        batch_size=None if batch_size is None else max(1, int(batch_size)),
+        stride=None if stride is None else int(stride),
+    )
+    inferred_alias = alias or f"ag_{runner.organism}"
+    rec = build_model_record(
+        alias=inferred_alias,
+        adapter="alphagenome",
+        runner=runner,
+        path=resolved_weights,
+        device=eff_device,
+        amp_dtype=eff_amp,
+        stride=stride,
+    )
+    if max_windows is not None:
+        rec["max_windows"] = max(1, min(4096, int(max_windows)))
+    return rec
 
 
 def load_model_from_python_spec(spec: str) -> tuple[str | None, Any]:

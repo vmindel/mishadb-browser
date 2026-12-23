@@ -71,6 +71,9 @@
     fragMap: {},
     showEditBands: true,
     modelExpanded: {},
+    modelHeadFilter: {},
+    modelModalityFilter: {},
+    modelHeadLimit: {},
     modelPending: {},
     model2dPending: {},
     modelAbortCtrl: null,
@@ -973,6 +976,13 @@
     };
   }
 
+  function formatModelStatsText(st) {
+    const fwd = st.n_forward_passes || 0;
+    const win = st.n_windows_scored || 0;
+    const hits = st.n_emb_cache_hits || 0;
+    return hits > 0 ? `${fwd} fwd / ${win} win (${hits} emb-hit)` : `${fwd} fwd / ${win} win`;
+  }
+
   function applyModelStats(modelStats) {
     if (!modelStats || !state.meta?.models) return;
     for (const m of state.meta.models) {
@@ -980,9 +990,10 @@
       if (!st) continue;
       m.n_forward_passes = st.n_forward_passes;
       m.n_windows_scored = st.n_windows_scored;
+      m.n_emb_cache_hits = st.n_emb_cache_hits || 0;
       const metaEl = document.getElementById(`ml_stats_${m.alias}`);
       if (metaEl) {
-        metaEl.textContent = `${st.n_forward_passes} fwd / ${st.n_windows_scored} win`;
+        metaEl.textContent = formatModelStatsText(st);
       }
     }
   }
@@ -1684,10 +1695,13 @@
     const editRec = opts.editId
       ? (state.meta?.seq_edits || []).find((e) => e.id === opts.editId)
       : null;
-    const defaultLabel = editRec
-      ? `${modelAlias}:${head} [${editRec.name}]`
-      : `${modelAlias}:${head}`;
     const headMeta = model?.heads?.find((h) => h.name === head);
+    const niceHead = headMeta?.label && headMeta.label !== head ? headMeta.label : head;
+    const defaultLabel = editRec
+      ? `${modelAlias} · ${niceHead} [${editRec.name}]`
+      : headMeta?.label && headMeta.label !== head
+        ? `${modelAlias} · ${niceHead}`
+        : `${modelAlias}:${head}`;
     const track = {
       id: genId("ml"),
       kind: "model",
@@ -4412,13 +4426,16 @@
             (m) =>
               m.alias.toLowerCase().includes(filter) ||
               (m.adapter || "").toLowerCase().includes(filter) ||
-              (m.heads || []).some((h) => h.name.toLowerCase().includes(filter))
+              (m.organism || "").toLowerCase().includes(filter) ||
+              (m.heads || []).some((h) => (h.search || h.name).toLowerCase().includes(filter))
           )
         : models;
 
       if (visibleModels.length === 0) {
-        el.modelList.innerHTML = `<div style="color:var(--text-dim);font-size:11.5px;padding:8px 4px;">No ML models loaded. Click <strong>+ Load Model</strong> or pass <code>--cuthead</code> / <code>--cherimoya</code> on launch.</div>`;
+        el.modelList.innerHTML = `<div style="color:var(--text-dim);font-size:11.5px;padding:8px 4px;">No ML models loaded. Click <strong>+ Load Model</strong> or pass <code>--cuthead</code> / <code>--cherimoya</code> / <code>--alphagenome</code> on launch.</div>`;
       }
+
+      const fmtBpShort = (bp) => (bp >= 1000000 ? `${(bp / 1000000).toFixed(1).replace(/\.0$/, "")}Mb` : bp >= 1000 ? `${Math.round(bp / 1000)}kb` : `${bp}bp`);
 
       for (const m of visibleModels) {
         const card = document.createElement("div");
@@ -4428,6 +4445,7 @@
         const strides = buildStrideChoices(m.out_span || 1000, m.bin_size || 1);
         if (!strides.includes(m.stride)) strides.push(m.stride);
         strides.sort((a, b) => b - a);
+        const isAg = m.adapter === "alphagenome";
 
         let extraCtrl = "";
         if (m.adapter === "cuthead" && Array.isArray(m.cond_names) && m.cond_names.length > 1) {
@@ -4441,23 +4459,40 @@
               ${Array.from({ length: totalCh }, (_, i) => `<option value="${i}" ${i === m.track_idx ? "selected" : ""}>ch ${i}</option>`).join("")}
             </select>`;
           }
+        } else if (isAg) {
+          const winChoices = [16384, 131072, 524288];
+          if (m.seq_len && !winChoices.includes(m.seq_len)) winChoices.push(m.seq_len);
+          winChoices.sort((a, b) => a - b);
+          extraCtrl = `
+            <select class="mini-select" data-mact="ag_org" title="AlphaGenome organism head (reuses GPU weights)">
+              <option value="mouse" ${m.organism === "mouse" ? "selected" : ""}>mouse</option>
+              <option value="human" ${m.organism === "human" ? "selected" : ""}>human</option>
+            </select>
+            <select class="mini-select" data-mact="ag_win" title="Context window length (reuses GPU weights)">
+              ${winChoices.map((w) => `<option value="${w}" ${w === m.seq_len ? "selected" : ""}>${fmtBpShort(w)}</option>`).join("")}
+            </select>
+            <select class="mini-select" data-mact="ag_res" title="Output bin resolution (128bp skips 1bp decoder)">
+              <option value="1" ${(m.resolution || m.bin_size) === 1 ? "selected" : ""}>1bp</option>
+              <option value="128" ${(m.resolution || m.bin_size) === 128 ? "selected" : ""}>128bp</option>
+            </select>`;
         }
 
-        const spanLbl = m.max_span_bp >= 1000 ? `${Math.round(m.max_span_bp / 1000)}kb` : `${m.max_span_bp}bp`;
+        const spanLbl = fmtBpShort(m.max_span_bp || 0);
+        const geomLbl = isAg ? `${fmtBpShort(m.seq_len)}\u2192${fmtBpShort(m.out_span)} (${m.bin_size}bp)` : `${m.seq_len}\u2192${m.out_span}bp (${m.bin_size}bp)`;
         card.innerHTML = `
           <div class="ml-model-head">
             <button type="button" class="tiny-btn" data-mact="toggle" title="Show / hide heads">${expanded ? "\u25be" : "\u25b8"}</button>
             <span class="ml-model-alias" title="${escapeHtml(m.path || m.alias)}">${escapeHtml(m.alias)}</span>
-            <span class="ml-pill">${escapeHtml(m.adapter)}</span>
+            <span class="ml-pill">${escapeHtml(isAg ? `ag·${m.organism || "?"}` : m.adapter)}</span>
             <span class="ml-pill ${devCls}">${escapeHtml(m.device || "cpu")}</span>
             <button type="button" class="tiny-btn close" data-mact="unload" title="Unload model">&times;</button>
           </div>
           <div class="ml-model-meta">
-            ${m.seq_len}\u2192${m.out_span}bp (${m.bin_size}bp) \u2022 max ${spanLbl} \u2022 <span id="ml_stats_${escapeHtml(m.alias)}">${m.n_forward_passes || 0} fwd / ${m.n_windows_scored || 0} win</span>
+            ${geomLbl} \u2022 max ${spanLbl} \u2022 <span id="ml_stats_${escapeHtml(m.alias)}">${formatModelStatsText(m)}</span>
           </div>
           <div class="ml-model-controls">
             <select class="mini-select" data-mact="stride" title="Window tiling stride">
-              ${strides.map((s) => `<option value="${s}" ${s === m.stride ? "selected" : ""}>stride ${s}bp</option>`).join("")}
+              ${strides.map((s) => `<option value="${s}" ${s === m.stride ? "selected" : ""}>stride ${fmtBpShort(s)}</option>`).join("")}
             </select>
             ${m.adapter !== "custom" ? `<label style="display:inline-flex;align-items:center;gap:3px;font-size:10.5px;color:var(--text-muted);cursor:pointer;" title="Reverse-complement averaging"><input type="checkbox" data-mact="rc" ${m.rc_average ? "checked" : ""} />RC</label>` : ""}
             ${extraCtrl}
@@ -4518,6 +4553,39 @@
             await patchModelSettings(m.alias, { track_idx: parseInt(trSel.value, 10) });
           });
         }
+        const agOrgSel = card.querySelector('[data-mact="ag_org"]');
+        if (agOrgSel) {
+          agOrgSel.addEventListener("change", async () => {
+            const newOrg = agOrgSel.value;
+            const prevVts = (state.meta.model_vtracks || [])
+              .filter((v) => v.model_alias === m.alias)
+              .map((v) => v.name);
+            const ok = await patchModelSettings(m.alias, { organism: newOrg });
+            if (ok && prevVts.length > 0) {
+              const { mutated } = pruneTracksReferencingVtracks(
+                prevVts,
+                (t) => t.kind === "model" && t.modelAlias === m.alias
+              );
+              if (mutated) {
+                renderTrackList();
+                scheduleFetch(0);
+                scheduleAutoSave();
+              }
+            }
+          });
+        }
+        const agWinSel = card.querySelector('[data-mact="ag_win"]');
+        if (agWinSel) {
+          agWinSel.addEventListener("change", async () => {
+            await patchModelSettings(m.alias, { in_window: parseInt(agWinSel.value, 10) });
+          });
+        }
+        const agResSel = card.querySelector('[data-mact="ag_res"]');
+        if (agResSel) {
+          agResSel.addEventListener("change", async () => {
+            await patchModelSettings(m.alias, { resolution: parseInt(agResSel.value, 10) });
+          });
+        }
         card.querySelector('[data-mact="starter"]').addEventListener("click", async () => {
           const recHeads = (m.recommended_heads || []).slice(0, 5);
           for (const h of recHeads) {
@@ -4565,53 +4633,186 @@
         if (expanded) {
           const headsWrap = document.createElement("div");
           headsWrap.className = "ml-heads-wrap";
-          const groupsOrder = ["profile", "multiscale", "dna_fast", "biophysical", "scalar", "bank"];
-          const groupLabels = {
-            profile: "Predicted 1D Profile",
-            multiscale: "Multiscale (DNA-only fast)",
-            dna_fast: "Local DNA (fast)",
-            biophysical: "Biophysical (backbone)",
-            scalar: "Scalar (1 / window)",
-            bank: "Motif Bank (DNA-only fast)",
-          };
-          const grouped = new Map();
-          for (const h of m.heads || []) {
-            if (filter && !m.alias.toLowerCase().includes(filter) && !h.name.toLowerCase().includes(filter)) continue;
-            const g = h.group || "profile";
-            if (!grouped.has(g)) grouped.set(g, []);
-            grouped.get(g).push(h);
-          }
+          const allHeads = m.heads || [];
+          const useCatalogUI = isAg || allHeads.length > 60;
 
-          for (const g of groupsOrder) {
-            const list = grouped.get(g);
-            if (!list || list.length === 0) continue;
-            const gl = document.createElement("div");
-            gl.className = "ml-head-group-lbl";
-            gl.textContent = `${groupLabels[g] || g} (${list.length})`;
-            headsWrap.appendChild(gl);
-
-            const capList = g === "bank" && !filter ? list.slice(0, 12) : list;
-            for (const h of capList) {
-              const row = document.createElement("div");
-              row.className = "ml-head-row" + (h.disabled_reason ? " disabled" : "");
-              row.title = h.disabled_reason || h.description || h.name;
-              row.innerHTML = `
-                <span class="ml-head-name">${escapeHtml(h.name)}</span>
-                ${h.dna_only ? '<span class="ml-pill fast" title="DNA-only fast path (skips backbone)">\u26a1</span>' : ""}
-                ${h.scalar ? '<span class="ml-pill" title="Scalar per-window head">1/w</span>' : ""}
-                ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
-                ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot head">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this head" style="font-size:9.5px;">KO</button>'}`;
-              const pBtn = row.querySelector('[data-hact="plot"]');
-              if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
-              const kBtn = row.querySelector('[data-hact="ko"]');
-              if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
-              headsWrap.appendChild(row);
+          if (useCatalogUI) {
+            const modShortLabels = {
+              all: "All",
+              summary: "Summary",
+              dnase: "DNase",
+              atac: "ATAC",
+              chip_histone: "Histone",
+              chip_tf: "TF",
+              rna_seq: "RNA",
+              cage: "CAGE",
+              procap: "PRO-cap",
+              splice_sites: "Splice",
+              splice_site_usage: "Usage",
+            };
+            const modOrder = ["summary", "dnase", "atac", "chip_histone", "chip_tf", "rna_seq", "cage", "procap", "splice_sites", "splice_site_usage"];
+            const counts = {};
+            for (const h of allHeads) {
+              const g = h.group || "profile";
+              counts[g] = (counts[g] || 0) + 1;
             }
-            if (list.length > capList.length) {
-              const more = document.createElement("div");
-              more.style.cssText = "font-size:10px;color:var(--text-dim);padding:2px 4px;";
-              more.textContent = `\u2026 ${list.length - capList.length} more filters (type occ_dna: in search box)`;
-              headsWrap.appendChild(more);
+            const availMods = modOrder.filter((g) => counts[g] > 0);
+            for (const g of Object.keys(counts)) {
+              if (!availMods.includes(g)) availMods.push(g);
+            }
+
+            const searchInp = document.createElement("input");
+            searchInp.type = "text";
+            searchInp.className = "ml-head-search";
+            searchInp.placeholder = `Filter ${allHeads.length.toLocaleString()} tracks (biosample, TF, mark, ID)…`;
+            searchInp.spellcheck = false;
+            searchInp.value = state.modelHeadFilter[m.alias] || "";
+            headsWrap.appendChild(searchInp);
+
+            const pillsWrap = document.createElement("div");
+            pillsWrap.className = "ml-mod-pills";
+            headsWrap.appendChild(pillsWrap);
+
+            const listHost = document.createElement("div");
+            listHost.className = "ml-heads-list";
+            headsWrap.appendChild(listHost);
+
+            const renderCatalogRows = () => {
+              const activeMod = state.modelModalityFilter[m.alias] || "all";
+              const localQ = (state.modelHeadFilter[m.alias] || "").trim().toLowerCase();
+              const combinedQ = [filter && !m.alias.toLowerCase().includes(filter) ? filter : "", localQ]
+                .filter(Boolean)
+                .join(" ");
+              const qTokens = combinedQ ? combinedQ.split(/\s+/).filter(Boolean) : [];
+              const limit = state.modelHeadLimit[m.alias] || 20;
+
+              pillsWrap.innerHTML = "";
+              for (const key of ["all", ...availMods]) {
+                const pill = document.createElement("button");
+                pill.type = "button";
+                pill.className = "ml-mod-pill" + (activeMod === key ? " active" : "");
+                const cnt = key === "all" ? allHeads.length : counts[key];
+                pill.textContent = `${modShortLabels[key] || key}${key === "all" ? "" : ` ${cnt}`}`;
+                pill.title = `${modShortLabels[key] || key} (${cnt} tracks)`;
+                pill.addEventListener("click", () => {
+                  state.modelModalityFilter[m.alias] = key;
+                  state.modelHeadLimit[m.alias] = 25;
+                  renderCatalogRows();
+                });
+                pillsWrap.appendChild(pill);
+              }
+
+              const matched = [];
+              for (const h of allHeads) {
+                const g = h.group || "profile";
+                if (activeMod !== "all" && g !== activeMod) continue;
+                if (qTokens.length > 0) {
+                  const hay = h.search || `${h.name} ${h.label || ""} ${h.description || ""}`.toLowerCase();
+                  if (!qTokens.every((tok) => hay.includes(tok))) continue;
+                }
+                matched.push(h);
+              }
+
+              listHost.innerHTML = "";
+              if (matched.length === 0) {
+                listHost.innerHTML = `<div style="font-size:10.5px;color:var(--text-dim);padding:4px 2px;">No matching tracks.</div>`;
+                return;
+              }
+
+              const showing = matched.slice(0, limit);
+              let lastGrp = null;
+              for (const h of showing) {
+                const g = h.group || "profile";
+                if (activeMod === "all" && g !== lastGrp) {
+                  const gl = document.createElement("div");
+                  gl.className = "ml-head-group-lbl";
+                  gl.textContent = `${modShortLabels[g] || g} (${counts[g] || 0})`;
+                  listHost.appendChild(gl);
+                  lastGrp = g;
+                }
+                const row = document.createElement("div");
+                row.className = "ml-head-row" + (h.disabled_reason ? " disabled" : "");
+                row.title = h.disabled_reason || `${h.name} — ${h.description || h.label || ""}`;
+                const displayLbl = h.label || h.name;
+                row.innerHTML = `
+                  <span class="ml-head-name">${escapeHtml(displayLbl)}</span>
+                  ${h.native_resolution === 128 ? '<span class="ml-pill" title="128 bp native resolution">128b</span>' : ""}
+                  ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
+                  ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot track">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this track" style="font-size:9.5px;">KO</button>'}`;
+                const pBtn = row.querySelector('[data-hact="plot"]');
+                if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
+                const kBtn = row.querySelector('[data-hact="ko"]');
+                if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
+                listHost.appendChild(row);
+              }
+              if (matched.length > showing.length) {
+                const moreBtn = document.createElement("button");
+                moreBtn.type = "button";
+                moreBtn.className = "ml-more-btn";
+                moreBtn.textContent = `Show +25 more (${showing.length} / ${matched.length.toLocaleString()})`;
+                moreBtn.addEventListener("click", () => {
+                  state.modelHeadLimit[m.alias] = limit + 25;
+                  renderCatalogRows();
+                });
+                listHost.appendChild(moreBtn);
+              }
+            };
+
+            searchInp.addEventListener("input", () => {
+              state.modelHeadFilter[m.alias] = searchInp.value;
+              state.modelHeadLimit[m.alias] = 30;
+              renderCatalogRows();
+            });
+            renderCatalogRows();
+          } else {
+            const groupsOrder = ["profile", "multiscale", "dna_fast", "biophysical", "scalar", "bank"];
+            const groupLabels = {
+              profile: "Predicted 1D Profile",
+              multiscale: "Multiscale (DNA-only fast)",
+              dna_fast: "Local DNA (fast)",
+              biophysical: "Biophysical (backbone)",
+              scalar: "Scalar (1 / window)",
+              bank: "Motif Bank (DNA-only fast)",
+            };
+            const grouped = new Map();
+            for (const h of allHeads) {
+              if (filter && !m.alias.toLowerCase().includes(filter) && !h.name.toLowerCase().includes(filter)) continue;
+              const g = h.group || "profile";
+              if (!grouped.has(g)) grouped.set(g, []);
+              grouped.get(g).push(h);
+            }
+
+            for (const g of groupsOrder) {
+              const list = grouped.get(g);
+              if (!list || list.length === 0) continue;
+              const gl = document.createElement("div");
+              gl.className = "ml-head-group-lbl";
+              gl.textContent = `${groupLabels[g] || g} (${list.length})`;
+              headsWrap.appendChild(gl);
+
+              const capList = g === "bank" && !filter ? list.slice(0, 12) : list;
+              for (const h of capList) {
+                const row = document.createElement("div");
+                row.className = "ml-head-row" + (h.disabled_reason ? " disabled" : "");
+                row.title = h.disabled_reason || h.description || h.name;
+                row.innerHTML = `
+                  <span class="ml-head-name">${escapeHtml(h.name)}</span>
+                  ${h.dna_only ? '<span class="ml-pill fast" title="DNA-only fast path (skips backbone)">\u26a1</span>' : ""}
+                  ${h.scalar ? '<span class="ml-pill" title="Scalar per-window head">1/w</span>' : ""}
+                  ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
+                  ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot head">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this head" style="font-size:9.5px;">KO</button>'}`;
+                const pBtn = row.querySelector('[data-hact="plot"]');
+                if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
+                const kBtn = row.querySelector('[data-hact="ko"]');
+                if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
+                headsWrap.appendChild(row);
+              }
+              if (list.length > capList.length) {
+                const more = document.createElement("div");
+                more.style.cssText = "font-size:10px;color:var(--text-dim);padding:2px 4px;";
+                more.textContent = `\u2026 ${list.length - capList.length} more filters (type occ_dna: in search box)`;
+                headsWrap.appendChild(more);
+              }
             }
           }
           card.appendChild(headsWrap);
@@ -4902,8 +5103,11 @@
       renderModelsSidebar();
       scheduleFetch(0);
       setStatus(`Updated settings for model "${alias}"`);
+      return true;
     } catch (err) {
       setStatus(`Model update error: ${err.message}`);
+      renderModelsSidebar();
+      return false;
     }
   }
 
@@ -4955,10 +5159,41 @@
   function syncMlAdapterFields() {
     const adapter = document.getElementById("ml-adapter").value;
     const isCheri = adapter === "cherimoya";
-    document.getElementById("ml-cuthead-cond-wrap").classList.toggle("hidden", isCheri);
-    document.getElementById("ml-cuthead-bc-wrap").classList.toggle("hidden", isCheri);
+    const isAg = adapter === "alphagenome";
+    const isCut = !isCheri && !isAg;
+    document.getElementById("ml-cuthead-cond-wrap").classList.toggle("hidden", !isCut);
+    document.getElementById("ml-cuthead-bc-wrap").classList.toggle("hidden", !isCut);
     document.getElementById("ml-cheri-track-wrap").classList.toggle("hidden", !isCheri);
     document.getElementById("ml-cheri-group-wrap").classList.toggle("hidden", !isCheri);
+    document.getElementById("ml-ag-org-wrap")?.classList.toggle("hidden", !isAg);
+    document.getElementById("ml-ag-win-wrap")?.classList.toggle("hidden", !isAg);
+    document.getElementById("ml-ag-extra-row")?.classList.toggle("hidden", !isAg);
+
+    const ml = state.meta?.ml || {};
+    const pathEl = document.getElementById("ml-path");
+    const batchEl = document.getElementById("ml-batch");
+    const strideEl = document.getElementById("ml-stride");
+    const rcEl = document.getElementById("ml-rc-avg");
+    if (isAg) {
+      if (ml.default_alphagenome_weights && (!pathEl.value.trim() || pathEl.value.trim() === (ml.models_root || ""))) {
+        pathEl.value = ml.default_alphagenome_weights;
+      }
+      const win = parseInt(document.getElementById("ml-ag-window")?.value || "131072", 10);
+      batchEl.value = String(win >= 131072 ? 1 : win >= 32768 ? 4 : 8);
+      strideEl.placeholder = String(Math.floor(win / 2));
+      rcEl.checked = false;
+      const orgSel = document.getElementById("ml-ag-organism");
+      if (orgSel && orgSel.options[0]) {
+        const defOrg = ml.default_alphagenome_organism || "mouse";
+        orgSel.options[0].textContent = `Auto (match DB: ${defOrg})`;
+      }
+    } else {
+      strideEl.placeholder = "1000";
+      if (parseInt(batchEl.value, 10) <= 1 && ml.default_batch_size) {
+        batchEl.value = String(ml.default_batch_size);
+      }
+      rcEl.checked = true;
+    }
   }
 
   function syncEditOpFields() {
@@ -4990,18 +5225,55 @@
     }
     const updateHeads = (wantHead = null) => {
       const cur = state.modelMap[mSel.value] || models[0];
-      hSel.innerHTML = "";
-      for (const h of (cur?.heads || []).filter((x) => !x.disabled_reason)) {
-        const o = document.createElement("option");
-        o.value = h.name;
-        o.textContent = h.dna_only ? `${h.name} (\u26a1)` : h.name;
-        if (h.name === wantHead) o.selected = true;
-        hSel.appendChild(o);
+      const allAvail = (cur?.heads || []).filter((x) => !x.disabled_reason);
+      const filterInp = document.getElementById("ed-head-filter");
+      const showFilter = allAvail.length > 25;
+      if (filterInp) {
+        filterInp.classList.toggle("hidden", !showFilter);
+        if (!showFilter) filterInp.value = "";
       }
+      const renderOpts = (targetHead) => {
+        const q = showFilter && filterInp ? filterInp.value.trim().toLowerCase() : "";
+        const qTokens = q ? q.split(/\s+/).filter(Boolean) : [];
+        let list = allAvail;
+        if (qTokens.length > 0) {
+          list = allAvail.filter((h) => {
+            const hay = h.search || `${h.name} ${h.label || ""} ${h.description || ""}`.toLowerCase();
+            return qTokens.every((tok) => hay.includes(tok));
+          });
+        } else if (showFilter) {
+          const recSet = new Set(cur?.recommended_heads || []);
+          const prio = [
+            ...allAvail.filter((h) => h.vtrack || recSet.has(h.name) || h.name === targetHead),
+            ...allAvail.filter((h) => !h.vtrack && !recSet.has(h.name) && h.name !== targetHead),
+          ];
+          list = prio.slice(0, 120);
+        }
+        hSel.innerHTML = "";
+        for (const h of list.slice(0, 150)) {
+          const o = document.createElement("option");
+          o.value = h.name;
+          const lbl = h.label && h.label !== h.name ? `${h.label} (${h.name})` : h.name;
+          o.textContent = h.dna_only ? `${lbl} (\u26a1)` : lbl;
+          if (h.name === targetHead) o.selected = true;
+          hSel.appendChild(o);
+        }
+        if (hSel.options.length === 0) {
+          hSel.innerHTML = `<option value="">(no matching heads)</option>`;
+        }
+      };
+      if (filterInp) {
+        filterInp.oninput = () => renderOpts(hSel.value || wantHead);
+      }
+      renderOpts(wantHead);
       const p2dWrap = document.getElementById("ed-plot-2d-wrap");
       if (p2dWrap) p2dWrap.classList.toggle("hidden", !cur?.supports_2d);
     };
-    mSel.onchange = () => updateHeads();
+    mSel.onchange = () => {
+      const f = document.getElementById("ed-head-filter");
+      if (f) f.value = "";
+      updateHeads(state.modelMap[mSel.value]?.recommended_heads?.[0]);
+    };
     updateHeads(presetHead || state.modelMap[mSel.value]?.recommended_heads?.[0]);
   }
 
@@ -5237,9 +5509,10 @@
       if (ml.models_root && !document.getElementById("ml-path").value.trim()) {
         document.getElementById("ml-path").value = ml.models_root;
       }
-      if (ml.default_batch_size) {
+      if (ml.default_batch_size && document.getElementById("ml-adapter").value !== "alphagenome") {
         document.getElementById("ml-batch").value = String(ml.default_batch_size);
       }
+      syncMlAdapterFields();
     }
     el.modelModal.classList.remove("hidden");
   }
@@ -7566,6 +7839,7 @@
       });
     });
     document.getElementById("ml-adapter").addEventListener("change", syncMlAdapterFields);
+    document.getElementById("ml-ag-window")?.addEventListener("change", syncMlAdapterFields);
     document.getElementById("ed-op").addEventListener("change", syncEditOpFields);
     document.getElementById("ed-target-set").addEventListener("change", (ev) => {
       const newId = ev.target.value || "";
@@ -7618,9 +7892,10 @@
         });
         const runs = res.cuthead_runs || [];
         const cheris = res.cherimoya_checkpoints || [];
+        const ags = res.alphagenome_weights || [];
         box.innerHTML = "";
-        if (runs.length === 0 && cheris.length === 0) {
-          box.innerHTML = `<div style="color:var(--text-dim);">No CutHeadV4 runs (.best.pt) or Cherimoya (.torch) files found in this directory.</div>`;
+        if (runs.length === 0 && cheris.length === 0 && ags.length === 0) {
+          box.innerHTML = `<div style="color:var(--text-dim);">No CutHeadV4 (.best.pt), Cherimoya (.torch), or AlphaGenome (.safetensors) files found in this directory.</div>`;
           box.classList.remove("hidden");
           return;
         }
@@ -7661,6 +7936,25 @@
               document.getElementById("ml-adapter").value = "cherimoya";
               document.getElementById("ml-path").value = c.path;
               document.getElementById("ml-alias").value = c.alias;
+              clearDiscoveryBox("ml-discover-box");
+              syncMlAdapterFields();
+            });
+            box.appendChild(row);
+          }
+        }
+        if (ags.length > 0) {
+          const hdr = document.createElement("div");
+          hdr.className = "ml-head-group-lbl";
+          hdr.textContent = `AlphaGenome weights (${ags.length})`;
+          box.appendChild(hdr);
+          for (const a of ags) {
+            const row = document.createElement("div");
+            row.className = "ml-discover-row";
+            row.innerHTML = `<span class="ml-head-name" title="${escapeHtml(a.path)}">${escapeHtml(a.name)}</span><span class="ml-pill cuda">.safetensors</span>`;
+            row.addEventListener("click", () => {
+              document.getElementById("ml-adapter").value = "alphagenome";
+              document.getElementById("ml-path").value = a.path;
+              document.getElementById("ml-alias").value = "";
               clearDiscoveryBox("ml-discover-box");
               syncMlAdapterFields();
             });
@@ -7709,6 +8003,12 @@
         body.track_idx = parseInt(document.getElementById("ml-track-idx").value, 10) || 0;
         const gRaw = document.getElementById("ml-group-idx").value.trim();
         body.group_idx = gRaw ? parseInt(gRaw, 10) : null;
+      } else if (adapter === "alphagenome") {
+        body.organism = document.getElementById("ml-ag-organism").value || "auto";
+        body.in_window = parseInt(document.getElementById("ml-ag-window").value, 10) || 131072;
+        body.resolution = parseInt(document.getElementById("ml-ag-resolution").value, 10) || 1;
+        const metaRaw = document.getElementById("ml-ag-meta").value.trim();
+        if (metaRaw) body.metadata_path = metaRaw;
       } else {
         const condRaw = document.getElementById("ml-cond").value.trim();
         body.cond = /^\d+$/.test(condRaw) ? parseInt(condRaw, 10) : (condRaw || 0);
