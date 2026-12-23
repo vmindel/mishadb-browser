@@ -109,6 +109,10 @@
               <span class="mi-title">Heatmap row</span>
               <span class="mi-sub">Stack many tracks (e.g. metacells) into one row</span>
             </button>
+            <button id="act-add-group" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Track group</span>
+              <span class="mi-sub">Bundle individual tracks under one draggable group header</span>
+            </button>
             <div class="menu-sep"></div>
             <div class="menu-label">Sequence &amp; models</div>
             <button id="btn-open-pssm" type="button" class="menu-item menu-item-rich">
@@ -190,7 +194,8 @@
         </div>
 
         <div id="panel-tracks" class="sidebar-panel active">
-          <div class="vtrack-toolbar toolbar-2col">
+          <div class="vtrack-toolbar toolbar-3col">
+            <button id="btn-new-group-sidebar" type="button" class="btn btn-accent btn-sm" title="Add a group of individual tracks that can be dragged and scaled together">+ Group</button>
             <button id="btn-new-heatmap-sidebar" type="button" class="btn btn-accent btn-sm" title="Combine many tracks (e.g. metacells) into one compact heatmap row">+ Heatmap</button>
             <button id="btn-load-frags-sidebar" type="button" class="btn btn-ghost btn-sm" title="Load pyvplot .frags.npz 2D fragment store">+ 2D Frags</button>
           </div>
@@ -199,6 +204,12 @@
               <span>2D Fragment Stores (<span id="count-frags">0</span>)</span>
             </div>
             <div id="frag-store-list" class="frag-store-list"></div>
+          </div>
+          <div id="hic-tracks-section" class="frag-stores-section hidden">
+            <div class="ml-section-hdr">
+              <span>2D / Hi-C Tracks (<span id="count-hic-tracks">0</span>)</span>
+            </div>
+            <div id="hic-track-list" class="hic-track-list"></div>
           </div>
           <div id="track-tree" class="tree-container"></div>
         </div>
@@ -389,6 +400,7 @@
           <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="vtrack">Virtual Track</button>
           <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="pssm">PSSM / Motif Scan</button>
           <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="heatmap">Heatmap Row</button>
+          <button type="button" role="tab" aria-selected="false" class="mtab" data-mtab="group">Track Group</button>
         </div>
         <button id="btn-close-modal" type="button" class="icon-btn" aria-label="Close modal">&times;</button>
       </div>
@@ -726,6 +738,87 @@
           <button id="btn-save-hm" class="btn btn-primary" type="button">Add Heatmap Track</button>
         </div>
       </div>
+
+      <!-- Tab 5: Track Group (draggable bundle of individual tracks) -->
+      <div id="mpanel-group" class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="grp-label">Group Label</label>
+            <input id="grp-label" type="text" placeholder="e.g. KLF Replicates or Brain DNase" />
+          </div>
+          <div class="form-row">
+            <label for="grp-color">Group Accent Color</label>
+            <input id="grp-color" type="color" value="#38bdf8" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <label for="grp-filter" style="margin:0;">Match DB Tracks / VTracks <span class="label-hint">(substring or /regex/)</span></label>
+            <span id="grp-match-count" class="vt-selected-pill">0 matching</span>
+          </div>
+          <div class="insert-bar" style="margin-bottom:5px;">
+            <input id="grp-filter" type="search" placeholder="e.g. klf or /^nmumg\.chec/" autocomplete="off" style="flex:1;height:28px;padding:0 8px;" />
+            <button id="btn-grp-add-matched" class="btn btn-accent btn-sm" type="button">Add matched</button>
+            <button id="btn-grp-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+          <div class="hm-picker-grid">
+            <div>
+              <div class="hm-col-head">Matching Tracks <span class="label-hint">(click to add)</span></div>
+              <div id="grp-avail-list" class="hm-list"></div>
+            </div>
+            <div>
+              <div class="hm-col-head">Tracks in Group (<span id="grp-selected-count">0</span> / 60)</div>
+              <div id="grp-selected-list" class="hm-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label for="grp-style">Track Style</label>
+            <select id="grp-style">
+              <option value="auto" selected>Auto (bar sparse / area dense)</option>
+              <option value="area">Area</option>
+              <option value="bar">Bar</option>
+              <option value="line">Line</option>
+              <option value="points">Points</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="grp-binsize">Bin Size</label>
+            <select id="grp-binsize">
+              <option value="auto" selected>Auto (pixel)</option>
+              <option value="1">1 bp</option>
+              <option value="10">10 bp</option>
+              <option value="20">20 bp</option>
+              <option value="50">50 bp</option>
+              <option value="100">100 bp</option>
+              <option value="500">500 bp</option>
+              <option value="1000">1 kb</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="grp-height">Track Height</label>
+            <select id="grp-height">
+              <option value="56">Compact (56 px)</option>
+              <option value="80" selected>Normal (80 px)</option>
+              <option value="120">Tall (120 px)</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="grp-shared-scale" type="checkbox" />
+          <span>Sync Y-axis autoscale across all tracks in this group</span>
+        </label>
+
+        <div id="grp-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button id="btn-cancel-grp" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="btn-save-grp" class="btn btn-primary" type="button">Add Track Group</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -963,6 +1056,13 @@
           <input id="ed-plot-2d" type="checkbox" />
           <span>Also plot predicted 2D V-plot (Edited + signed <code>&Delta; 2D</code>)</span>
         </label>
+        <div id="ed-plot-hic-wrap" class="hidden" style="margin-top:4px;">
+          <label class="check-row" style="margin-bottom:4px;">
+            <input id="ed-plot-hic" type="checkbox" />
+            <span>Also plot predicted Hi-C contact map (WT + inverted <code>&Delta; Hi-C</code>)</span>
+          </label>
+          <select id="ed-hic-head" class="mini-select" style="width:100%;height:24px;margin-bottom:4px;" aria-label="AlphaGenome Hi-C cell type"></select>
+        </div>
 
         <div id="ed-error" class="form-error hidden"></div>
         <div class="modal-footer">

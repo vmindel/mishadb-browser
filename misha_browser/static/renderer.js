@@ -202,6 +202,23 @@ window.MishaRenderer = (function () {
     return Math.round(bp).toLocaleString("en-US");
   }
 
+  function formatRulerCoord(bp, step, viewEnd) {
+    const val = Math.round(bp);
+    if (val === 0) return "0";
+    const s = Math.max(1, Math.round(step || 1));
+    const maxCoord = Math.max(Math.abs(val), Math.abs(Math.round(viewEnd || 0)));
+    if (s >= 1e6 || (s >= 1e3 && maxCoord >= 1e6)) {
+      const decimals = s >= 1e6 ? 0 : s >= 1e5 ? 1 : s >= 1e4 ? 2 : 3;
+      const mb = (val / 1e6).toFixed(decimals).replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1");
+      return mb + " Mb";
+    }
+    if (s >= 1e3) {
+      const kb = (val / 1e3).toFixed(val % 1000 === 0 ? 0 : 1).replace(/\.0+$/, "");
+      return kb + " kb";
+    }
+    return formatCoord(val);
+  }
+
   function formatVal(v) {
     if (v === null || v === undefined || Number.isNaN(v)) return "NaN";
     const abs = Math.abs(v);
@@ -348,6 +365,21 @@ window.MishaRenderer = (function () {
       [0.75, [244, 165, 130]],
       [1.0, [178, 24, 43]],
     ],
+    fall: [
+      [0.0, [255, 255, 255]],
+      [0.18, [255, 244, 204]],
+      [0.42, [253, 174, 97]],
+      [0.70, [215, 48, 39]],
+      [0.88, [140, 12, 26]],
+      [1.0, [38, 4, 14]],
+    ],
+    bwr: [
+      [0.0, [24, 90, 189]],
+      [0.25, [116, 173, 229]],
+      [0.5, [245, 247, 250]],
+      [0.75, [244, 132, 110]],
+      [1.0, [185, 28, 28]],
+    ],
   };
 
   const COLORMAP_LUTS = {};
@@ -492,6 +524,33 @@ window.MishaRenderer = (function () {
     }
   }
 
+  /* Twin vertical anchor hairlines projected from a hovered Hi-C contact pixel */
+  function drawAnchorGuides(canvas, start, end, anchorCoords, theme) {
+    if (!canvas || !anchorCoords || anchorCoords.bp1 == null || anchorCoords.bp2 == null) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    const span = Math.max(1, end - start);
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.strokeStyle = theme === "light" ? "rgba(217, 70, 239, 0.72)" : "rgba(244, 114, 182, 0.78)";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    for (const bp of [anchorCoords.bp1, anchorCoords.bp2]) {
+      const x = ((bp - start) / span) * w;
+      if (x >= 0 && x <= w) {
+        const xr = Math.round(x) + 0.5;
+        ctx.moveTo(xr, 0);
+        ctx.lineTo(xr, h);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   /* 1. Ideogram */
   function drawIdeogram(canvas, cytoData, viewStart, viewEnd, theme) {
     const { ctx, w, h } = setupCanvas(canvas);
@@ -554,21 +613,39 @@ window.MishaRenderer = (function () {
     ctx.fillRect(0, 0, w, h);
 
     const span = Math.max(1, end - start);
-    const approxTicks = Math.max(3, Math.floor(w / 120));
-    const rawStep = span / approxTicks;
-    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
-    const norm = rawStep / mag;
-    let step = mag;
-    if (norm >= 5) step = 5 * mag;
-    else if (norm >= 2) step = 2 * mag;
-    step = Math.max(1, Math.round(step));
+    ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "top";
+
+    // Choose the smallest 1/2/5 * 10^k tick step whose formatted labels fit cleanly without colliding.
+    const approxStep = span / Math.max(2, Math.floor(w / 76));
+    const exp = Math.floor(Math.log10(Math.max(1, approxStep)));
+    const mults = [1, 2, 5];
+    let step = 1;
+    let foundStep = false;
+    for (let e = Math.max(0, exp - 1); e <= exp + 5 && !foundStep; e++) {
+      const mag = Math.pow(10, e);
+      for (const m of mults) {
+        const cand = Math.max(1, Math.round(m * mag));
+        const basePos = Math.max(cand, Math.ceil(end / cand) * cand);
+        const wA = ctx.measureText(formatRulerCoord(basePos, cand, end)).width;
+        const wB = ctx.measureText(formatRulerCoord(basePos + cand, cand, end)).width;
+        const minPx = Math.max(76, Math.ceil(Math.max(wA, wB)) + 28);
+        if ((cand / span) * w >= minPx) {
+          step = cand;
+          foundStep = true;
+          break;
+        }
+      }
+    }
+    if (!foundStep) {
+      const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, span))));
+      step = Math.max(1, Math.round(mag));
+    }
 
     const firstTick = Math.ceil(start / step) * step;
 
     ctx.strokeStyle = pal.zeroLine;
     ctx.fillStyle = pal.textMuted;
-    ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.textBaseline = "top";
 
     // Minor ticks
     const minorStep = step >= 10 ? step / 5 : 1;
@@ -584,16 +661,20 @@ window.MishaRenderer = (function () {
       ctx.stroke();
     }
 
-    // Major ticks + labels
+    // Major ticks + non-overlapping labels (compact kb/Mb on zoom-outs)
     ctx.strokeStyle = pal.zeroLine;
     ctx.beginPath();
+    let lastLabelRight = -Infinity;
     for (let pos = firstTick; pos <= end; pos += step) {
       const x = Math.round(((pos - start) / span) * w) + 0.5;
       ctx.moveTo(x, h - 9);
       ctx.lineTo(x, h);
-      const label = formatCoord(pos);
-      if (x > 4 && x < w - 55) {
-        ctx.fillText(label, x + 3, 4);
+      const label = formatRulerCoord(pos, step, end);
+      const labelW = ctx.measureText(label).width;
+      const lx = x + 3;
+      if (lx > 4 && lx >= lastLabelRight + 10 && lx + labelW <= w - 4) {
+        ctx.fillText(label, lx, 4);
+        lastLabelRight = lx + labelW;
       }
     }
     ctx.stroke();
@@ -2411,13 +2492,567 @@ window.MishaRenderer = (function () {
     };
   }
 
+  /* 9. 2D Hi-C / Contact Map Track (45-deg rotated triangle, upright or inverted mirror) */
+  const HIC_PAD_TOP = 6;
+  const HIC_PAD_BOT = 6;
+
+  function resolveHicMaxDist(hicData, trackCfg, span) {
+    const raw = trackCfg?.maxDist;
+    if (raw === "full") return Math.max(1, span);
+    if (raw !== undefined && raw !== null && raw !== "" && raw !== "auto") {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    if (hicData && hicData.predicted && hicData.window_span > 0) {
+      return Math.max(1, Math.min(span, Number(hicData.window_span)));
+    }
+    return Math.max(1, span);
+  }
+
+  function extractHicArcs(hicData, trackCfg, start, end, maxDist) {
+    if (!hicData || hicData.error || !Array.isArray(hicData.tri_values)) return [];
+    const nBins = Number(hicData.n_bins || 0);
+    const binSize = Number(hicData.bin_size || 0);
+    const gridStart = Number(hicData.grid_start || 0);
+    if (nBins < 2 || binSize <= 0) return [];
+
+    const topK = Math.max(10, Math.min(500, Math.trunc(finiteNum(trackCfg?.arcTopK, 80))));
+    const arcRank = trackCfg?.arcRank || "enriched"; // "enriched" | "raw"
+    const cacheKey = `${maxDist}|${topK}|${arcRank}|${start}|${end}`;
+    if (hicData._arcCacheKey === cacheKey && Array.isArray(hicData._arcCache)) {
+      return hicData._arcCache;
+    }
+
+    const tri = hicData.tri_values;
+    const isDiff = !!hicData.is_diff;
+    const isSymNorm = !!hicData.is_symmetric_norm;
+    const useEnriched = !isDiff && !isSymNorm && arcRank !== "raw";
+    const minSep = nBins >= 20 ? 2 : 1;
+    const span = Math.max(1, end - start);
+    const visLo = start - span * 0.5;
+    const visHi = end + span * 0.5;
+
+    // Precompute per-diagonal mean for distance-enriched loop ranking so long-range loops pop out
+    // instead of getting drowned by near-diagonal decay.
+    let diagMean = null;
+    if (useEnriched) {
+      diagMean = new Float64Array(nBins);
+      for (let d = minSep; d < nBins; d++) {
+        let sum = 0;
+        let cnt = 0;
+        for (let i = 0; i + d < nBins; i++) {
+          const idx = i * nBins - ((i * (i - 1)) >> 1) + d;
+          const v = tri[idx];
+          if (v !== null && v !== undefined && Number.isFinite(v)) {
+            sum += Number(v);
+            cnt++;
+          }
+        }
+        diagMean[d] = cnt > 0 ? sum / cnt : 0;
+      }
+    }
+
+    const cands = [];
+    const fallbackCands = [];
+    for (let i = 0; i < nBins; i++) {
+      const bp1 = gridStart + (i + 0.5) * binSize;
+      if (bp1 > visHi) break;
+      const rowOff = i * nBins - ((i * (i - 1)) >> 1);
+      for (let d = minSep; i + d < nBins; d++) {
+        const dist = d * binSize;
+        if (dist > maxDist) break;
+        const j = i + d;
+        const bp2 = gridStart + (j + 0.5) * binSize;
+        if (bp2 < visLo || bp1 > end || bp2 < start) continue;
+        const rawV = tri[rowOff + d];
+        if (rawV === null || rawV === undefined) continue;
+        const v = Number(rawV);
+        if (!Number.isFinite(v)) continue;
+
+        let rankScore;
+        if (isDiff) {
+          rankScore = Math.abs(v);
+          if (rankScore <= 1e-9) continue;
+        } else if (isSymNorm) {
+          rankScore = v;
+          if (rankScore <= 0) continue;
+        } else if (useEnriched) {
+          const exc = v - diagMean[d];
+          if (exc > 1e-9) {
+            rankScore = exc;
+          } else {
+            if (v > 0 && fallbackCands.length < topK * 4) {
+              fallbackCands.push({ i, j, bp1, bp2, dist, value: v, rankScore: v });
+            }
+            continue;
+          }
+        } else {
+          rankScore = v;
+        }
+        cands.push({ i, j, bp1, bp2, dist, value: v, rankScore });
+      }
+    }
+
+    const pool = cands.length > 0 ? cands : fallbackCands;
+    pool.sort((a, b) => b.rankScore - a.rankScore);
+    // Keep topK, then sort ascending so the strongest loops paint on top.
+    const picked = pool.slice(0, topK).reverse();
+    hicData._arcCacheKey = cacheKey;
+    hicData._arcCache = picked;
+    return picked;
+  }
+
+  function hitTestHic(hicData, trackCfg, xPx, yPx, widthPx, canvasH, start, end) {
+    if (!hicData || hicData.error || !Array.isArray(hicData.tri_values)) return null;
+    const nBins = Number(hicData.n_bins || 0);
+    const binSize = Number(hicData.bin_size || 0);
+    const gridStart = Number(hicData.grid_start || 0);
+    if (nBins <= 0 || binSize <= 0) return null;
+
+    const plotH = Math.max(20, canvasH - HIC_PAD_TOP - HIC_PAD_BOT);
+    const ry = yPx - HIC_PAD_TOP;
+    if (ry < 0 || ry > plotH || xPx < 0 || xPx > widthPx) return null;
+
+    const span = Math.max(1, end - start);
+    const maxDist = resolveHicMaxDist(hicData, trackCfg, span);
+    const inverted = trackCfg?.orientation === "inverted";
+    const displayMode = trackCfg?.displayMode || "triangle";
+
+    if (displayMode === "arcs") {
+      const arcs = extractHicArcs(hicData, trackCfg, start, end, maxDist);
+      const diagY = inverted ? HIC_PAD_TOP : HIC_PAD_TOP + plotH;
+      let best = null;
+      let bestDistPx = 9.0;
+      for (let k = arcs.length - 1; k >= 0; k--) {
+        const a = arcs[k];
+        const x1 = ((a.bp1 - start) / span) * widthPx;
+        const x2 = ((a.bp2 - start) / span) * widthPx;
+        if (xPx < x1 - 4 || xPx > x2 + 4 || x2 - x1 < 1) continue;
+        const frac = Math.min(1, a.dist / maxDist);
+        const apexY = inverted ? HIC_PAD_TOP + frac * plotH : HIC_PAD_TOP + (1 - frac) * plotH;
+        const ctrlY = 2 * apexY - diagY;
+        const u = Math.max(0, Math.min(1, (xPx - x1) / (x2 - x1)));
+        const oneMinusU = 1 - u;
+        const curveY = oneMinusU * oneMinusU * diagY + 2 * oneMinusU * u * ctrlY + u * u * diagY;
+        const dy = Math.abs(yPx - curveY);
+        if (dy < bestDistPx) {
+          bestDistPx = dy;
+          best = a;
+        }
+      }
+      if (!best) return null;
+      return {
+        bp1: Math.round(best.bp1),
+        bp2: Math.round(best.bp2),
+        dist: Math.round(best.dist),
+        bin1Start: gridStart + best.i * binSize,
+        bin1End: gridStart + (best.i + 1) * binSize,
+        bin2Start: gridStart + best.j * binSize,
+        bin2End: gridStart + (best.j + 1) * binSize,
+        i: best.i,
+        j: best.j,
+        value: best.value,
+        isDiff: !!hicData.is_diff,
+        predicted: !!hicData.predicted,
+        isArc: true,
+      };
+    }
+
+    const fracDist = inverted
+      ? Math.max(0, Math.min(1, ry / plotH))
+      : Math.max(0, Math.min(1, (plotH - ry) / plotH));
+    const dist = fracDist * maxDist;
+    const midBp = start + (xPx / Math.max(1, widthPx)) * span;
+    const bp1 = midBp - 0.5 * dist;
+    const bp2 = midBp + 0.5 * dist;
+
+    const i = Math.floor((bp1 - gridStart) / binSize);
+    const j = Math.floor((bp2 - gridStart) / binSize);
+    if (i < 0 || j < i || j >= nBins) return null;
+
+    const triIdx = i * nBins - ((i * (i - 1)) >> 1) + (j - i);
+    const val = hicData.tri_values[triIdx];
+    return {
+      bp1: Math.round(bp1),
+      bp2: Math.round(bp2),
+      dist: Math.round(dist),
+      bin1Start: gridStart + i * binSize,
+      bin1End: gridStart + (i + 1) * binSize,
+      bin2Start: gridStart + j * binSize,
+      bin2End: gridStart + (j + 1) * binSize,
+      i,
+      j,
+      value: val === null || val === undefined || !Number.isFinite(val) ? null : Number(val),
+      isDiff: !!hicData.is_diff,
+      predicted: !!hicData.predicted,
+    };
+  }
+
+  function drawHicTrack(canvas, start, end, trackCfg, hicData, theme, hoverX, hoverY, selection, opts = {}) {
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pal = getThemePalette(theme);
+    const editRanges = opts?.editRanges || null;
+    const isPending = !!opts?.isPending;
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!hicData) {
+      ctx.font = '11px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textBaseline = "middle";
+      ctx.fillText(isPending ? "Computing contact map\u2026" : "Loading contact map\u2026", 12, h / 2);
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      if (isPending) drawPendingBadge(ctx, w, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    if (hicData.error) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`Error: ${hicData.error}`, 12, h / 2);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return;
+    }
+
+    const nBins = Number(hicData.n_bins || 0);
+    const binSize = Number(hicData.bin_size || 0);
+    const gridStart = Number(hicData.grid_start || 0);
+    const tri = hicData.tri_values;
+    const plotH = Math.max(20, h - HIC_PAD_TOP - HIC_PAD_BOT);
+    const span = Math.max(1, end - start);
+    const maxDist = resolveHicMaxDist(hicData, trackCfg, span);
+    const inverted = trackCfg?.orientation === "inverted";
+    const displayMode = trackCfg?.displayMode || "triangle"; // "triangle" | "arcs" | "both"
+    const showTri = displayMode !== "arcs";
+    const showArcs = displayMode === "arcs" || displayMode === "both";
+
+    const isDiverging = Boolean(
+      hicData.is_diff ||
+      hicData.is_symmetric_norm ||
+      trackCfg?.colormap === "bwr" ||
+      trackCfg?.colormap === "rdbu"
+    );
+    const cmapName = trackCfg?.colormap || (isDiverging ? "bwr" : "fall");
+    const lut = getColormapLut(cmapName);
+    const contrast = Math.max(0.25, Math.min(4.0, finiteNum(trackCfg?.contrast, 1.0)));
+    const scaleMode = trackCfg?.scaleMode || "p98";
+    const useLog = !isDiverging && trackCfg?.transform === "log1p";
+    const xf = (v) => (useLog ? Math.log1p(Math.max(0, v)) : v);
+
+    let vLo = 0;
+    let vHi = 1;
+    let symAbs = 1;
+    if (isDiverging) {
+      if (scaleMode === "fixed") {
+        const fLo = finiteNum(trackCfg?.yMin, -1);
+        const fHi = finiteNum(trackCfg?.yMax, 1);
+        symAbs = Math.max(1e-6, Math.abs(fLo), Math.abs(fHi));
+      } else {
+        const refA = scaleMode === "minmax" ? finiteNum(hicData.max_abs, 1) : finiteNum(hicData.abs_p98, finiteNum(hicData.max_abs, 1));
+        symAbs = Math.max(1e-6, refA) / contrast;
+      }
+      vLo = -symAbs;
+      vHi = symAbs;
+    } else if (scaleMode === "fixed") {
+      vLo = xf(finiteNum(trackCfg?.yMin, 0));
+      vHi = xf(finiteNum(trackCfg?.yMax, 5));
+      if (vHi <= vLo) vHi = vLo + 1;
+    } else {
+      const rawMin = finiteNum(hicData.min, 0);
+      const rawRef =
+        scaleMode === "minmax"
+          ? finiteNum(hicData.max, 1)
+          : scaleMode === "p95"
+          ? finiteNum(hicData.p95, finiteNum(hicData.max, 1))
+          : finiteNum(hicData.p98, finiteNum(hicData.max, 1));
+      if (rawMin >= 0) {
+        vLo = xf(0);
+        vHi = Math.max(1e-6, xf(Math.max(rawRef, 1e-6))) / contrast;
+      } else {
+        vLo = xf(rawMin);
+        vHi = vLo + Math.max(1e-6, xf(rawRef) - vLo) / contrast;
+      }
+      if (vHi <= vLo) vHi = vLo + 1;
+    }
+    const invRange = 1.0 / Math.max(1e-9, vHi - vLo);
+
+    // Subtle baseline along the genomic diagonal edge
+    const diagY = inverted ? HIC_PAD_TOP : HIC_PAD_TOP + plotH;
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(diagY) + 0.5);
+    ctx.lineTo(w, Math.round(diagY) + 0.5);
+    ctx.stroke();
+
+    // 1. Triangular contact heatmap (pixel-exact inverse-mapped ImageData)
+    if (showTri && nBins > 0 && binSize > 0 && Array.isArray(tri) && tri.length > 0) {
+      const rw = Math.max(1, Math.min(w, 1600));
+      const rh = Math.max(1, Math.min(plotH, 600));
+      const off = document.createElement("canvas");
+      off.width = rw;
+      off.height = rh;
+      const octx = off.getContext("2d");
+      const img = octx.createImageData(rw, rh);
+      const px = img.data;
+      const invBin = 1.0 / binSize;
+      const bpPerPx = span / rw;
+      const isDiff = !!hicData.is_diff;
+      const diffEps = symAbs * 0.015;
+
+      for (let py = 0; py < rh; py++) {
+        const fracDist = inverted
+          ? (py + 0.5) / rh
+          : (rh - 0.5 - py) / rh;
+        const halfDist = 0.5 * fracDist * maxDist;
+        const rowOff = py * rw * 4;
+
+        for (let x = 0; x < rw; x++) {
+          const midBp = start + (x + 0.5) * bpPerPx;
+          const i = Math.floor((midBp - halfDist - gridStart) * invBin);
+          if (i < 0 || i >= nBins) continue;
+          const j = Math.floor((midBp + halfDist - gridStart) * invBin);
+          if (j < i || j >= nBins) continue;
+
+          const triIdx = i * nBins - ((i * (i - 1)) >> 1) + (j - i);
+          const rawV = tri[triIdx];
+          if (rawV === null || rawV === undefined) continue;
+
+          const offIdx = rowOff + x * 4;
+          if (isDiverging) {
+            const v = Number(rawV);
+            if (!Number.isFinite(v)) continue;
+            if (isDiff && Math.abs(v) <= diffEps) continue;
+            const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
+            const li = Math.round(t * 255) * 3;
+            px[offIdx] = lut[li];
+            px[offIdx + 1] = lut[li + 1];
+            px[offIdx + 2] = lut[li + 2];
+            px[offIdx + 3] = isDiff ? Math.round(45 + 210 * Math.min(1, Math.abs(v) / Math.max(1e-9, symAbs))) : 255;
+          } else {
+            const v = xf(Number(rawV));
+            if (!Number.isFinite(v)) continue;
+            const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
+            const li = Math.round(t * 255) * 3;
+            px[offIdx] = lut[li];
+            px[offIdx + 1] = lut[li + 1];
+            px[offIdx + 2] = lut[li + 2];
+            px[offIdx + 3] = 255;
+          }
+        }
+      }
+      octx.putImageData(img, 0, 0);
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(off, 0, 0, rw, rh, 0, HIC_PAD_TOP, w, plotH);
+      ctx.restore();
+    }
+
+    // 2. Curved Bezier contact arcs (standalone or overlaid on triangle)
+    if (showArcs && nBins >= 2 && binSize > 0) {
+      const arcs = extractHicArcs(hicData, trackCfg, start, end, maxDist);
+      if (arcs.length > 0) {
+        const minRank = arcs[0].rankScore;
+        const maxRank = arcs[arcs.length - 1].rankScore;
+        const rankSpan = Math.max(1e-9, maxRank - minRank);
+        const overlayOnTri = displayMode === "both";
+        const gainCol = theme === "light" ? "rgb(215,48,39)" : "rgb(248,113,113)";
+        const lossCol = theme === "light" ? "rgb(37,99,235)" : "rgb(56,189,248)";
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, HIC_PAD_TOP, w, plotH);
+        ctx.clip();
+        ctx.lineCap = "round";
+
+        for (const a of arcs) {
+          const x1 = ((a.bp1 - start) / span) * w;
+          const x2 = ((a.bp2 - start) / span) * w;
+          const xm = 0.5 * (x1 + x2);
+          const frac = Math.min(1, a.dist / maxDist);
+          const apexY = inverted ? HIC_PAD_TOP + frac * plotH : HIC_PAD_TOP + (1 - frac) * plotH;
+          const ctrlY = 2 * apexY - diagY;
+
+          const rel = arcs.length === 1 ? 1.0 : Math.max(0, Math.min(1, (a.rankScore - minRank) / rankSpan));
+          const strength = Math.min(1, Math.pow(rel, 0.75) * Math.min(1.6, Math.sqrt(contrast)));
+
+          let strokeCol;
+          if (hicData.is_diff) {
+            strokeCol = a.value >= 0 ? gainCol : lossCol;
+          } else if (overlayOnTri) {
+            strokeCol = theme === "light" ? "rgb(14,116,144)" : "rgb(56,189,248)";
+          } else if (isDiverging) {
+            const t = Math.max(0, Math.min(1, (a.value - vLo) * invRange));
+            const li = Math.round(t * 255) * 3;
+            strokeCol = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
+          } else {
+            // Map rank strength into the upper 75% of the colormap so weak arcs remain visible on bg.
+            const tCol = 0.25 + 0.75 * strength;
+            const li = Math.round(Math.max(0, Math.min(1, tCol)) * 255) * 3;
+            strokeCol = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
+          }
+
+          ctx.strokeStyle = strokeCol;
+          ctx.globalAlpha = overlayOnTri ? (0.30 + 0.55 * strength) : (0.28 + 0.67 * strength);
+          ctx.lineWidth = (overlayOnTri ? 0.9 : 1.1) + 2.2 * strength;
+          ctx.beginPath();
+          ctx.moveTo(x1, diagY);
+          ctx.quadraticCurveTo(xm, ctrlY, x2, diagY);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Subtle dashed model-window bounds if zoomed wider than AlphaGenome context
+    if (hicData.predicted && hicData.window_start != null && hicData.window_end != null) {
+      const ws = Number(hicData.window_start);
+      const we = Number(hicData.window_end);
+      if (ws > start || we < end) {
+        ctx.save();
+        ctx.strokeStyle = theme === "light" ? "rgba(147,51,234,0.38)" : "rgba(192,132,252,0.42)";
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (const b of [ws, we]) {
+          const xb = ((b - start) / span) * w;
+          if (xb > 1 && xb < w - 1) {
+            ctx.moveTo(Math.round(xb) + 0.5, HIC_PAD_TOP);
+            ctx.lineTo(Math.round(xb) + 0.5, HIC_PAD_TOP + plotH);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    if ((hicData.count || 0) === 0) {
+      ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textBaseline = "middle";
+      ctx.fillText("No 2D contacts in viewport", 56, h / 2);
+    }
+
+    // Left-edge genomic distance Y-axis ticks (0 .. maxDist)
+    ctx.save();
+    ctx.font = '9px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+    const tickBg = theme === "light" ? "rgba(255,255,255,0.82)" : "rgba(13,18,26,0.74)";
+    const distFracs = [0, 0.5, 1.0];
+    for (const df of distFracs) {
+      const dBp = df * maxDist;
+      const ty = inverted ? HIC_PAD_TOP + df * plotH : HIC_PAD_TOP + (1 - df) * plotH;
+      const lbl = df === 0 ? "0" : formatBp(dBp);
+      const lw = ctx.measureText(lbl).width;
+      const cy = Math.max(HIC_PAD_TOP + 6, Math.min(HIC_PAD_TOP + plotH - 6, ty));
+      ctx.fillStyle = tickBg;
+      ctx.fillRect(2, cy - 6, lw + 5, 12);
+      ctx.fillStyle = pal.textMuted;
+      ctx.fillText(lbl, 4, cy);
+    }
+    ctx.restore();
+
+    // Compact top-right colorbar legend pill
+    ctx.save();
+    ctx.font = '9px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+    const loLbl = formatVal(useLog ? Math.expm1(vLo) : vLo);
+    const hiLbl = formatVal(useLog ? Math.expm1(vHi) : vHi);
+    const baseTag = hicData.is_diff
+      ? "\u0394 Hi-C"
+      : hicData.predicted
+      ? "AG Hi-C"
+      : hicData.norm === "oe"
+      ? "O/E"
+      : "Hi-C";
+    const tag = displayMode === "arcs" ? `${baseTag} arcs` : displayMode === "both" ? `${baseTag}+arcs` : baseTag;
+    const barW = 54;
+    const loW = ctx.measureText(loLbl).width;
+    const hiW = ctx.measureText(hiLbl).width;
+    const tagW = ctx.measureText(tag).width;
+    const pillW = loW + barW + hiW + tagW + 24;
+    const px0 = Math.max(4, w - pillW - 5);
+    const py0 = inverted ? Math.max(3, h - 18) : 3;
+    ctx.fillStyle = theme === "light" ? "rgba(255,255,255,0.86)" : "rgba(13,18,26,0.80)";
+    ctx.fillRect(px0, py0, pillW, 15);
+    let cx = px0 + 5;
+    ctx.fillStyle = hicData.predicted ? (theme === "light" ? "#7e22ce" : "#d8b4fe") : pal.textMuted;
+    ctx.fillText(tag, cx, py0 + 7.5);
+    cx += tagW + 6;
+    ctx.fillStyle = pal.textMuted;
+    ctx.fillText(loLbl, cx, py0 + 7.5);
+    cx += loW + 4;
+    for (let k = 0; k < barW; k++) {
+      const li = Math.round((k / (barW - 1)) * 255) * 3;
+      ctx.fillStyle = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
+      ctx.fillRect(cx + k, py0 + 4, 1, 7);
+    }
+    cx += barW + 4;
+    ctx.fillStyle = pal.textMuted;
+    ctx.fillText(hiLbl, cx, py0 + 7.5);
+    ctx.restore();
+
+    // Hover highlight: bold Bezier arch in arcs mode, or twin 45-deg anchor projection rays in triangle mode
+    if (hoverX !== null && hoverY !== null && hoverY >= HIC_PAD_TOP && hoverY <= HIC_PAD_TOP + plotH) {
+      const hit = hitTestHic(hicData, trackCfg, hoverX, hoverY, w, h, start, end);
+      if (hit) {
+        const x1 = ((hit.bp1 - start) / span) * w;
+        const x2 = ((hit.bp2 - start) / span) * w;
+        const hiCol = theme === "light" ? "rgba(217, 70, 239, 0.9)" : "rgba(244, 114, 182, 0.95)";
+        ctx.save();
+        if (hit.isArc) {
+          const xm = 0.5 * (x1 + x2);
+          const frac = Math.min(1, hit.dist / maxDist);
+          const apexY = inverted ? HIC_PAD_TOP + frac * plotH : HIC_PAD_TOP + (1 - frac) * plotH;
+          const ctrlY = 2 * apexY - diagY;
+          ctx.strokeStyle = hiCol;
+          ctx.lineWidth = 2.8;
+          ctx.beginPath();
+          ctx.moveTo(x1, diagY);
+          ctx.quadraticCurveTo(xm, ctrlY, x2, diagY);
+          ctx.stroke();
+          ctx.fillStyle = hiCol;
+          for (const ax of [x1, x2]) {
+            ctx.beginPath();
+            ctx.arc(ax, diagY, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          ctx.strokeStyle = theme === "light" ? "rgba(217, 70, 239, 0.78)" : "rgba(244, 114, 182, 0.85)";
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hoverX, hoverY);
+          ctx.lineTo(x1, diagY);
+          ctx.moveTo(hoverX, hoverY);
+          ctx.lineTo(x2, diagY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = theme === "light" ? "#d946ef" : "#f472b6";
+          ctx.beginPath();
+          ctx.arc(hoverX, hoverY, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    if (isPending) drawPendingBadge(ctx, w, theme);
+    drawOverlay(ctx, w, h, pal, hoverX, selection);
+  }
+
   return {
     formatBp,
     formatCoord,
+    formatRulerCoord,
     formatVal,
     transformValue,
     computeTransformedValues,
     computeSignalBounds,
+    drawAnchorGuides,
     drawIdeogram,
     drawRuler,
     drawSequence,
@@ -2427,6 +3062,9 @@ window.MishaRenderer = (function () {
     hitTestHeatmap,
     drawFragmentsTrack,
     hitTestFragments,
+    extractHicArcs,
+    drawHicTrack,
+    hitTestHic,
     drawGeneTrack,
     drawIntervalTrack,
     resolveIntervalColorBy,

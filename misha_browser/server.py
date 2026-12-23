@@ -351,6 +351,28 @@ class Model2DBatchQueryRequest(BaseModel):
     tracks: list[Model2DTrackQuerySpec] = Field(default_factory=list, max_length=256)
 
 
+class HicTrackQuerySpec(BaseModel):
+    id: str
+    kind: str = "misha_2d"  # "misha_2d" | "hic" | "model_hic"
+    track: str | None = None
+    binsize: int | str | None = "auto"
+    func: str = "auto"
+    norm: str = "none"  # "none" | "oe"
+    max_dist: int | str | None = None
+    model_alias: str | None = None
+    head: str | None = None
+    edit_id: str | None = None
+    diff_mode: bool = False
+
+
+class HicBatchQueryRequest(BaseModel):
+    chrom: str
+    start: int
+    end: int
+    width_px: int = Field(default=1000, ge=200, le=6000)
+    tracks: list[HicTrackQuerySpec] = Field(default_factory=list, max_length=64)
+
+
 def create_app(
     db_path: str | Path,
     datasets: list[str] | None = None,
@@ -855,6 +877,31 @@ def create_app(
         tok = view_token(x_view_client, x_view_seq)
         try:
             return engine.query_model_2d(
+                req.chrom,
+                req.start,
+                req.end,
+                [t.model_dump() for t in req.tracks],
+                width_px=req.width_px,
+                view_token=tok,
+            )
+        except StaleRequestError as exc:
+            raise stale(exc)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/hic")
+    def api_hic(
+        req: HicBatchQueryRequest,
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
+    ) -> dict[str, Any]:
+        tok = view_token(x_view_client, x_view_seq)
+        try:
+            return engine.query_hic(
                 req.chrom,
                 req.start,
                 req.end,

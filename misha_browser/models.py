@@ -499,6 +499,37 @@ def inspect_alphagenome_heads(runner: Any) -> list[dict[str, Any]]:
     return heads
 
 
+def inspect_alphagenome_hic_heads(runner: Any) -> list[dict[str, Any]]:
+    """Build lightweight 2D Hi-C / Micro-C contact-map head descriptors from an AlphaGenomeRunner."""
+    out: list[dict[str, Any]] = []
+    for item in getattr(runner, "contact_maps_catalog", []) or []:
+        search_parts = [
+            item.get("name", ""),
+            item.get("label", ""),
+            item.get("biosample_name", ""),
+            item.get("assay_title", ""),
+            item.get("ontology_curie", ""),
+            item.get("track_name", ""),
+            "contact_maps",
+            "hic",
+            "micro-c",
+        ]
+        out.append(
+            {
+                "name": str(item["name"]),
+                "label": str(item.get("label") or item["name"]),
+                "biosample_name": str(item.get("biosample_name") or ""),
+                "assay_title": str(item.get("assay_title") or ""),
+                "ontology_curie": str(item.get("ontology_curie") or ""),
+                "native_resolution": int(item.get("native_resolution", 2048)),
+                "is_aggregate": bool(item.get("is_aggregate", False)),
+                "description": str(item.get("description") or item.get("label") or item["name"]),
+                "search": " ".join(str(p) for p in search_parts if p).lower(),
+            }
+        )
+    return out
+
+
 def inspect_generic_heads(model_obj: Any) -> list[dict[str, Any]]:
     """Build head descriptors for a GenericPyTorchRunner or raw pymisha model object."""
     names = [str(h) for h in getattr(model_obj, "track_names", []) or []]
@@ -615,6 +646,7 @@ def build_model_record(
         }
     elif adapter == "alphagenome":
         heads = inspect_alphagenome_heads(runner)
+        hic_heads = inspect_alphagenome_hic_heads(runner)
         mod_counts: dict[str, int] = {}
         for h in heads:
             g = h["group"]
@@ -626,6 +658,9 @@ def build_model_record(
             "metadata_path": getattr(runner, "metadata_path", None),
             "max_windows": default_alphagenome_max_windows(seq_len),
             "modality_counts": mod_counts,
+            "supports_hic": bool(getattr(runner, "supports_contact_maps", False) and hic_heads),
+            "hic_bin_size": 2048,
+            "hic_heads": hic_heads,
         }
     else:
         heads = inspect_generic_heads(runner)
@@ -727,6 +762,9 @@ def serialize_model_record(
         "metadata_path",
         "max_windows",
         "modality_counts",
+        "supports_hic",
+        "hic_bin_size",
+        "hic_heads",
         "supports_2d",
         "vplot_len_min",
         "vplot_len_max",

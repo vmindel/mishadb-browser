@@ -41,6 +41,21 @@
 
   const FUNC_OPTIONS = ["sum", "max", "avg", "min", "stdev", "lse"];
   const MODEL_FUNC_OPTIONS = ["avg", "max", "min", "sum", "stddev", "lse"];
+  const HIC_BIN_OPTIONS = [
+    { value: "auto", label: "Auto" },
+    { value: "500", label: "500 bp" },
+    { value: "1000", label: "1 kb" },
+    { value: "2000", label: "2 kb" },
+    { value: "5000", label: "5 kb" },
+    { value: "10000", label: "10 kb" },
+    { value: "20000", label: "20 kb" },
+    { value: "50000", label: "50 kb" },
+    { value: "100000", label: "100 kb" },
+    { value: "250000", label: "250 kb" },
+    { value: "500000", label: "500 kb" },
+    { value: "__custom__", label: "Custom..." },
+  ];
+  const HIC_FUNC_OPTIONS = ["auto", "avg", "weighted.sum", "sum", "area", "max", "min"];
   const HM_SWATCH_GRADIENTS = {
     viridis: "linear-gradient(90deg, #440154, #21918c, #fde725)",
     magma: "linear-gradient(90deg, #000004, #b73779, #fcfdbf)",
@@ -48,23 +63,28 @@
     whiteRed: "linear-gradient(90deg, #f8fafc, #fed976, #800026)",
     blues: "linear-gradient(90deg, #f7fbff, #3182bd, #08306b)",
     rdbu: "linear-gradient(90deg, #2166ac, #f7f7f7, #b2182b)",
+    fall: "linear-gradient(90deg, #fff4cc, #fdae61, #d73027, #4a0714)",
+    bwr: "linear-gradient(90deg, #185abd, #f5f7fa, #b91c1c)",
   };
   const SIDEBAR_LEAF_CHUNK = 200;
   const SIDEBAR_FILTER_CAP = 1000;
   const SELECT_TRACK_CAP = 300;
   const MAX_HEATMAP_TRACKS = 200;
+  const MAX_GROUP_TRACKS = 60;
 
   const state = {
     meta: null,
     chromSizes: {},
     trackMap: {},
+    track2dMap: {},
     fullTrackTree: null,
     chrom: "chr1",
     start: 0,
     end: 100000,
     history: [],
     historyIdx: -1,
-    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'model'|'pssm_hits'|'genes'|'interval', ... }
+    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'model'|'pssm_hits'|'genes'|'interval', groupId?, ... }
+    trackGroups: {}, // groupId -> { id, label, color, collapsed, sharedScale }
     pssmMap: {},
     modelMap: {},
     modelVtrackSet: new Set(),
@@ -76,18 +96,23 @@
     modelHeadLimit: {},
     modelPending: {},
     model2dPending: {},
+    hicPending: {},
     modelAbortCtrl: null,
     modelFetchTimer: null,
     modelViewSeq: 0,
     model2dAbortCtrl: null,
     model2dFetchTimer: null,
     model2dViewSeq: 0,
+    hicAbortCtrl: null,
+    hicFetchTimer: null,
+    hicViewSeq: 0,
     mlDiscoveredRuns: [],
     data: {
       cytobands: null,
       sequence: null,
       signals: {}, // id -> response (also stores heatmap responses)
       fragments: {}, // id -> 2D FragmentStore response
+      hic: {}, // id -> 2D contact map response (Misha 2D or AlphaGenome)
       pssmHits: {}, // id -> response
       genes: null,
       intervals: {}, // name -> response
@@ -96,6 +121,7 @@
     hoverX: null,
     hoverY: null,
     hoverTrackId: null,
+    hicHoverAnchors: null, // { bp1, bp2 } when hovering a Hi-C triangle pixel
     selection: null, // { x0, x1 }
     theme: localStorage.getItem("mb_theme") || "dark",
     bookmarks: [],
@@ -120,6 +146,8 @@
     sidebarSearchTimer: null,
     hmEditTrackId: null,
     hmSelectedTracks: [],
+    grpEditId: null,
+    grpSelectedTracks: [],
     peaks: [],
     peakIdx: -1,
   };
@@ -202,11 +230,15 @@
     btnToggleEditBands: document.getElementById("btn-toggle-edit-bands"),
     btnClearAllEdits: document.getElementById("btn-clear-all-edits"),
     btnClearModelCache: document.getElementById("btn-clear-model-cache"),
+    btnNewGroupSidebar: document.getElementById("btn-new-group-sidebar"),
     btnNewHeatmapSidebar: document.getElementById("btn-new-heatmap-sidebar"),
     btnLoadFragsSidebar: document.getElementById("btn-load-frags-sidebar"),
     fragStoresSection: document.getElementById("frag-stores-section"),
     fragStoreList: document.getElementById("frag-store-list"),
     countFrags: document.getElementById("count-frags"),
+    hicTracksSection: document.getElementById("hic-tracks-section"),
+    hicTrackList: document.getElementById("hic-track-list"),
+    countHicTracks: document.getElementById("count-hic-tracks"),
     btnNewVtrackSidebar: document.getElementById("btn-new-vtrack-sidebar"),
     btnNewPssmSidebar: document.getElementById("btn-new-pssm-sidebar"),
     canvasPssmLogo: document.getElementById("canvas-pssm-logo"),
@@ -518,6 +550,7 @@
 
   function compactTrackForUrl(t) {
     const o = { kind: t.kind };
+    if (t.groupId && state.trackGroups[t.groupId]) o.groupId = t.groupId;
     if (t.kind === "track") {
       o.track = t.track;
       if (t.label && t.label !== t.track) o.label = t.label;
@@ -585,6 +618,52 @@
       if (t.label) o.label = t.label;
       if (t.height && t.height !== 156) o.height = t.height;
       return o;
+    } else if (t.kind === "hic") {
+      o.track = t.track;
+      if (t.label && t.label !== t.track) o.label = t.label;
+      if (t.binsize !== undefined && t.binsize !== "auto") o.binsize = t.binsize;
+      if (t.func && t.func !== "auto") o.func = t.func;
+      if (t.norm && t.norm !== "none") o.norm = t.norm;
+      if (t.colormap && t.colormap !== "fall") o.colormap = t.colormap;
+      if (t.displayMode && t.displayMode !== "triangle") o.displayMode = t.displayMode;
+      if (t.arcTopK != null && t.arcTopK !== 80) o.arcTopK = t.arcTopK;
+      if (t.arcRank && t.arcRank !== "enriched") o.arcRank = t.arcRank;
+      if (t.orientation && t.orientation !== "upright") o.orientation = t.orientation;
+      if (t.maxDist && t.maxDist !== "auto") o.maxDist = t.maxDist;
+      if (t.transform && t.transform !== "none") o.transform = t.transform;
+      if (t.scaleMode && t.scaleMode !== "p98") {
+        o.scaleMode = t.scaleMode;
+        if (t.scaleMode === "fixed") {
+          o.yMin = t.yMin;
+          o.yMax = t.yMax;
+        }
+      }
+      if (t.contrast != null && t.contrast !== 1.0) o.contrast = t.contrast;
+      if (t.height && t.height !== 170) o.height = t.height;
+      return o;
+    } else if (t.kind === "model_hic") {
+      o.modelAlias = t.modelAlias;
+      o.head = t.head;
+      if (t.editId) o.editId = t.editId;
+      if (t.diffMode) o.diffMode = true;
+      if (t.label) o.label = t.label;
+      if (t.colormap) o.colormap = t.colormap;
+      if (t.displayMode && t.displayMode !== "triangle") o.displayMode = t.displayMode;
+      if (t.arcTopK != null && t.arcTopK !== 80) o.arcTopK = t.arcTopK;
+      if (t.arcRank && t.arcRank !== "enriched") o.arcRank = t.arcRank;
+      if (t.orientation && t.orientation !== "upright") o.orientation = t.orientation;
+      if (t.maxDist && t.maxDist !== "auto") o.maxDist = t.maxDist;
+      if (t.transform && t.transform !== "none") o.transform = t.transform;
+      if (t.scaleMode && t.scaleMode !== "p98") {
+        o.scaleMode = t.scaleMode;
+        if (t.scaleMode === "fixed") {
+          o.yMin = t.yMin;
+          o.yMax = t.yMax;
+        }
+      }
+      if (t.contrast != null && t.contrast !== 1.0) o.contrast = t.contrast;
+      if (t.height && t.height !== 170) o.height = t.height;
+      return o;
     } else if (t.kind === "model") {
       o.modelAlias = t.modelAlias;
       o.head = t.head;
@@ -630,6 +709,16 @@
   async function encodeShareState() {
     if (state.tracks.length === 0 && (state.meta?.vtracks || []).length === 0) return "";
     const payload = { v: 2, genome: state.meta?.genome || "", tracks: state.tracks.map(compactTrackForUrl) };
+    const grpList = Object.values(state.trackGroups || {});
+    if (grpList.length > 0) {
+      payload.trackGroups = grpList.map((g) => ({
+        id: g.id,
+        label: g.label,
+        color: g.color,
+        collapsed: !!g.collapsed,
+        sharedScale: !!g.sharedScale,
+      }));
+    }
     const vts = state.meta?.vtracks || [];
     if (vts.length > 0) payload.vtracks = vts;
     const seqEdits = state.meta?.seq_edits || [];
@@ -944,11 +1033,14 @@
       if (state.activePopoverTrackId === tid) closeTrackPopover();
       delete state.data.signals[tid];
       delete state.data.fragments[tid];
+      if (state.data.hic) delete state.data.hic[tid];
       delete state.data.pssmHits[tid];
       delete state.modelPending[tid];
       delete state.model2dPending[tid];
+      if (state.hicPending) delete state.hicPending[tid];
       delete state.hitBoxes[tid];
     }
+    if (mutated) normalizeTrackGroupContiguity();
     return { removedIds, mutated };
   }
 
@@ -1187,6 +1279,109 @@
     else state.model2dFetchTimer = setTimeout(run, delayMs);
   }
 
+  function scheduleHicFetch(hicTracks, chrom, start, end, widthPx, delayMs) {
+    if (state.hicFetchTimer) clearTimeout(state.hicFetchTimer);
+    if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
+    state.hicPending = {};
+    if (!hicTracks || hicTracks.length === 0) {
+      updateTrackBadges();
+      redrawAll();
+      return;
+    }
+    const submittedIds = hicTracks.map((t) => t.id);
+    for (const id of submittedIds) state.hicPending[id] = true;
+    updateTrackBadges();
+    redrawAll();
+
+    const run = async () => {
+      const liveSet = new Set(state.tracks.map((t) => t.id));
+      const liveTracks = hicTracks.filter((t) => liveSet.has(t.id));
+      const liveIds = liveTracks.map((t) => t.id);
+      if (liveTracks.length === 0) {
+        state.hicPending = {};
+        updateTrackBadges();
+        redrawAll();
+        return;
+      }
+      state.hicPending = {};
+      for (const id of liveIds) state.hicPending[id] = true;
+
+      const ctrl = new AbortController();
+      state.hicAbortCtrl = ctrl;
+      const sig = ctrl.signal;
+      state.hicViewSeq += 1;
+      const viewHeaders = {
+        "X-View-Client": `${VIEW_CLIENT_ID}:hic`,
+        "X-View-Seq": String(state.hicViewSeq),
+      };
+      const t0 = performance.now();
+      const payload = {
+        chrom,
+        start,
+        end,
+        width_px: widthPx,
+        tracks: liveTracks.map((t) =>
+          t.kind === "model_hic"
+            ? {
+                id: t.id,
+                kind: "model_hic",
+                model_alias: t.modelAlias,
+                head: t.head || "contact_maps:mean",
+                edit_id: t.editId || null,
+                diff_mode: !!t.diffMode && !!t.editId,
+              }
+            : {
+                id: t.id,
+                kind: "misha_2d",
+                track: t.track,
+                binsize: t.binsize ?? "auto",
+                func: t.func || "auto",
+                norm: t.norm || "none",
+                max_dist: t.maxDist && t.maxDist !== "auto" && t.maxDist !== "full" ? Number(t.maxDist) : null,
+              }
+        ),
+      };
+      try {
+        const res = await apiJson("/api/hic", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...viewHeaders },
+          body: JSON.stringify(payload),
+          signal: sig,
+        });
+        if (sig.aborted) return;
+        const stillAlive = new Set(state.tracks.map((t) => t.id));
+        for (const id of liveIds) delete state.hicPending[id];
+        for (const tr of res.tracks || []) {
+          if (stillAlive.has(tr.id)) {
+            state.data.hic[tr.id] = tr;
+          }
+        }
+        applyModelStats(res.model_stats);
+        const ms = Math.round(performance.now() - t0);
+        setStatus(
+          `${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)} (${R.formatBp(end - start)}) \u2022 Hi-C ${liveTracks.length} track${liveTracks.length === 1 ? "" : "s"} in ${ms} ms`
+        );
+        updateTrackBadges();
+        redrawAll();
+      } catch (err) {
+        if (sig.aborted || err.name === "AbortError" || err.name === "StaleError") return;
+        const stillAlive = new Set(state.tracks.map((t) => t.id));
+        for (const id of liveIds) {
+          delete state.hicPending[id];
+          if (stillAlive.has(id)) {
+            state.data.hic[id] = { id, error: err.message };
+          }
+        }
+        updateTrackBadges();
+        redrawAll();
+        setStatus(`Hi-C query error: ${err.message}`);
+      }
+    };
+
+    if (delayMs <= 0) run();
+    else state.hicFetchTimer = setTimeout(run, delayMs);
+  }
+
   async function fetchViewportData(immediate = true) {
     if (state.abortCtrl) state.abortCtrl.abort();
     const ctrl = new AbortController();
@@ -1207,7 +1402,8 @@
     state.isLoading = true;
     setStatus(`Querying ${chrom}:${R.formatCoord(start)}-${R.formatCoord(end)}...`);
 
-    const allSignalTracks = state.tracks.filter(
+    const visibleTracks = state.tracks.filter((t) => !isTrackInCollapsedGroup(t));
+    const allSignalTracks = visibleTracks.filter(
       (t) => t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model"
     );
     const fastSignalTracks = allSignalTracks.filter((t) => !isModelSignalTrack(t));
@@ -1215,13 +1411,16 @@
 
     // Decouple live ML model inference from fast C++ disk track queries so panning stays smooth!
     scheduleModelFetch(modelSignalTracks, chrom, start, end, widthPx, immediate ? 0 : 180);
-    const model2dTracks = state.tracks.filter((t) => t.kind === "model_2d");
+    const model2dTracks = visibleTracks.filter((t) => t.kind === "model_2d");
     scheduleModel2dFetch(model2dTracks, chrom, start, end, widthPx, immediate ? 0 : 200);
+    const hicTracks = visibleTracks.filter((t) => t.kind === "hic" || t.kind === "model_hic");
+    const hasModelHic = hicTracks.some((t) => t.kind === "model_hic");
+    scheduleHicFetch(hicTracks, chrom, start, end, widthPx, hasModelHic ? (immediate ? 0 : 220) : 0);
 
-    const pssmHitTracks = state.tracks.filter((t) => t.kind === "pssm_hits");
-    const fragTracks = state.tracks.filter((t) => t.kind === "fragments");
-    const geneTrack = state.tracks.find((t) => t.kind === "genes");
-    const intervalTracks = state.tracks.filter((t) => t.kind === "interval");
+    const pssmHitTracks = visibleTracks.filter((t) => t.kind === "pssm_hits");
+    const fragTracks = visibleTracks.filter((t) => t.kind === "fragments");
+    const geneTrack = visibleTracks.find((t) => t.kind === "genes");
+    const intervalTracks = visibleTracks.filter((t) => t.kind === "interval");
 
     const promises = [];
 
@@ -1418,6 +1617,7 @@
     const groupBounds = {};
 
     for (const t of state.tracks) {
+      if (isTrackInCollapsedGroup(t)) continue;
       if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm" && t.kind !== "model") continue;
       const td = state.data.signals[t.id];
       const local = R.computeSignalBounds(t, td);
@@ -1435,6 +1635,7 @@
 
     const finalBounds = {};
     for (const t of state.tracks) {
+      if (isTrackInCollapsedGroup(t)) continue;
       if (t.kind !== "track" && t.kind !== "expr" && t.kind !== "pwm" && t.kind !== "model") continue;
       if (t.scaleMode === "fixed") {
         const hasLo = t.yMin !== "" && t.yMin !== null && t.yMin !== undefined && Number.isFinite(Number(t.yMin));
@@ -1508,6 +1709,19 @@
           editRanges,
           isPending: !!state.model2dPending[t.id],
         });
+      } else if (t.kind === "hic" || t.kind === "model_hic") {
+        R.drawHicTrack(
+          canvas,
+          state.start,
+          state.end,
+          t,
+          state.data.hic[t.id],
+          state.theme,
+          state.hoverX,
+          state.hoverTrackId === t.id ? state.hoverY : null,
+          state.selection,
+          { editRanges, isPending: !!state.hicPending[t.id] }
+        );
       } else if (t.kind === "pssm_hits") {
         state.hitBoxes[t.id] = R.drawPssmHitsTrack(
           canvas,
@@ -1540,6 +1754,21 @@
           state.hoverX,
           state.selection
         );
+      }
+    }
+
+    // Project twin anchor hairlines from hovered Hi-C contact pixel across ruler & all sibling tracks
+    if (state.hicHoverAnchors) {
+      R.drawAnchorGuides(el.canvasRuler, state.start, state.end, state.hicHoverAnchors, state.theme);
+      if (state.end - state.start <= 400) {
+        R.drawAnchorGuides(el.canvasSequence, state.start, state.end, state.hicHoverAnchors, state.theme);
+      }
+      for (const t of state.tracks) {
+        if (t.id === state.hoverTrackId) continue;
+        const canvas = document.getElementById(`canvas_${t.id}`);
+        if (canvas) {
+          R.drawAnchorGuides(canvas, state.start, state.end, state.hicHoverAnchors, state.theme);
+        }
       }
     }
   }
@@ -1578,6 +1807,9 @@
       sshift: opts.sshift || 0,
       eshift: opts.eshift || 0,
     };
+    if (opts.groupId && state.trackGroups[opts.groupId]) {
+      track.groupId = opts.groupId;
+    }
     if (typeof opts.insertAt === "number" && opts.insertAt >= 0 && opts.insertAt <= state.tracks.length) {
       state.tracks.splice(opts.insertAt, 0, track);
     } else {
@@ -1798,6 +2030,92 @@
     return track;
   }
 
+  function addHicTrack(trackName, opts = {}) {
+    markUserEdited();
+    const info = state.track2dMap[trackName] || state.trackMap[trackName] || { type: "rectangles", description: "" };
+    const norm = opts.norm || "none";
+    const track = {
+      id: genId("hic"),
+      kind: "hic",
+      track: trackName,
+      label: opts.label || trackName,
+      description: info.description || `Misha 2D contact track (${info.type || "2D"})`,
+      trackType: info.type || "rectangles",
+      binsize: opts.binsize ?? "auto",
+      func: opts.func || "auto",
+      norm,
+      colormap: opts.colormap || (norm === "oe" ? "bwr" : "fall"),
+      displayMode: opts.displayMode || "triangle",
+      arcTopK: Number(opts.arcTopK ?? 80),
+      arcRank: opts.arcRank || "enriched",
+      orientation: opts.orientation || "upright",
+      maxDist: opts.maxDist || "auto",
+      transform: opts.transform || (info.type === "points" && norm !== "oe" ? "log1p" : "none"),
+      scaleMode: opts.scaleMode || "p98",
+      yMin: opts.yMin ?? 0,
+      yMax: opts.yMax ?? 5,
+      contrast: Number(opts.contrast ?? 1.0),
+      height: opts.height || 170,
+      color: opts.color || "#f97316",
+    };
+    if (opts.groupId && state.trackGroups[opts.groupId]) track.groupId = opts.groupId;
+    state.tracks.push(track);
+    renderTrackList();
+    syncSidebarActiveStates();
+    if (!opts.deferFetch) scheduleFetch(0);
+    return track;
+  }
+
+  function addModelHicTrack(modelAlias, head, opts = {}) {
+    markUserEdited();
+    const m = state.modelMap[modelAlias];
+    const effHead = head || m?.hic_heads?.[0]?.name || "contact_maps:mean";
+    const hMeta = (m?.hic_heads || []).find((x) => x.name === effHead);
+    const niceHead = hMeta?.label || effHead;
+    const editId = opts.editId || null;
+    const diffMode = !!opts.diffMode && !!editId;
+    const editRec = editId ? (state.meta?.seq_edits || []).find((e) => e.id === editId) : null;
+    const defaultLabel = diffMode
+      ? `\u0394 Hi-C ${modelAlias} · ${niceHead} (${editRec?.name || editId} - WT)`
+      : editRec
+      ? `${modelAlias} · ${niceHead} [${editRec.name}]`
+      : `${modelAlias} · ${niceHead}`;
+    const track = {
+      id: genId("mhic"),
+      kind: "model_hic",
+      modelAlias,
+      head: effHead,
+      editId,
+      diffMode,
+      label: opts.label || defaultLabel,
+      description: `AlphaGenome predicted 2D contact map (${effHead}${hMeta?.description ? " — " + hMeta.description : ""})`,
+      colormap: opts.colormap || (diffMode ? "bwr" : "fall"),
+      displayMode: opts.displayMode || "triangle",
+      arcTopK: Number(opts.arcTopK ?? 80),
+      arcRank: opts.arcRank || "enriched",
+      orientation: opts.orientation || "upright",
+      maxDist: opts.maxDist || "auto",
+      transform: opts.transform || "none",
+      scaleMode: opts.scaleMode || "p98",
+      yMin: opts.yMin ?? (diffMode ? -1 : 0),
+      yMax: opts.yMax ?? (diffMode ? 1 : 3),
+      contrast: Number(opts.contrast ?? 1.0),
+      height: opts.height || 170,
+      color: diffMode ? "#3b82f6" : "#a855f7",
+    };
+    if (opts.groupId && state.trackGroups[opts.groupId]) track.groupId = opts.groupId;
+    state.tracks.push(track);
+    renderTrackList();
+    if (!opts.deferFetch) scheduleFetch(0);
+    return track;
+  }
+
+  function toggleHicTrack(trackName) {
+    const existing = state.tracks.find((t) => t.kind === "hic" && t.track === trackName);
+    if (existing) removeTrack(existing.id);
+    else addHicTrack(trackName);
+  }
+
   function addGeneTrack() {
     if (state.tracks.some((t) => t.kind === "genes")) return;
     markUserEdited();
@@ -1884,13 +2202,31 @@
     return track;
   }
 
-  function toggleSignalTrack(trackName) {
-    const existing = state.tracks.find((t) => t.kind === "track" && t.track === trackName);
+  async function toggleSignalTrack(trackName) {
+    const existing = state.tracks.find((t) => (t.kind === "track" || t.kind === "hic") && t.track === trackName);
     if (existing) {
       removeTrack(existing.id);
-    } else {
-      addSignalTrack(trackName);
+      return;
     }
+    if (state.track2dMap[trackName]) {
+      addHicTrack(trackName);
+      return;
+    }
+    const cached = state.trackMap[trackName];
+    if (cached && cached.type === "unknown") {
+      try {
+        const info = await apiJson(`/api/track/${encodeURIComponent(trackName)}`);
+        if (info && info.dimensions === 2) {
+          state.track2dMap[trackName] = info;
+          addHicTrack(trackName);
+          return;
+        }
+        if (info) {
+          state.trackMap[trackName] = { ...cached, ...info };
+        }
+      } catch (_) {}
+    }
+    addSignalTrack(trackName);
   }
 
   function toggleIntervalTrack(intervalName) {
@@ -1905,16 +2241,452 @@
     else addIntervalTrack(intervalName);
   }
 
+  function isTrackInCollapsedGroup(t) {
+    return Boolean(t && t.groupId && state.trackGroups[t.groupId]?.collapsed);
+  }
+
+  function isScalableSignalTrack(t) {
+    return Boolean(t && (t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "model"));
+  }
+
+  function normalizeTrackGroupContiguity() {
+    // 1. Clear dangling groupIds and collect contiguous runs anchored at each group's first appearance.
+    const groups = state.trackGroups || {};
+    for (const t of state.tracks) {
+      if (t.groupId && !groups[t.groupId]) {
+        delete t.groupId;
+      }
+      if (
+        typeof t.scaleMode === "string" &&
+        t.scaleMode.startsWith("group:") &&
+        !["group:A", "group:B", "group:C"].includes(t.scaleMode)
+      ) {
+        const sgid = t.scaleMode.slice(6);
+        if (!groups[sgid] || t.groupId !== sgid) {
+          t.scaleMode = "auto";
+        }
+      }
+    }
+
+    const byGroup = new Map();
+    for (const t of state.tracks) {
+      if (t.groupId) {
+        if (!byGroup.has(t.groupId)) byGroup.set(t.groupId, []);
+        byGroup.get(t.groupId).push(t);
+      }
+    }
+
+    const emitted = new Set();
+    const reordered = [];
+    for (const t of state.tracks) {
+      if (!t.groupId) {
+        reordered.push(t);
+      } else if (!emitted.has(t.groupId)) {
+        emitted.add(t.groupId);
+        reordered.push(...byGroup.get(t.groupId));
+      }
+    }
+    state.tracks = reordered;
+
+    // 2. Prune groups with zero remaining tracks.
+    for (const gid of Object.keys(groups)) {
+      if (!byGroup.has(gid) || byGroup.get(gid).length === 0) {
+        delete groups[gid];
+      }
+    }
+  }
+
+  function getTopLevelTrackUnits() {
+    const units = [];
+    let i = 0;
+    while (i < state.tracks.length) {
+      const t = state.tracks[i];
+      if (t.groupId && state.trackGroups[t.groupId]) {
+        const gid = t.groupId;
+        let j = i + 1;
+        while (j < state.tracks.length && state.tracks[j].groupId === gid) j++;
+        units.push({ type: "group", groupId: gid, startIdx: i, endIdx: j });
+        i = j;
+      } else {
+        units.push({ type: "track", trackId: t.id, startIdx: i, endIdx: i + 1 });
+        i += 1;
+      }
+    }
+    return units;
+  }
+
+  function createTrackFromSourceName(name, opts = {}) {
+    const cleanName = String(name || "").trim();
+    if (!cleanName) return null;
+    const mvt = (state.meta?.model_vtracks || []).find((v) => v.name === cleanName);
+    if (mvt) {
+      const model = state.modelMap[mvt.model_alias];
+      const headMeta = model?.heads?.find((h) => h.name === mvt.head);
+      const niceHead = headMeta?.label && headMeta.label !== mvt.head ? headMeta.label : mvt.head;
+      const editRec = mvt.edit_id ? (state.meta?.seq_edits || []).find((e) => e.id === mvt.edit_id) : null;
+      const lbl = editRec
+        ? `${mvt.model_alias} · ${niceHead} [${editRec.name}]`
+        : headMeta?.label && headMeta.label !== mvt.head
+          ? `${mvt.model_alias} · ${niceHead}`
+          : `${mvt.model_alias}:${mvt.head}`;
+      const tr = {
+        id: genId("ml"),
+        kind: "model",
+        modelAlias: mvt.model_alias,
+        head: mvt.head,
+        editId: mvt.edit_id || null,
+        vtrackName: mvt.name,
+        label: lbl,
+        description: `ML model ${mvt.model_alias} (${mvt.head}) [vtrack: ${mvt.name}]`,
+        binsize: opts.binsize ?? "auto",
+        func: mvt.func || "avg",
+        style: opts.style && opts.style !== "auto" ? opts.style : (headMeta?.scalar ? "line" : "area"),
+        color: nextColor(),
+        height: opts.height || 80,
+        scaleMode: opts.scaleMode || "auto",
+        yMin: 0,
+        yMax: 10,
+        logScale: false,
+        smoothWindow: 0,
+        zscore: false,
+        hlines: [],
+        nanAsZero: false,
+        sshift: mvt.sshift || 0,
+        eshift: mvt.eshift || 0,
+      };
+      if (opts.groupId) tr.groupId = opts.groupId;
+      return tr;
+    }
+    if (state.trackMap[cleanName]) {
+      const info = state.trackMap[cleanName];
+      const isSparse = info.type === "sparse";
+      const tr = {
+        id: genId("sig"),
+        kind: "track",
+        track: cleanName,
+        label: cleanName,
+        description: info.description || "",
+        trackType: info.type,
+        nativeBin: info.bin_size,
+        binsize: opts.binsize !== undefined && opts.binsize !== "auto" ? opts.binsize : (isSparse ? "1" : "auto"),
+        func: isSparse ? "sum" : "avg",
+        style: opts.style && opts.style !== "auto" ? opts.style : (isSparse ? "bar" : "area"),
+        color: nextColor(),
+        height: opts.height || 80,
+        scaleMode: opts.scaleMode || "auto",
+        yMin: 0,
+        yMax: 10,
+        logScale: false,
+        smoothWindow: 0,
+        zscore: false,
+        hlines: [],
+        nanAsZero: false,
+        sshift: 0,
+        eshift: 0,
+      };
+      if (opts.groupId) tr.groupId = opts.groupId;
+      return tr;
+    }
+    const uvt = (state.meta?.vtracks || []).find((v) => v.name === cleanName);
+    if (uvt) {
+      const tr = {
+        id: genId("expr"),
+        kind: "expr",
+        expr: cleanName,
+        label: cleanName,
+        description: `Virtual track: ${cleanName}`,
+        binsize: opts.binsize ?? "auto",
+        func: "expr",
+        style: opts.style && opts.style !== "auto" ? opts.style : "area",
+        color: nextColor(),
+        height: opts.height || 80,
+        scaleMode: opts.scaleMode || "auto",
+        yMin: 0,
+        yMax: 10,
+        logScale: false,
+        smoothWindow: 0,
+        zscore: false,
+        hlines: [],
+        nanAsZero: false,
+        sshift: 0,
+        eshift: 0,
+      };
+      if (opts.groupId) tr.groupId = opts.groupId;
+      return tr;
+    }
+    return null;
+  }
+
+  function addTrackGroup(trackNames, opts = {}) {
+    markUserEdited();
+    const seen = new Set();
+    const clean = [];
+    for (const raw of trackNames || []) {
+      const n = String(raw || "").trim();
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      clean.push(n);
+      if (clean.length >= MAX_GROUP_TRACKS) break;
+    }
+    if (clean.length === 0) return null;
+
+    const gid = genId("grp");
+    const sharedScale = !!opts.sharedScale;
+    const grp = {
+      id: gid,
+      label: String(opts.label || `Group (${clean.length})`).trim() || `Group (${clean.length})`,
+      color: safeColor(opts.color || nextColor()),
+      collapsed: false,
+      sharedScale,
+    };
+    state.trackGroups[gid] = grp;
+
+    const created = [];
+    for (const name of clean) {
+      const tr = createTrackFromSourceName(name, {
+        groupId: gid,
+        binsize: opts.binsize,
+        style: opts.style,
+        height: opts.height || 80,
+        scaleMode: sharedScale ? `group:${gid}` : "auto",
+      });
+      if (tr) created.push(tr);
+    }
+    if (created.length === 0) {
+      delete state.trackGroups[gid];
+      return null;
+    }
+    state.tracks.push(...created);
+    normalizeTrackGroupContiguity();
+    renderTrackList();
+    syncSidebarActiveStates();
+    scheduleFetch(0);
+    return grp;
+  }
+
+  function updateTrackGroup(groupId, opts = {}) {
+    const grp = state.trackGroups[groupId];
+    if (!grp) return null;
+    markUserEdited();
+    if (opts.label !== undefined) {
+      const lbl = String(opts.label || "").trim();
+      if (lbl) grp.label = lbl;
+    }
+    if (opts.color) grp.color = safeColor(opts.color);
+    const nextShared = opts.sharedScale !== undefined ? !!opts.sharedScale : grp.sharedScale;
+    const sharedChanged = nextShared !== grp.sharedScale;
+    grp.sharedScale = nextShared;
+
+    if (Array.isArray(opts.selectedItems)) {
+      const existingMembers = state.tracks.filter((t) => t.groupId === groupId);
+      const byTrackId = new Map(existingMembers.map((t) => [t.id, t]));
+      const bySourceKey = new Map();
+      for (const m of existingMembers) {
+        const key = m.kind === "track" ? m.track : m.kind === "model" ? m.vtrackName : m.kind === "expr" ? m.expr : null;
+        if (key && !bySourceKey.has(key)) bySourceKey.set(key, m);
+      }
+
+      const keptIds = new Set();
+      const nextMembers = [];
+      for (const item of opts.selectedItems.slice(0, MAX_GROUP_TRACKS)) {
+        let tr = null;
+        if (item.trackId && byTrackId.has(item.trackId)) {
+          tr = byTrackId.get(item.trackId);
+        } else if (item.source && bySourceKey.has(item.source) && !keptIds.has(bySourceKey.get(item.source).id)) {
+          tr = bySourceKey.get(item.source);
+        } else if (item.source) {
+          tr = createTrackFromSourceName(item.source, {
+            groupId,
+            binsize: opts.binsize,
+            style: opts.style,
+            height: opts.height || 80,
+            scaleMode: grp.sharedScale ? `group:${groupId}` : "auto",
+          });
+        }
+        if (tr && !keptIds.has(tr.id)) {
+          tr.groupId = groupId;
+          if (opts.applyDisplayToExisting) {
+            if (opts.style && opts.style !== "auto" && isScalableSignalTrack(tr)) tr.style = opts.style;
+            if (opts.binsize !== undefined && opts.binsize !== "auto" && isScalableSignalTrack(tr)) tr.binsize = opts.binsize;
+            if (opts.height && isScalableSignalTrack(tr)) tr.height = opts.height;
+          }
+          if (grp.sharedScale && isScalableSignalTrack(tr)) {
+            tr.scaleMode = `group:${groupId}`;
+          } else if (sharedChanged && !grp.sharedScale && tr.scaleMode === `group:${groupId}`) {
+            tr.scaleMode = "auto";
+          }
+          keptIds.add(tr.id);
+          nextMembers.push(tr);
+        }
+      }
+
+      // Clean up cached data for removed members.
+      for (const old of existingMembers) {
+        if (!keptIds.has(old.id)) {
+          delete state.data.signals[old.id];
+          delete state.data.fragments[old.id];
+          delete state.data.pssmHits[old.id];
+          delete state.modelPending[old.id];
+          delete state.model2dPending[old.id];
+          delete state.hitBoxes[old.id];
+          if (state.activePopoverTrackId === old.id) closeTrackPopover();
+        }
+      }
+
+      // Replace the group's contiguous slice in state.tracks in place.
+      const firstIdx = state.tracks.findIndex((t) => t.groupId === groupId);
+      const others = state.tracks.filter((t) => t.groupId !== groupId);
+      const insertAt = firstIdx >= 0 ? Math.min(firstIdx, others.length) : others.length;
+      others.splice(insertAt, 0, ...nextMembers);
+      state.tracks = others;
+    } else if (sharedChanged) {
+      for (const t of state.tracks) {
+        if (t.groupId !== groupId || !isScalableSignalTrack(t)) continue;
+        if (grp.sharedScale) t.scaleMode = `group:${groupId}`;
+        else if (t.scaleMode === `group:${groupId}`) t.scaleMode = "auto";
+      }
+    }
+
+    normalizeTrackGroupContiguity();
+    renderTrackList();
+    syncSidebarActiveStates();
+    scheduleFetch(0);
+    return grp;
+  }
+
+  function toggleGroupCollapse(groupId) {
+    const grp = state.trackGroups[groupId];
+    if (!grp) return;
+    markUserEdited();
+    grp.collapsed = !grp.collapsed;
+    closeTrackPopover();
+    renderTrackList();
+    redrawAll();
+    if (!grp.collapsed) scheduleFetch(0);
+  }
+
+  function toggleGroupSharedScale(groupId) {
+    const grp = state.trackGroups[groupId];
+    if (!grp) return;
+    markUserEdited();
+    grp.sharedScale = !grp.sharedScale;
+    for (const t of state.tracks) {
+      if (t.groupId !== groupId || !isScalableSignalTrack(t)) continue;
+      if (grp.sharedScale) t.scaleMode = `group:${groupId}`;
+      else if (t.scaleMode === `group:${groupId}`) t.scaleMode = "auto";
+    }
+    renderTrackList();
+    redrawAll();
+  }
+
+  function ungroupTrackGroup(groupId) {
+    const grp = state.trackGroups[groupId];
+    if (!grp) return;
+    markUserEdited();
+    const wasCollapsed = !!grp.collapsed;
+    for (const t of state.tracks) {
+      if (t.groupId === groupId) {
+        delete t.groupId;
+        if (t.scaleMode === `group:${groupId}`) t.scaleMode = "auto";
+      }
+    }
+    delete state.trackGroups[groupId];
+    renderTrackList();
+    redrawAll();
+    if (wasCollapsed) scheduleFetch(0);
+    setStatus(`Ungrouped "${grp.label}"`);
+  }
+
+  function removeTrackGroup(groupId) {
+    const grp = state.trackGroups[groupId];
+    if (!grp) return;
+    markUserEdited();
+    const removedIds = new Set(state.tracks.filter((t) => t.groupId === groupId).map((t) => t.id));
+    state.tracks = state.tracks.filter((t) => t.groupId !== groupId);
+    delete state.trackGroups[groupId];
+    for (const id of removedIds) {
+      delete state.data.signals[id];
+      delete state.data.fragments[id];
+      if (state.data.hic) delete state.data.hic[id];
+      delete state.data.pssmHits[id];
+      delete state.modelPending[id];
+      delete state.model2dPending[id];
+      if (state.hicPending) delete state.hicPending[id];
+      delete state.hitBoxes[id];
+      if (state.activePopoverTrackId === id) closeTrackPopover();
+    }
+    renderTrackList();
+    syncSidebarActiveStates();
+    redrawAll();
+    setStatus(`Removed group "${grp.label}" (${removedIds.size} tracks)`);
+  }
+
+  function moveTrackGroup(groupId, delta) {
+    normalizeTrackGroupContiguity();
+    const units = getTopLevelTrackUnits();
+    const uIdx = units.findIndex((u) => u.type === "group" && u.groupId === groupId);
+    const targetUIdx = uIdx + delta;
+    if (uIdx < 0 || targetUIdx < 0 || targetUIdx >= units.length) return;
+    markUserEdited();
+    const u = units[uIdx];
+    const [movedUnit] = units.splice(uIdx, 1);
+    units.splice(targetUIdx, 0, movedUnit);
+    const nextTracks = [];
+    for (const unit of units) {
+      nextTracks.push(...state.tracks.slice(unit.startIdx, unit.endIdx));
+    }
+    state.tracks = nextTracks;
+    renderTrackList();
+    redrawAll();
+  }
+
+  function assignTrackToGroup(trackId, targetGroupId) {
+    const idx = state.tracks.findIndex((t) => t.id === trackId);
+    if (idx < 0) return;
+    const t = state.tracks[idx];
+    const oldGid = t.groupId || null;
+    const newGid = targetGroupId && state.trackGroups[targetGroupId] ? targetGroupId : null;
+    if (oldGid === newGid) return;
+    markUserEdited();
+
+    if (oldGid && t.scaleMode === `group:${oldGid}`) {
+      t.scaleMode = "auto";
+    }
+    if (newGid) {
+      t.groupId = newGid;
+      const grp = state.trackGroups[newGid];
+      if (grp.sharedScale && isScalableSignalTrack(t)) {
+        t.scaleMode = `group:${newGid}`;
+      }
+      // Move track to the end of the target group so it joins contiguously there.
+      const [item] = state.tracks.splice(idx, 1);
+      let lastMember = -1;
+      for (let i = 0; i < state.tracks.length; i++) {
+        if (state.tracks[i].groupId === newGid) lastMember = i;
+      }
+      if (lastMember >= 0) state.tracks.splice(lastMember + 1, 0, item);
+      else state.tracks.push(item);
+    } else {
+      delete t.groupId;
+    }
+    normalizeTrackGroupContiguity();
+    renderTrackList();
+    redrawAll();
+  }
+
   function removeTrack(id) {
     markUserEdited();
     state.tracks = state.tracks.filter((t) => t.id !== id);
     delete state.data.signals[id];
     delete state.data.fragments[id];
+    if (state.data.hic) delete state.data.hic[id];
     delete state.data.pssmHits[id];
     delete state.modelPending[id];
     delete state.model2dPending[id];
+    if (state.hicPending) delete state.hicPending[id];
     delete state.hitBoxes[id];
     if (state.activePopoverTrackId === id) closeTrackPopover();
+    normalizeTrackGroupContiguity();
     if (!state.tracks.some((t) => isModelSignalTrack(t))) {
       if (state.modelFetchTimer) {
         clearTimeout(state.modelFetchTimer);
@@ -1931,30 +2703,164 @@
       if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
       state.model2dPending = {};
     }
+    if (!state.tracks.some((t) => t.kind === "hic" || t.kind === "model_hic")) {
+      if (state.hicFetchTimer) {
+        clearTimeout(state.hicFetchTimer);
+        state.hicFetchTimer = null;
+      }
+      if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
+      state.hicPending = {};
+      state.hicHoverAnchors = null;
+    }
     renderTrackList();
     syncSidebarActiveStates();
     redrawAll();
   }
 
   function moveTrack(id, delta) {
+    normalizeTrackGroupContiguity();
     const idx = state.tracks.findIndex((t) => t.id === id);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= state.tracks.length) return;
+    if (idx < 0) return;
+    const t = state.tracks[idx];
+    const gid = t.groupId && state.trackGroups[t.groupId] ? t.groupId : null;
+
+    if (gid) {
+      let gStart = idx;
+      while (gStart > 0 && state.tracks[gStart - 1].groupId === gid) gStart--;
+      let gEnd = idx + 1;
+      while (gEnd < state.tracks.length && state.tracks[gEnd].groupId === gid) gEnd++;
+      const target = idx + delta;
+      if (target >= gStart && target < gEnd) {
+        // Reorder inside its own group.
+        markUserEdited();
+        const [item] = state.tracks.splice(idx, 1);
+        state.tracks.splice(target, 0, item);
+        renderTrackList();
+        redrawAll();
+        return;
+      }
+      // Stepping past the top or bottom boundary of its group detaches it cleanly right outside.
+      markUserEdited();
+      delete t.groupId;
+      if (t.scaleMode === `group:${gid}`) t.scaleMode = "auto";
+      const [item] = state.tracks.splice(idx, 1);
+      const outPos = delta < 0 ? gStart : gEnd - 1;
+      state.tracks.splice(outPos, 0, item);
+      normalizeTrackGroupContiguity();
+      renderTrackList();
+      redrawAll();
+      return;
+    }
+
+    // Loose track: jump over an entire adjacent group block so groups stay contiguous.
+    const units = getTopLevelTrackUnits();
+    const uIdx = units.findIndex((u) => u.type === "track" && u.trackId === id);
+    const targetUIdx = uIdx + delta;
+    if (uIdx < 0 || targetUIdx < 0 || targetUIdx >= units.length) return;
     markUserEdited();
-    const [item] = state.tracks.splice(idx, 1);
-    state.tracks.splice(target, 0, item);
+    const [movedUnit] = units.splice(uIdx, 1);
+    units.splice(targetUIdx, 0, movedUnit);
+    const nextTracks = [];
+    for (const unit of units) {
+      nextTracks.push(...state.tracks.slice(unit.startIdx, unit.endIdx));
+    }
+    state.tracks = nextTracks;
     renderTrackList();
     redrawAll();
   }
 
-  /* Drag a track by its grip to reorder: a marker line shows where it will land. */
+  /* Drag an entire Track Group block by its header grip to reorder among top-level units. */
+  function beginGroupDrag(e, groupId, blockEl) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    normalizeTrackGroupContiguity();
+    const container = el.tracksContainer;
+    const units = getTopLevelTrackUnits();
+    const unitEls = Array.from(container.querySelectorAll(":scope > .track-row, :scope > .track-group-block"));
+    const fromUIdx = units.findIndex((u) => u.type === "group" && u.groupId === groupId);
+    if (fromUIdx < 0 || units.length < 2 || unitEls.length !== units.length) return;
+
+    closeTrackPopover();
+    const marker = document.createElement("div");
+    marker.className = "track-drop-marker";
+    container.appendChild(marker);
+    blockEl.classList.add("drag-source");
+    document.body.classList.add("is-reordering");
+
+    let insertUIdx = fromUIdx;
+    let lastY = e.clientY;
+    const place = () => {
+      insertUIdx = unitEls.length;
+      for (let i = 0; i < unitEls.length; i++) {
+        const r = unitEls[i].getBoundingClientRect();
+        if (lastY < r.top + r.height / 2) {
+          insertUIdx = i;
+          break;
+        }
+      }
+      const cRect = container.getBoundingClientRect();
+      const edge =
+        insertUIdx < unitEls.length
+          ? unitEls[insertUIdx].getBoundingClientRect().top
+          : unitEls[unitEls.length - 1].getBoundingClientRect().bottom;
+      marker.style.top = `${Math.max(0, edge - cRect.top + container.scrollTop - 1)}px`;
+    };
+    const onMove = (ev) => {
+      lastY = ev.clientY;
+      const cRect = container.getBoundingClientRect();
+      if (lastY < cRect.top + 28) container.scrollTop -= 18;
+      else if (lastY > cRect.bottom - 28) container.scrollTop += 18;
+      place();
+    };
+    const finish = (commit) => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("keydown", onKey, true);
+      marker.remove();
+      blockEl.classList.remove("drag-source");
+      document.body.classList.remove("is-reordering");
+      if (!commit) return;
+      const curUnits = getTopLevelTrackUnits();
+      const curFrom = curUnits.findIndex((u) => u.type === "group" && u.groupId === groupId);
+      if (curFrom !== fromUIdx || curUnits.length !== units.length) return;
+      const target = insertUIdx > fromUIdx ? insertUIdx - 1 : insertUIdx;
+      if (target === fromUIdx) return;
+      markUserEdited();
+      const [moved] = curUnits.splice(fromUIdx, 1);
+      curUnits.splice(target, 0, moved);
+      const nextTracks = [];
+      for (const u of curUnits) {
+        nextTracks.push(...state.tracks.slice(u.startIdx, u.endIdx));
+      }
+      state.tracks = nextTracks;
+      renderTrackList();
+      redrawAll();
+    };
+    const onUp = () => finish(true);
+    const onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        finish(false);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    window.addEventListener("keydown", onKey, true);
+    place();
+  }
+
+  /* Drag an individual track by its grip: reorder loosely, within a group, out of a group, or into another group. */
   function beginTrackDrag(e, trackId, row) {
     if (e.button !== 0) return;
     e.preventDefault();
+    normalizeTrackGroupContiguity();
     const container = el.tracksContainer;
-    const rows = Array.from(container.querySelectorAll(".track-row"));
     const fromIdx = state.tracks.findIndex((t) => t.id === trackId);
-    if (fromIdx < 0 || rows.length < 2 || rows.length !== state.tracks.length) return;
+    if (fromIdx < 0 || state.tracks.length < 1) return;
+
+    const unitEls = Array.from(container.querySelectorAll(":scope > .track-row, :scope > .track-group-block"));
+    const units = getTopLevelTrackUnits();
+    if (unitEls.length !== units.length) return;
 
     closeTrackPopover();
     const marker = document.createElement("div");
@@ -1963,24 +2869,98 @@
     row.classList.add("drag-source");
     document.body.classList.add("is-reordering");
 
-    let insertAt = fromIdx;
+    let chosen = { trackIdx: fromIdx, groupId: state.tracks[fromIdx].groupId || null, blockEl: null };
+    let highlightedBlock = null;
     let lastY = e.clientY;
+
+    const clearHighlight = () => {
+      if (highlightedBlock) {
+        highlightedBlock.classList.remove("drop-into-group");
+        highlightedBlock = null;
+      }
+    };
+
     const place = () => {
-      insertAt = rows.length;
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i].getBoundingClientRect();
-        if (lastY < r.top + r.height / 2) {
-          insertAt = i;
-          break;
+      const cRect = container.getBoundingClientRect();
+      let picked = null;
+      let edgeY = unitEls[unitEls.length - 1].getBoundingClientRect().bottom;
+
+      for (let ui = 0; ui < units.length; ui++) {
+        const u = units[ui];
+        const elU = unitEls[ui];
+        const r = elU.getBoundingClientRect();
+
+        if (u.type === "track") {
+          if (lastY < r.top + r.height / 2) {
+            picked = { trackIdx: u.startIdx, groupId: null, blockEl: null };
+            edgeY = r.top;
+            break;
+          }
+          if (lastY <= r.bottom) {
+            picked = { trackIdx: u.endIdx, groupId: null, blockEl: null };
+            edgeY = r.bottom;
+            break;
+          }
+        } else {
+          // Group block: top strip of header inserts before group (ungrouped); header body inserts inside at top;
+          // child rows reorder inside group; bottom margin of block inserts after group (ungrouped).
+          const hdr = elU.querySelector(":scope > .track-group-header");
+          const hRect = hdr ? hdr.getBoundingClientRect() : r;
+          if (lastY < hRect.top + hRect.height * 0.35) {
+            picked = { trackIdx: u.startIdx, groupId: null, blockEl: null };
+            edgeY = r.top;
+            break;
+          }
+          if (lastY <= hRect.bottom) {
+            picked = { trackIdx: u.startIdx, groupId: u.groupId, blockEl: elU };
+            edgeY = hRect.bottom;
+            break;
+          }
+          const childRows = Array.from(elU.querySelectorAll(":scope > .track-group-body > .track-row"));
+          let matchedChild = false;
+          for (let ci = 0; ci < childRows.length; ci++) {
+            const cr = childRows[ci].getBoundingClientRect();
+            const isLast = ci === childRows.length - 1;
+            if (lastY < cr.top + cr.height / 2) {
+              picked = { trackIdx: u.startIdx + ci, groupId: u.groupId, blockEl: elU };
+              edgeY = cr.top;
+              matchedChild = true;
+              break;
+            }
+            if (lastY <= cr.bottom) {
+              if (isLast && lastY > cr.bottom - Math.min(16, cr.height * 0.28)) {
+                picked = { trackIdx: u.endIdx, groupId: null, blockEl: null };
+              } else {
+                picked = { trackIdx: u.startIdx + ci + 1, groupId: u.groupId, blockEl: elU };
+              }
+              edgeY = cr.bottom;
+              matchedChild = true;
+              break;
+            }
+          }
+          if (matchedChild) break;
+          if (lastY <= r.bottom) {
+            picked = { trackIdx: u.endIdx, groupId: null, blockEl: null };
+            edgeY = r.bottom;
+            break;
+          }
         }
       }
-      const cRect = container.getBoundingClientRect();
-      const edge =
-        insertAt < rows.length
-          ? rows[insertAt].getBoundingClientRect().top
-          : rows[rows.length - 1].getBoundingClientRect().bottom;
-      marker.style.top = `${Math.max(0, edge - cRect.top + container.scrollTop - 1)}px`;
+
+      if (!picked) {
+        picked = { trackIdx: state.tracks.length, groupId: null, blockEl: null };
+        edgeY = unitEls[unitEls.length - 1].getBoundingClientRect().bottom;
+      }
+
+      chosen = picked;
+      clearHighlight();
+      if (chosen.blockEl) {
+        highlightedBlock = chosen.blockEl;
+        highlightedBlock.classList.add("drop-into-group");
+      }
+      marker.style.top = `${Math.max(0, edgeY - cRect.top + container.scrollTop - 1)}px`;
     };
+
     const onMove = (ev) => {
       lastY = ev.clientY;
       const cRect = container.getBoundingClientRect();
@@ -1993,17 +2973,33 @@
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("keydown", onKey, true);
       marker.remove();
+      clearHighlight();
       row.classList.remove("drag-source");
       document.body.classList.remove("is-reordering");
       if (!commit) return;
-      // Re-resolve by id: the track list may have changed while dragging.
       const cur = state.tracks.findIndex((t) => t.id === trackId);
-      if (cur !== fromIdx || rows.length !== state.tracks.length) return;
-      const target = insertAt > fromIdx ? insertAt - 1 : insertAt;
-      if (target === fromIdx) return;
+      if (cur !== fromIdx) return;
+      const item = state.tracks[cur];
+      const oldGid = item.groupId || null;
+      const newGid = chosen.groupId && state.trackGroups[chosen.groupId] ? chosen.groupId : null;
+      const target = chosen.trackIdx > fromIdx ? chosen.trackIdx - 1 : chosen.trackIdx;
+      if (target === fromIdx && oldGid === newGid) return;
+
       markUserEdited();
-      const [item] = state.tracks.splice(fromIdx, 1);
-      state.tracks.splice(target, 0, item);
+      state.tracks.splice(fromIdx, 1);
+      state.tracks.splice(Math.max(0, Math.min(state.tracks.length, target)), 0, item);
+      if (oldGid !== newGid) {
+        if (oldGid && item.scaleMode === `group:${oldGid}`) item.scaleMode = "auto";
+        if (newGid) {
+          item.groupId = newGid;
+          if (state.trackGroups[newGid]?.sharedScale && isScalableSignalTrack(item)) {
+            item.scaleMode = `group:${newGid}`;
+          }
+        } else {
+          delete item.groupId;
+        }
+      }
+      normalizeTrackGroupContiguity();
       renderTrackList();
       redrawAll();
     };
@@ -2050,12 +3046,14 @@
       return;
     }
 
+    normalizeTrackGroupContiguity();
     container.innerHTML = "";
-    for (const t of state.tracks) {
+
+    const buildTrackRowElement = (t) => {
       const row = document.createElement("div");
       row.className = "track-row";
       row.dataset.tid = t.id;
-      const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" ? 640 : 420;
+      const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" || t.kind === "hic" || t.kind === "model_hic" ? 640 : 420;
       row.style.height = `${Math.max(36, Math.min(maxH, safeNum(t.height, 80)))}px`;
 
       const gutter = document.createElement("div");
@@ -2066,7 +3064,7 @@
       head.className = "track-head-row";
       const titleTip = t.description ? `${t.label}\n${t.description}` : t.label;
       const hasSettings =
-        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model" || t.kind === "fragments" || t.kind === "model_2d";
+        t.kind === "track" || t.kind === "expr" || t.kind === "pwm" || t.kind === "heatmap" || t.kind === "model" || t.kind === "fragments" || t.kind === "model_2d" || t.kind === "hic" || t.kind === "model_hic";
       const swatchHtml =
         t.kind === "heatmap"
           ? `<span class="hm-swatch" style="background:${HM_SWATCH_GRADIENTS[t.colormap] || HM_SWATCH_GRADIENTS.viridis}" title="Colormap: ${escapeHtml(t.colormap || "viridis")}"></span>`
@@ -2074,6 +3072,8 @@
           ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#d73027 50%,#4575b4 50%)" title="2D FragmentStore (red=left, blue=right)"></span>`
           : t.kind === "model_2d"
           ? `<span class="hm-swatch" style="background:linear-gradient(90deg,#a855f7 0%,#d73027 50%,#4575b4 100%)" title="Predicted 2D V-plot (${escapeHtml(t.modelAlias || "")})"></span>`
+          : t.kind === "hic" || t.kind === "model_hic"
+          ? `<span class="hm-swatch" style="background:${HM_SWATCH_GRADIENTS[t.colormap || (t.diffMode || t.norm === "oe" ? "bwr" : "fall")] || HM_SWATCH_GRADIENTS.fall}" title="2D Contact Map (${escapeHtml(t.colormap || "fall")})"></span>`
           : `<span class="color-dot" style="background:${safeColor(t.color)}" title="Click to change color"></span>`;
       head.innerHTML = `
         <span class="track-grip" title="Drag to reorder" aria-hidden="true"><svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor"><circle cx="1.2" cy="2" r="1.1"/><circle cx="4.8" cy="2" r="1.1"/><circle cx="1.2" cy="6" r="1.1"/><circle cx="4.8" cy="6" r="1.1"/><circle cx="1.2" cy="10" r="1.1"/><circle cx="4.8" cy="10" r="1.1"/></svg></span>
@@ -2265,8 +3265,17 @@
         if (t.scaleMode !== "auto") {
           const sc = document.createElement("span");
           sc.className = "mini-badge group-badge";
-          sc.textContent = t.scaleMode === "fixed" ? "fixed" : t.scaleMode.replace("group:", "grp ");
-          sc.title = "Click to adjust Y-scale";
+          if (t.scaleMode === "fixed") {
+            sc.textContent = "fixed";
+            sc.title = "Fixed Y-scale — click to adjust";
+          } else if (t.scaleMode.startsWith("group:") && state.trackGroups[t.scaleMode.slice(6)]) {
+            const gObj = state.trackGroups[t.scaleMode.slice(6)];
+            sc.textContent = "sync";
+            sc.title = `Synced Y-axis with group "${gObj.label}" — click to adjust`;
+          } else {
+            sc.textContent = t.scaleMode.replace("group:", "grp ");
+            sc.title = "Click to adjust Y-scale";
+          }
           sc.addEventListener("click", (e) => {
             e.stopPropagation();
             openTrackPopover(t.id, sc);
@@ -2559,6 +3568,203 @@
         cnt.id = `badge_eff_${t.id}`;
         cnt.textContent = "--";
         ctrlRow.appendChild(cnt);
+      } else if (t.kind === "hic") {
+        const binSel = document.createElement("select");
+        binSel.className = "mini-select";
+        binSel.title = "2D contact bin size";
+        const curBinStr = String(t.binsize ?? "auto");
+        let foundPreset = false;
+        for (const opt of HIC_BIN_OPTIONS) {
+          const o = document.createElement("option");
+          o.value = opt.value;
+          o.textContent = opt.label;
+          if (opt.value === curBinStr) {
+            o.selected = true;
+            foundPreset = true;
+          }
+          binSel.appendChild(o);
+        }
+        if (!foundPreset) {
+          const customOpt = document.createElement("option");
+          customOpt.value = curBinStr;
+          customOpt.textContent = formatBinShort(curBinStr);
+          customOpt.selected = true;
+          binSel.insertBefore(customOpt, binSel.lastElementChild);
+        }
+        binSel.addEventListener("change", () => {
+          if (binSel.value === "__custom__") {
+            const val = prompt("Enter 2D bin size in base pairs (integer >= 100):", "5000");
+            const num = parseInt(val, 10);
+            if (num >= 1) {
+              t.binsize = num;
+              markUserEdited();
+              renderTrackList();
+              scheduleFetch(0);
+            } else {
+              binSel.value = String(t.binsize ?? "auto");
+            }
+            return;
+          }
+          t.binsize = binSel.value === "auto" ? "auto" : parseInt(binSel.value, 10);
+          markUserEdited();
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(binSel);
+
+        const fnSel = document.createElement("select");
+        fnSel.className = "mini-select";
+        fnSel.title = "2D bin aggregation function";
+        for (const fn of HIC_FUNC_OPTIONS) {
+          const o = document.createElement("option");
+          o.value = fn;
+          o.textContent = fn;
+          if (fn === (t.func || "auto")) o.selected = true;
+          fnSel.appendChild(o);
+        }
+        fnSel.addEventListener("change", () => {
+          t.func = fnSel.value;
+          markUserEdited();
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(fnSel);
+
+        const oeBtn = document.createElement("button");
+        oeBtn.type = "button";
+        oeBtn.className = "tiny-btn";
+        oeBtn.style.cssText = "width:auto;padding:0 5px;font-size:10px;";
+        oeBtn.textContent = t.norm === "oe" ? "O/E" : "raw";
+        oeBtn.title = "Toggle distance-normalized Observed/Expected (log2 O/E)";
+        oeBtn.addEventListener("click", () => {
+          t.norm = t.norm === "oe" ? "none" : "oe";
+          if (t.norm === "oe" && (!t.colormap || t.colormap === "fall" || t.colormap === "whiteRed")) {
+            t.colormap = "bwr";
+          } else if (t.norm !== "oe" && t.colormap === "bwr") {
+            t.colormap = "fall";
+          }
+          markUserEdited();
+          renderTrackList();
+          scheduleFetch(0);
+        });
+        ctrlRow.appendChild(oeBtn);
+
+        const modeSel = document.createElement("select");
+        modeSel.className = "mini-select";
+        modeSel.title = "Contact display style: triangle heatmap, curved arcs, or both";
+        for (const [val, lbl] of [
+          ["triangle", "\u25b2 Tri"],
+          ["arcs", "\u2312 Arcs"],
+          ["both", "Tri+Arcs"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if (val === (t.displayMode || "triangle")) o.selected = true;
+          modeSel.appendChild(o);
+        }
+        modeSel.addEventListener("change", () => {
+          t.displayMode = modeSel.value;
+          markUserEdited();
+          redrawAll();
+          scheduleAutoSave();
+        });
+        ctrlRow.appendChild(modeSel);
+
+        const oriBtn = document.createElement("button");
+        oriBtn.type = "button";
+        oriBtn.className = "tiny-btn";
+        oriBtn.style.cssText = "width:auto;padding:0 4px;font-size:10px;";
+        oriBtn.textContent = t.orientation === "inverted" ? "\u25bc" : "\u25b2";
+        oriBtn.title = "Flip triangle / arcs upright vs inverted (mirror comparison)";
+        oriBtn.addEventListener("click", () => {
+          t.orientation = t.orientation === "inverted" ? "upright" : "inverted";
+          markUserEdited();
+          renderTrackList();
+          redrawAll();
+        });
+        ctrlRow.appendChild(oriBtn);
+
+        const cnt = document.createElement("span");
+        cnt.className = "mini-badge";
+        cnt.id = `badge_eff_${t.id}`;
+        cnt.textContent = "--";
+        cnt.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, cnt);
+        });
+        ctrlRow.appendChild(cnt);
+      } else if (t.kind === "model_hic") {
+        if (t.editId) {
+          const diffBtn = document.createElement("button");
+          diffBtn.type = "button";
+          diffBtn.className = "tiny-btn";
+          diffBtn.style.cssText = "width:auto;padding:0 5px;font-size:10px;";
+          diffBtn.textContent = t.diffMode ? "\u0394" : "KO";
+          diffBtn.title = "Toggle between Edited Hi-C prediction and signed Delta (Edited - WT)";
+          diffBtn.addEventListener("click", () => {
+            t.diffMode = !t.diffMode;
+            t.colormap = t.diffMode ? "bwr" : "fall";
+            markUserEdited();
+            renderTrackList();
+            scheduleFetch(0);
+          });
+          ctrlRow.appendChild(diffBtn);
+        }
+
+        const modeSel = document.createElement("select");
+        modeSel.className = "mini-select";
+        modeSel.title = "Contact display style: triangle heatmap, curved arcs, or both";
+        for (const [val, lbl] of [
+          ["triangle", "\u25b2 Tri"],
+          ["arcs", "\u2312 Arcs"],
+          ["both", "Tri+Arcs"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if (val === (t.displayMode || "triangle")) o.selected = true;
+          modeSel.appendChild(o);
+        }
+        modeSel.addEventListener("change", () => {
+          t.displayMode = modeSel.value;
+          markUserEdited();
+          redrawAll();
+          scheduleAutoSave();
+        });
+        ctrlRow.appendChild(modeSel);
+
+        const oriBtn = document.createElement("button");
+        oriBtn.type = "button";
+        oriBtn.className = "tiny-btn";
+        oriBtn.style.cssText = "width:auto;padding:0 4px;font-size:10px;";
+        oriBtn.textContent = t.orientation === "inverted" ? "\u25bc" : "\u25b2";
+        oriBtn.title = "Flip triangle / arcs upright vs inverted (mirror comparison)";
+        oriBtn.addEventListener("click", () => {
+          t.orientation = t.orientation === "inverted" ? "upright" : "inverted";
+          markUserEdited();
+          renderTrackList();
+          redrawAll();
+        });
+        ctrlRow.appendChild(oriBtn);
+
+        const mtag = document.createElement("span");
+        mtag.className = t.editId ? "mini-badge ml-pending" : "mini-badge group-badge";
+        mtag.textContent = t.diffMode ? "\u0394 Hi-C" : "AG Hi-C";
+        mtag.title = `${t.modelAlias}:${t.head} — click to configure`;
+        mtag.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, mtag);
+        });
+        ctrlRow.appendChild(mtag);
+
+        const cnt = document.createElement("span");
+        cnt.className = "mini-badge";
+        cnt.id = `badge_eff_${t.id}`;
+        cnt.textContent = "--";
+        cnt.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrackPopover(t.id, cnt);
+        });
+        ctrlRow.appendChild(cnt);
       } else if (t.kind === "interval") {
         const colSel = document.createElement("select");
         colSel.className = "mini-select";
@@ -2602,7 +3808,7 @@
         const startY = e.clientY;
         const startH = t.height;
         const onMove = (ev) => {
-          const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" ? 640 : 420;
+          const maxH = t.kind === "heatmap" || t.kind === "fragments" || t.kind === "model_2d" || t.kind === "hic" || t.kind === "model_hic" ? 640 : 420;
           t.height = Math.max(36, Math.min(maxH, startH + (ev.clientY - startY)));
           row.style.height = `${t.height}px`;
           redrawAll();
@@ -2618,7 +3824,83 @@
       row.appendChild(handle);
 
       attachCanvasInteractions(wrap, t.id);
-      container.appendChild(row);
+      return row;
+    };
+
+    const units = getTopLevelTrackUnits();
+    for (const u of units) {
+      if (u.type === "track") {
+        container.appendChild(buildTrackRowElement(state.tracks[u.startIdx]));
+      } else {
+        const grp = state.trackGroups[u.groupId];
+        const members = state.tracks.slice(u.startIdx, u.endIdx);
+        const block = document.createElement("div");
+        block.className = "track-group-block" + (grp.collapsed ? " collapsed" : "");
+        block.dataset.gid = grp.id;
+        block.style.setProperty("--grp-color", safeColor(grp.color));
+
+        const hdr = document.createElement("div");
+        hdr.className = "track-group-header";
+        hdr.dataset.gid = grp.id;
+        hdr.innerHTML = `
+          <span class="group-grip track-grip" title="Drag entire group to reorder" aria-hidden="true"><svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor"><circle cx="1.2" cy="2" r="1.1"/><circle cx="4.8" cy="2" r="1.1"/><circle cx="1.2" cy="6" r="1.1"/><circle cx="4.8" cy="6" r="1.1"/><circle cx="1.2" cy="10" r="1.1"/><circle cx="4.8" cy="10" r="1.1"/></svg></span>
+          <span class="color-dot group-color-dot" style="background:${safeColor(grp.color)}" title="Click to change group color"></span>
+          <button type="button" class="tiny-btn group-toggle-btn" title="${grp.collapsed ? "Expand group" : "Collapse group"}">${grp.collapsed ? "&#9656;" : "&#9662;"}</button>
+          <span class="track-group-title" title="${escapeHtml(grp.label)} — click to collapse/expand, double-click to edit">${escapeHtml(grp.label)}</span>
+          <span class="track-group-count">${members.length} track${members.length === 1 ? "" : "s"}</span>
+          <button type="button" class="group-scale-pill${grp.sharedScale ? " active" : ""}" title="Sync Y-axis autoscale across all tracks in this group">Sync Y</button>
+          <div class="track-group-actions">
+            <button type="button" class="tiny-btn" data-gact="edit" title="Edit group tracks &amp; settings">&#9998;</button>
+            <button type="button" class="tiny-btn" data-gact="up" title="Move whole group up">&#8593;</button>
+            <button type="button" class="tiny-btn" data-gact="down" title="Move whole group down">&#8595;</button>
+            <button type="button" class="tiny-btn" data-gact="ungroup" title="Ungroup into loose tracks">&#8863;</button>
+            <button type="button" class="tiny-btn close" data-gact="remove" title="Remove group and all its tracks">&times;</button>
+          </div>`;
+
+        hdr.querySelector(".group-grip").addEventListener("mousedown", (e) => beginGroupDrag(e, grp.id, block));
+        hdr.addEventListener("mousedown", (e) => {
+          if (e.target === hdr || e.target.classList.contains("track-group-count")) {
+            beginGroupDrag(e, grp.id, block);
+          }
+        });
+        const gDot = hdr.querySelector(".group-color-dot");
+        gDot.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const inp = document.createElement("input");
+          inp.type = "color";
+          inp.value = safeColor(grp.color);
+          inp.addEventListener("input", () => {
+            grp.color = inp.value;
+            gDot.style.background = grp.color;
+            block.style.setProperty("--grp-color", grp.color);
+            scheduleAutoSave();
+          });
+          inp.click();
+        });
+        hdr.querySelector(".group-toggle-btn").addEventListener("click", () => toggleGroupCollapse(grp.id));
+        hdr.querySelector(".track-group-title").addEventListener("click", () => toggleGroupCollapse(grp.id));
+        hdr.querySelector(".track-group-title").addEventListener("dblclick", (e) => {
+          e.stopPropagation();
+          openGroupModal(grp.id);
+        });
+        hdr.querySelector(".group-scale-pill").addEventListener("click", () => toggleGroupSharedScale(grp.id));
+        hdr.querySelector('[data-gact="edit"]').addEventListener("click", () => openGroupModal(grp.id));
+        hdr.querySelector('[data-gact="up"]').addEventListener("click", () => moveTrackGroup(grp.id, -1));
+        hdr.querySelector('[data-gact="down"]').addEventListener("click", () => moveTrackGroup(grp.id, 1));
+        hdr.querySelector('[data-gact="ungroup"]').addEventListener("click", () => ungroupTrackGroup(grp.id));
+        hdr.querySelector('[data-gact="remove"]').addEventListener("click", () => removeTrackGroup(grp.id));
+        block.appendChild(hdr);
+
+        if (!grp.collapsed) {
+          const body = document.createElement("div");
+          body.className = "track-group-body";
+          for (const mt of members) {
+            body.appendChild(buildTrackRowElement(mt));
+          }
+          block.appendChild(body);
+        }
+        container.appendChild(block);
+      }
     }
 
     updateTrackBadges();
@@ -2746,6 +4028,43 @@
           badge.textContent = fd.bias_free ? "no-bias" : "pred 2D";
           badge.title = `Predicted 2D (${fd.scale}${fd.bias_free ? ", bias-free" : ""}, trained ${fd.model_len_min}\u2013${fd.model_len_max} bp, sum=${R.formatVal(fd.total_signal)})`;
         }
+      } else if (t.kind === "hic") {
+        const hd = state.data.hic[t.id];
+        if (state.hicPending[t.id]) {
+          badge.textContent = "2D\u2026";
+          badge.title = "Querying Misha 2D contact track...";
+        } else if (!hd) {
+          badge.textContent = "...";
+        } else if (hd.error) {
+          badge.textContent = "error";
+          badge.title = hd.error;
+          badge.classList.add("err-badge");
+        } else if (hd.clamped) {
+          badge.textContent = `${formatBinShort(hd.requested_binsize)}\u2192${formatBinShort(hd.effective_binsize)}`;
+          badge.title = `Clamped to ${formatBinShort(hd.effective_binsize)} (${hd.n_bins}\u00d7${hd.n_bins}, ${hd.count} cells)`;
+          badge.classList.add("clamped");
+        } else {
+          badge.textContent = formatBinShort(hd.effective_binsize);
+          badge.title = `2D bin ${formatBinShort(hd.effective_binsize)} (${hd.n_bins}\u00d7${hd.n_bins}, ${hd.func}${hd.norm === "oe" ? ", O/E" : ""}, ${hd.count} cells)`;
+        }
+      } else if (t.kind === "model_hic") {
+        const hd = state.data.hic[t.id];
+        if (state.hicPending[t.id]) {
+          badge.textContent = "ML\u2026";
+          badge.title = "Running AlphaGenome 2D contact map prediction...";
+          badge.classList.add("ml-pending");
+        } else if (!hd) {
+          badge.textContent = "...";
+        } else if (hd.error) {
+          badge.textContent = "error";
+          badge.title = hd.error;
+          badge.classList.add("err-badge");
+        } else {
+          const winLbl = hd.window_span >= 1000000 ? `${(hd.window_span / 1000000).toFixed(1).replace(/\.0$/, "")}Mb` : `${Math.round((hd.window_span || 0) / 1000)}kb`;
+          badge.textContent = `${formatBinShort(hd.effective_binsize)} \u00b7 ${winLbl}`;
+          badge.title = `${hd.is_diff ? "\u0394 Hi-C (Edited - WT)" : "Predicted Hi-C"} @ ${formatBinShort(hd.effective_binsize)} over ${winLbl} window${hd.warning ? "\n" + hd.warning : ""}`;
+          if (hd.is_diff) badge.classList.add("ml-pending");
+        }
       } else if (t.kind === "genes") {
         const gd = state.data.genes;
         if (gd?.error) {
@@ -2783,6 +4102,286 @@
     }
     state.activePopoverTrackId = trackId;
     const pop = el.trackPopover;
+
+    if (t.kind === "hic" || t.kind === "model_hic") {
+      const isModelHic = t.kind === "model_hic";
+      const m = isModelHic ? state.modelMap[t.modelAlias] : null;
+      const hicHeads = m?.hic_heads || [];
+      const curCmap = t.colormap || (t.diffMode || t.norm === "oe" ? "bwr" : "fall");
+      const maxDistChoices = [
+        ["auto", "Auto (fit viewport / window)"],
+        ["50000", "50 kb"],
+        ["100000", "100 kb"],
+        ["250000", "250 kb"],
+        ["500000", "500 kb"],
+        ["1000000", "1 Mb"],
+        ["2000000", "2 Mb"],
+        ["full", "Full viewport span"],
+      ];
+      const curMd = String(t.maxDist || "auto");
+      pop.innerHTML = `
+        <div class="popover-title">
+          <span>${escapeHtml(t.label)}</span>
+          <button class="tiny-btn" id="pop-close">&times;</button>
+        </div>
+        ${
+          isModelHic && hicHeads.length > 0
+            ? `<div class="popover-field" style="margin-bottom:8px;">
+                <label>AlphaGenome Contact Map (${hicHeads.length})</label>
+                <select id="pop-hic-head">
+                  ${hicHeads
+                    .map(
+                      (h) =>
+                        `<option value="${escapeHtml(h.name)}" ${h.name === t.head ? "selected" : ""}>${escapeHtml(h.label)}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>`
+            : ""
+        }
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Display Style</label>
+            <select id="pop-hic-display">
+              <option value="triangle" ${(t.displayMode || "triangle") === "triangle" ? "selected" : ""}>Triangle heatmap</option>
+              <option value="arcs" ${t.displayMode === "arcs" ? "selected" : ""}>Curved arcs (loops)</option>
+              <option value="both" ${t.displayMode === "both" ? "selected" : ""}>Triangle + Arcs overlay</option>
+            </select>
+          </div>
+          <div class="popover-field">
+            <label>Orientation</label>
+            <select id="pop-hic-ori">
+              <option value="upright" ${t.orientation !== "inverted" ? "selected" : ""}>Upright \u25b2</option>
+              <option value="inverted" ${t.orientation === "inverted" ? "selected" : ""}>Inverted \u25bc (mirror)</option>
+            </select>
+          </div>
+        </div>
+        <div id="pop-hic-arc-opts" class="popover-grid ${(t.displayMode || "triangle") === "triangle" ? "hidden" : ""}">
+          <div class="popover-field">
+            <label>Top Arcs (max)</label>
+            <input id="pop-hic-topk" type="number" min="10" max="500" step="10" value="${safeNum(t.arcTopK, 80)}" />
+          </div>
+          <div class="popover-field">
+            <label>Arc Ranking</label>
+            <select id="pop-hic-arcrank">
+              <option value="enriched" ${(t.arcRank || "enriched") === "enriched" ? "selected" : ""}>Distance-enriched (loops)</option>
+              <option value="raw" ${t.arcRank === "raw" ? "selected" : ""}>Raw contact score</option>
+            </select>
+          </div>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Colormap</label>
+            <select id="pop-hic-cmap">
+              <option value="fall" ${curCmap === "fall" ? "selected" : ""}>Fall (Hi-C)</option>
+              <option value="whiteRed" ${curCmap === "whiteRed" ? "selected" : ""}>White–Red</option>
+              <option value="viridis" ${curCmap === "viridis" ? "selected" : ""}>Viridis</option>
+              <option value="inferno" ${curCmap === "inferno" ? "selected" : ""}>Inferno</option>
+              <option value="magma" ${curCmap === "magma" ? "selected" : ""}>Magma</option>
+              <option value="bwr" ${curCmap === "bwr" ? "selected" : ""}>Blue–White–Red (diff)</option>
+              <option value="rdbu" ${curCmap === "rdbu" ? "selected" : ""}>RdBu (diverging)</option>
+            </select>
+          </div>
+          <div class="popover-field">
+            <label>Max Distance</label>
+            <select id="pop-hic-md">
+              ${maxDistChoices
+                .map(([v, l]) => `<option value="${v}" ${curMd === v ? "selected" : ""}>${l}</option>`)
+                .join("")}
+            </select>
+          </div>
+        </div>
+        <div class="popover-grid">
+          <div class="popover-field">
+            <label>Contrast Gain</label>
+            <input id="pop-hic-contrast" type="number" min="0.25" max="4" step="0.25" value="${safeNum(t.contrast, 1.0)}" />
+          </div>
+          <div class="popover-field">
+            <label>Value Transform</label>
+            <select id="pop-hic-xform">
+              <option value="none" ${(t.transform || "none") === "none" ? "selected" : ""}>Linear</option>
+              <option value="log1p" ${t.transform === "log1p" ? "selected" : ""}>log1p (counts)</option>
+            </select>
+          </div>
+        </div>
+        <div class="popover-field" style="margin-bottom:8px;">
+          <label>Color Scale</label>
+          <select id="pop-hic-scale">
+            <option value="p98" ${(t.scaleMode || "p98") === "p98" ? "selected" : ""}>Auto (98th %ile)</option>
+            <option value="p95" ${t.scaleMode === "p95" ? "selected" : ""}>Auto (95th %ile)</option>
+            <option value="minmax" ${t.scaleMode === "minmax" ? "selected" : ""}>Min–Max</option>
+            <option value="fixed" ${t.scaleMode === "fixed" ? "selected" : ""}>Fixed Min/Max</option>
+          </select>
+        </div>
+        <div id="pop-fixed-row" class="popover-grid ${t.scaleMode === "fixed" ? "" : "hidden"}">
+          <div class="popover-field">
+            <label>Min</label>
+            <input id="pop-ymin" type="number" step="any" value="${safeNum(t.yMin, 0)}" />
+          </div>
+          <div class="popover-field">
+            <label>Max</label>
+            <input id="pop-ymax" type="number" step="any" value="${safeNum(t.yMax, 5)}" />
+          </div>
+        </div>
+        <div class="popover-field" style="margin-bottom:8px;">
+          <label>Track Group</label>
+          <select id="pop-group">
+            <option value="" ${!t.groupId ? "selected" : ""}>None (ungrouped)</option>
+            ${Object.values(state.trackGroups || {})
+              .map(
+                (g) =>
+                  `<option value="${escapeHtml(g.id)}" ${t.groupId === g.id ? "selected" : ""}>${escapeHtml(g.label)}</option>`
+              )
+              .join("")}
+            <option value="__new__">+ New group…</option>
+          </select>
+        </div>
+        ${
+          !isModelHic
+            ? `<label class="check-row"><input id="pop-hic-oe" type="checkbox" ${t.norm === "oe" ? "checked" : ""}/> <span>Distance-normalized Observed / Expected (log2 O/E)</span></label>`
+            : `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+                <button id="pop-hic-perturb" class="btn btn-accent btn-sm" style="width:100%" type="button">+ Perturb / Compare \u0394 Hi-C on ${escapeHtml(t.modelAlias)}</button>
+              </div>`
+        }`;
+
+      const rect = anchorEl.getBoundingClientRect();
+      pop.classList.remove("hidden");
+      const popRect = pop.getBoundingClientRect();
+      pop.style.top = `${Math.max(8, Math.min(window.innerHeight - popRect.height - 12, rect.bottom + 6))}px`;
+      pop.style.left = `${Math.min(window.innerWidth - popRect.width - 12, Math.max(8, rect.left))}px`;
+
+      pop.querySelector("#pop-close").addEventListener("click", closeTrackPopover);
+      const headSel = pop.querySelector("#pop-hic-head");
+      if (headSel) {
+        headSel.addEventListener("change", () => {
+          const nextHead = headSel.value;
+          const hm = hicHeads.find((x) => x.name === nextHead);
+          const nice = hm?.label || nextHead;
+          t.head = nextHead;
+          const editRec = t.editId ? (state.meta?.seq_edits || []).find((e) => e.id === t.editId) : null;
+          t.label = t.diffMode
+            ? `\u0394 Hi-C ${t.modelAlias} · ${nice} (${editRec?.name || t.editId} - WT)`
+            : editRec
+            ? `${t.modelAlias} · ${nice} [${editRec.name}]`
+            : `${t.modelAlias} · ${nice}`;
+          markUserEdited();
+          renderTrackList();
+          scheduleFetch(0);
+        });
+      }
+      pop.querySelector("#pop-hic-display").addEventListener("change", (e) => {
+        t.displayMode = e.target.value;
+        pop.querySelector("#pop-hic-arc-opts")?.classList.toggle("hidden", t.displayMode === "triangle");
+        markUserEdited();
+        renderTrackList();
+        redrawAll();
+      });
+      pop.querySelector("#pop-hic-topk").addEventListener("change", (e) => {
+        const v = parseInt(e.target.value, 10);
+        t.arcTopK = Math.max(10, Math.min(500, Number.isFinite(v) ? v : 80));
+        e.target.value = String(t.arcTopK);
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hic-arcrank").addEventListener("change", (e) => {
+        t.arcRank = e.target.value;
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hic-cmap").addEventListener("change", (e) => {
+        t.colormap = e.target.value;
+        markUserEdited();
+        renderTrackList();
+        redrawAll();
+      });
+      pop.querySelector("#pop-hic-ori").addEventListener("change", (e) => {
+        t.orientation = e.target.value;
+        markUserEdited();
+        renderTrackList();
+        redrawAll();
+      });
+      pop.querySelector("#pop-hic-md").addEventListener("change", (e) => {
+        const v = e.target.value;
+        t.maxDist = v === "auto" || v === "full" ? v : parseInt(v, 10);
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+        if (!isModelHic) scheduleFetch(0);
+      });
+      pop.querySelector("#pop-hic-contrast").addEventListener("change", (e) => {
+        const v = parseFloat(e.target.value);
+        t.contrast = Math.max(0.25, Math.min(4, Number.isFinite(v) ? v : 1.0));
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hic-scale").addEventListener("change", (e) => {
+        t.scaleMode = e.target.value;
+        pop.querySelector("#pop-fixed-row").classList.toggle("hidden", t.scaleMode !== "fixed");
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-hic-xform").addEventListener("change", (e) => {
+        t.transform = e.target.value;
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-ymin").addEventListener("change", (e) => {
+        t.yMin = parseFloat(e.target.value);
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-ymax").addEventListener("change", (e) => {
+        t.yMax = parseFloat(e.target.value);
+        markUserEdited();
+        redrawAll();
+        scheduleAutoSave();
+      });
+      pop.querySelector("#pop-group")?.addEventListener("change", (e) => {
+        const v = e.target.value;
+        if (v === "__new__") {
+          const name = prompt("New Track Group name:", t.label || "Hi-C Group");
+          if (!name || !name.trim()) {
+            e.target.value = t.groupId || "";
+            return;
+          }
+          const gid = genId("grp");
+          state.trackGroups[gid] = {
+            id: gid,
+            label: name.trim(),
+            color: safeColor(t.color || nextColor()),
+            collapsed: false,
+            sharedScale: false,
+          };
+          assignTrackToGroup(t.id, gid);
+          closeTrackPopover();
+          return;
+        }
+        assignTrackToGroup(t.id, v || null);
+        closeTrackPopover();
+      });
+      const oeChk = pop.querySelector("#pop-hic-oe");
+      if (oeChk) {
+        oeChk.addEventListener("change", () => {
+          t.norm = oeChk.checked ? "oe" : "none";
+          if (t.norm === "oe" && (t.colormap === "fall" || t.colormap === "whiteRed")) t.colormap = "bwr";
+          else if (t.norm !== "oe" && t.colormap === "bwr") t.colormap = "fall";
+          markUserEdited();
+          renderTrackList();
+          scheduleFetch(0);
+        });
+      }
+      pop.querySelector("#pop-hic-perturb")?.addEventListener("click", () => {
+        closeTrackPopover();
+        openModelModal("perturb", { modelAlias: t.modelAlias, plotHic: true, hicHead: t.head });
+      });
+      return;
+    }
 
     if (t.kind === "fragments") {
       pop.innerHTML = `
@@ -3114,12 +4713,30 @@
           <label>Y-Axis Scale</label>
           <select id="pop-scale">
             <option value="auto" ${t.scaleMode === "auto" ? "selected" : ""}>Auto (track)</option>
+            ${
+              t.groupId && state.trackGroups[t.groupId]
+                ? `<option value="group:${escapeHtml(t.groupId)}" ${t.scaleMode === `group:${t.groupId}` ? "selected" : ""}>Group Sync (${escapeHtml(state.trackGroups[t.groupId].label)})</option>`
+                : ""
+            }
             <option value="group:A" ${t.scaleMode === "group:A" ? "selected" : ""}>Group Autoscale A</option>
             <option value="group:B" ${t.scaleMode === "group:B" ? "selected" : ""}>Group Autoscale B</option>
             <option value="group:C" ${t.scaleMode === "group:C" ? "selected" : ""}>Group Autoscale C</option>
             <option value="fixed" ${t.scaleMode === "fixed" ? "selected" : ""}>Fixed Min/Max</option>
           </select>
         </div>
+      </div>
+      <div class="popover-field" style="margin-bottom:8px;">
+        <label>Track Group</label>
+        <select id="pop-group">
+          <option value="" ${!t.groupId ? "selected" : ""}>None (ungrouped)</option>
+          ${Object.values(state.trackGroups || {})
+            .map(
+              (g) =>
+                `<option value="${escapeHtml(g.id)}" ${t.groupId === g.id ? "selected" : ""}>${escapeHtml(g.label)}</option>`
+            )
+            .join("")}
+          <option value="__new__">+ New group…</option>
+        </select>
       </div>
       <div id="pop-fixed-row" class="popover-grid ${t.scaleMode === "fixed" ? "" : "hidden"}">
         <div class="popover-field">
@@ -3215,6 +4832,32 @@
       renderTrackList();
       redrawAll();
     });
+    const popGrpSel = pop.querySelector("#pop-group");
+    if (popGrpSel) {
+      popGrpSel.addEventListener("change", (e) => {
+        const val = e.target.value;
+        if (val === "__new__") {
+          const name = prompt("New track group name:", t.label || "Group");
+          if (name && name.trim()) {
+            const gid = genId("grp");
+            state.trackGroups[gid] = {
+              id: gid,
+              label: name.trim(),
+              color: nextColor(),
+              collapsed: false,
+              sharedScale: false,
+            };
+            assignTrackToGroup(t.id, gid);
+            closeTrackPopover();
+          } else {
+            popGrpSel.value = t.groupId || "";
+          }
+          return;
+        }
+        assignTrackToGroup(t.id, val || null);
+        closeTrackPopover();
+      });
+    }
     pop.querySelector("#pop-ymin").addEventListener("change", (e) => {
       t.yMin = parseFloat(e.target.value);
       markUserEdited();
@@ -3553,6 +5196,13 @@
       state.hoverX = x;
       state.hoverY = y;
       state.hoverTrackId = trackId;
+      const hoverTr = trackId ? state.tracks.find((tr) => tr.id === trackId) : null;
+      if (hoverTr && (hoverTr.kind === "hic" || hoverTr.kind === "model_hic")) {
+        const hit = R.hitTestHic(state.data.hic[hoverTr.id], hoverTr, x, y, w, rect.height, state.start, state.end);
+        state.hicHoverAnchors = hit ? { bp1: hit.bp1, bp2: hit.bp2 } : null;
+      } else {
+        state.hicHoverAnchors = null;
+      }
       const coord = Math.floor(state.start + (x / w) * (state.end - state.start));
       el.cursorPosReadout.textContent = `${state.chrom}:${R.formatCoord(coord)}`;
       scheduleHoverRedraw();
@@ -3567,6 +5217,7 @@
       state.hoverX = null;
       state.hoverY = null;
       state.hoverTrackId = null;
+      state.hicHoverAnchors = null;
       el.cursorPosReadout.textContent = "--";
       hideTooltip();
       redrawAll();
@@ -3617,6 +5268,34 @@
     const t = state.tracks.find((tr) => tr.id === trackId);
     if (!t) {
       hideTooltip();
+      return;
+    }
+
+    if (t.kind === "hic" || t.kind === "model_hic") {
+      const hd = state.data.hic[t.id];
+      const hit = R.hitTestHic(hd, t, x, y, getCanvasWidth(), canvasH, state.start, state.end);
+      if (!hit) {
+        hideTooltip();
+        return;
+      }
+      const valStr = hit.value === null ? "NaN" : (hit.isDiff && hit.value > 0 ? "+" : "") + R.formatVal(hit.value);
+      const valCol = hit.isDiff ? (hit.value > 0 ? "#f87171" : hit.value < 0 ? "#38bdf8" : "#94a3b8") : "";
+      const valLbl = hit.isDiff
+        ? "\u0394 Contact (KO \u2212 WT)"
+        : hd?.norm === "oe"
+        ? "log2 O/E"
+        : hit.predicted
+        ? "Pred contact"
+        : `Contact (${hd?.func || "val"})`;
+      showTooltip(
+        `<div class="tooltip-title">${escapeHtml(t.label)}</div>
+         <div class="tooltip-kv"><span class="tooltip-k">Anchor 1</span><span>${escapeHtml(state.chrom)}:${R.formatCoord(hit.bin1Start)}-${R.formatCoord(hit.bin1End)}</span></div>
+         <div class="tooltip-kv"><span class="tooltip-k">Anchor 2</span><span>${escapeHtml(state.chrom)}:${R.formatCoord(hit.bin2Start)}-${R.formatCoord(hit.bin2End)}</span></div>
+         <div class="tooltip-kv"><span class="tooltip-k">Distance</span><span>${R.formatBp(hit.dist)}</span></div>
+         <div class="tooltip-kv"><span class="tooltip-k"${valCol ? ` style="color:${valCol};"` : ""}>${escapeHtml(valLbl)}</span><span>${valStr}</span></div>`,
+        clientX,
+        clientY
+      );
       return;
     }
 
@@ -3865,6 +5544,7 @@
         head.className = "tree-folder-head";
         const defaultExpanded = !!filter || (!isLargeDb && (depth < 1 || total <= 8));
         const showAddAll = total <= 8;
+        const showAddGrp = total >= 2 && total <= MAX_GROUP_TRACKS;
         const showAddHm = total >= 2 && total <= MAX_HEATMAP_TRACKS;
         head.innerHTML = `
           <div class="tree-folder-left">
@@ -3873,6 +5553,7 @@
             <span class="tree-folder-count">${total.toLocaleString()}</span>
           </div>
           <div class="tree-folder-actions">
+            ${showAddGrp ? '<button class="tree-folder-add" data-fact="grp" title="Add folder as a draggable group of individual tracks">+ grp</button>' : ""}
             ${showAddHm ? '<button class="tree-folder-add" data-fact="hm" title="Add folder as one compact heatmap row">+ hm</button>' : ""}
             ${showAddAll ? '<button class="tree-folder-add" data-fact="all" title="Add all tracks in folder">+ all</button>' : ""}
           </div>`;
@@ -3893,7 +5574,13 @@
             e.stopPropagation();
             const leaves = collectNodeLeaves(child);
             leaves.sort((a, b) => naturalTrackCompare(a.name, b.name));
-            if (actBtn.dataset.fact === "hm") {
+            if (actBtn.dataset.fact === "grp") {
+              addTrackGroup(
+                leaves.map((lv) => lv.name),
+                { label: folderPath }
+              );
+              setStatus(`Added track group "${folderPath}" (${leaves.length} tracks)`);
+            } else if (actBtn.dataset.fact === "hm") {
               addHeatmapTrack(
                 leaves.map((lv) => lv.name),
                 { label: `${folderPath} (${leaves.length})` }
@@ -3988,10 +5675,42 @@
     }
 
     renderFragStoresSidebar();
+    renderHicTracksSidebar();
     renderPssmSidebar();
     renderVTrackSidebar();
     renderModelsSidebar();
     populateScreenTracks();
+  }
+
+  function renderHicTracksSidebar() {
+    const tracks2d = state.meta?.tracks_2d || [];
+    if (el.countHicTracks) el.countHicTracks.textContent = String(tracks2d.length);
+    if (!el.hicTracksSection || !el.hicTrackList) return;
+    if (tracks2d.length === 0) {
+      el.hicTracksSection.classList.add("hidden");
+      el.hicTrackList.innerHTML = "";
+      return;
+    }
+    const filter = (el.sidebarSearch.value || "").trim().toLowerCase();
+    const visible = filter
+      ? tracks2d.filter(
+          (t) =>
+            t.name.toLowerCase().includes(filter) ||
+            (t.description || "").toLowerCase().includes(filter)
+        )
+      : tracks2d;
+    el.hicTracksSection.classList.remove("hidden");
+    el.hicTrackList.innerHTML = "";
+    const activeHic = new Set(state.tracks.filter((t) => t.kind === "hic").map((t) => t.track));
+    for (const tr of visible) {
+      const row = document.createElement("div");
+      row.className = "tree-leaf" + (activeHic.has(tr.name) ? " active" : "");
+      row.dataset.hicTrack = tr.name;
+      row.title = tr.description ? `${tr.name}\n${tr.description}` : tr.name;
+      row.innerHTML = `<span class="leaf-name">${escapeHtml(tr.name)}</span><span class="type-pill pill-2d">2D</span>`;
+      row.addEventListener("click", () => toggleHicTrack(tr.name));
+      el.hicTrackList.appendChild(row);
+    }
   }
 
   function renderFragStoresSidebar() {
@@ -4266,6 +5985,12 @@
     el.trackTree.querySelectorAll(".tree-leaf").forEach((node) => {
       node.classList.toggle("active", activeTrackNames.has(node.dataset.track));
     });
+    if (el.hicTrackList) {
+      const activeHicNames = new Set(state.tracks.filter((t) => t.kind === "hic").map((t) => t.track));
+      el.hicTrackList.querySelectorAll(".tree-leaf[data-hic-track]").forEach((node) => {
+        node.classList.toggle("active", activeHicNames.has(node.dataset.hicTrack));
+      });
+    }
     const activeIvNames = new Set(state.tracks.filter((t) => t.kind === "interval").map((t) => t.intervalName));
     if (state.tracks.some((t) => t.kind === "genes")) activeIvNames.add("__genes__");
     el.intervalList.querySelectorAll(".iv-item").forEach((node) => {
@@ -4460,7 +6185,7 @@
             </select>`;
           }
         } else if (isAg) {
-          const winChoices = [16384, 131072, 524288];
+          const winChoices = [16384, 131072, 524288, 1048576];
           if (m.seq_len && !winChoices.includes(m.seq_len)) winChoices.push(m.seq_len);
           winChoices.sort((a, b) => a - b);
           extraCtrl = `
@@ -4500,6 +6225,7 @@
           <div class="ml-model-actions">
             <button type="button" class="pssm-mini-btn" data-mact="starter" title="Plot recommended heads">+ Starter</button>
             <button type="button" class="pssm-mini-btn" data-mact="hm" title="Plot recommended heads as a heatmap">+ Heatmap</button>
+            ${m.supports_hic ? '<button type="button" class="pssm-mini-btn" data-mact="hic" title="Plot predicted 2D Hi-C / Micro-C contact map">+ Hi-C</button>' : ""}
             ${m.supports_2d ? '<button type="button" class="pssm-mini-btn" data-mact="vplot2d" title="Plot predicted 2D fragment cut-ends (V-plot)">+ 2D V-plot</button>' : ""}
             <button type="button" class="pssm-mini-btn" data-mact="ko" title="Create an in-silico perturbation for this model">+ Perturb</button>
           </div>`;
@@ -4519,7 +6245,7 @@
             syncModelIndexes();
             const { mutated } = pruneTracksReferencingVtracks(
               removedVtNames,
-              (t) => (t.kind === "model" || t.kind === "model_2d") && t.modelAlias === m.alias
+              (t) => (t.kind === "model" || t.kind === "model_2d" || t.kind === "model_hic") && t.modelAlias === m.alias
             );
             renderModelsSidebar();
             if (mutated) {
@@ -4561,10 +6287,10 @@
               .filter((v) => v.model_alias === m.alias)
               .map((v) => v.name);
             const ok = await patchModelSettings(m.alias, { organism: newOrg });
-            if (ok && prevVts.length > 0) {
+            if (ok) {
               const { mutated } = pruneTracksReferencingVtracks(
                 prevVts,
-                (t) => t.kind === "model" && t.modelAlias === m.alias
+                (t) => (t.kind === "model" || t.kind === "model_hic") && t.modelAlias === m.alias
               );
               if (mutated) {
                 renderTrackList();
@@ -4619,6 +6345,14 @@
             setStatus(`Heatmap error: ${err.message}`);
           }
         });
+        const hicBtn = card.querySelector('[data-mact="hic"]');
+        if (hicBtn) {
+          hicBtn.addEventListener("click", () => {
+            const defHic = m.hic_heads?.[1]?.name || m.hic_heads?.[0]?.name || "contact_maps:mean";
+            addModelHicTrack(m.alias, defHic);
+            setStatus(`Added predicted Hi-C contact map (${defHic}) for ${m.alias}`);
+          });
+        }
         const vp2dBtn = card.querySelector('[data-mact="vplot2d"]');
         if (vp2dBtn) {
           vp2dBtn.addEventListener("click", () => {
@@ -4637,9 +6371,11 @@
           const useCatalogUI = isAg || allHeads.length > 60;
 
           if (useCatalogUI) {
+            const hicHeads = m.supports_hic && Array.isArray(m.hic_heads) ? m.hic_heads : [];
             const modShortLabels = {
               all: "All",
               summary: "Summary",
+              contact_maps: "Hi-C",
               dnase: "DNase",
               atac: "ATAC",
               chip_histone: "Histone",
@@ -4650,8 +6386,9 @@
               splice_sites: "Splice",
               splice_site_usage: "Usage",
             };
-            const modOrder = ["summary", "dnase", "atac", "chip_histone", "chip_tf", "rna_seq", "cage", "procap", "splice_sites", "splice_site_usage"];
+            const modOrder = ["summary", "contact_maps", "dnase", "atac", "chip_histone", "chip_tf", "rna_seq", "cage", "procap", "splice_sites", "splice_site_usage"];
             const counts = {};
+            if (hicHeads.length > 0) counts.contact_maps = hicHeads.length;
             for (const h of allHeads) {
               const g = h.group || "profile";
               counts[g] = (counts[g] || 0) + 1;
@@ -4664,7 +6401,7 @@
             const searchInp = document.createElement("input");
             searchInp.type = "text";
             searchInp.className = "ml-head-search";
-            searchInp.placeholder = `Filter ${allHeads.length.toLocaleString()} tracks (biosample, TF, mark, ID)…`;
+            searchInp.placeholder = `Filter ${(allHeads.length + hicHeads.length).toLocaleString()} tracks (biosample, TF, mark, Hi-C)…`;
             searchInp.spellcheck = false;
             searchInp.value = state.modelHeadFilter[m.alias] || "";
             headsWrap.appendChild(searchInp);
@@ -4691,7 +6428,7 @@
                 const pill = document.createElement("button");
                 pill.type = "button";
                 pill.className = "ml-mod-pill" + (activeMod === key ? " active" : "");
-                const cnt = key === "all" ? allHeads.length : counts[key];
+                const cnt = key === "all" ? allHeads.length + hicHeads.length : counts[key];
                 pill.textContent = `${modShortLabels[key] || key}${key === "all" ? "" : ` ${cnt}`}`;
                 pill.title = `${modShortLabels[key] || key} (${cnt} tracks)`;
                 pill.addEventListener("click", () => {
@@ -4703,14 +6440,25 @@
               }
 
               const matched = [];
-              for (const h of allHeads) {
-                const g = h.group || "profile";
-                if (activeMod !== "all" && g !== activeMod) continue;
-                if (qTokens.length > 0) {
-                  const hay = h.search || `${h.name} ${h.label || ""} ${h.description || ""}`.toLowerCase();
-                  if (!qTokens.every((tok) => hay.includes(tok))) continue;
+              if (activeMod === "contact_maps" || (activeMod === "all" && qTokens.length > 0)) {
+                for (const hh of hicHeads) {
+                  if (qTokens.length > 0) {
+                    const hay = hh.search || `${hh.name} ${hh.label || ""} ${hh.description || ""}`.toLowerCase();
+                    if (!qTokens.every((tok) => hay.includes(tok))) continue;
+                  }
+                  matched.push({ ...hh, group: "contact_maps", _isHic: true });
                 }
-                matched.push(h);
+              }
+              if (activeMod !== "contact_maps") {
+                for (const h of allHeads) {
+                  const g = h.group || "profile";
+                  if (activeMod !== "all" && g !== activeMod) continue;
+                  if (qTokens.length > 0) {
+                    const hay = h.search || `${h.name} ${h.label || ""} ${h.description || ""}`.toLowerCase();
+                    if (!qTokens.every((tok) => hay.includes(tok))) continue;
+                  }
+                  matched.push(h);
+                }
               }
 
               listHost.innerHTML = "";
@@ -4734,15 +6482,27 @@
                 row.className = "ml-head-row" + (h.disabled_reason ? " disabled" : "");
                 row.title = h.disabled_reason || `${h.name} — ${h.description || h.label || ""}`;
                 const displayLbl = h.label || h.name;
-                row.innerHTML = `
-                  <span class="ml-head-name">${escapeHtml(displayLbl)}</span>
-                  ${h.native_resolution === 128 ? '<span class="ml-pill" title="128 bp native resolution">128b</span>' : ""}
-                  ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
-                  ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot track">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this track" style="font-size:9.5px;">KO</button>'}`;
-                const pBtn = row.querySelector('[data-hact="plot"]');
-                if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
-                const kBtn = row.querySelector('[data-hact="ko"]');
-                if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
+                if (h._isHic) {
+                  row.innerHTML = `
+                    <span class="ml-head-name">${escapeHtml(displayLbl)}</span>
+                    <span class="ml-pill" title="2048 bp 2D contact map">2D</span>
+                    <button type="button" class="tiny-btn" data-hact="plot-hic" title="Plot 2D Hi-C contact map">+</button>
+                    <button type="button" class="tiny-btn" data-hact="ko-hic" title="Perturb / Δ Hi-C on this contact map" style="font-size:9.5px;">KO</button>`;
+                  row.querySelector('[data-hact="plot-hic"]').addEventListener("click", () => addModelHicTrack(m.alias, h.name));
+                  row.querySelector('[data-hact="ko-hic"]').addEventListener("click", () =>
+                    openModelModal("perturb", { modelAlias: m.alias, plotHic: true, hicHead: h.name })
+                  );
+                } else {
+                  row.innerHTML = `
+                    <span class="ml-head-name">${escapeHtml(displayLbl)}</span>
+                    ${h.native_resolution === 128 ? '<span class="ml-pill" title="128 bp native resolution">128b</span>' : ""}
+                    ${h.vtrack ? '<span class="ml-pill cuda" title="Registered vtrack: ' + escapeHtml(h.vtrack) + '">vt</span>' : ""}
+                    ${h.disabled_reason ? "" : '<button type="button" class="tiny-btn" data-hact="plot" title="Plot track">+</button><button type="button" class="tiny-btn" data-hact="ko" title="Perturb / KO on this track" style="font-size:9.5px;">KO</button>'}`;
+                  const pBtn = row.querySelector('[data-hact="plot"]');
+                  if (pBtn) pBtn.addEventListener("click", () => addModelTrack(m.alias, h.name));
+                  const kBtn = row.querySelector('[data-hact="ko"]');
+                  if (kBtn) kBtn.addEventListener("click", () => openModelModal("perturb", { modelAlias: m.alias, head: h.name }));
+                }
                 listHost.appendChild(row);
               }
               if (matched.length > showing.length) {
@@ -4846,6 +6606,7 @@
           };
           const head1d = pick1dHead(first1dModel);
           const first2dModel = models.find((mm) => mm.supports_2d);
+          const firstHicModel = models.find((mm) => mm.supports_hic);
           const sitesHtml = ops
             .map((siteOp, idx) => {
               const sCoord = formatEditOpCoord(siteOp);
@@ -4870,6 +6631,7 @@
               <span class="ml-model-alias" title="${escapeHtml(ed.name)}">${escapeHtml(ed.name)}</span>
               <button type="button" class="tiny-btn" data-eact="add-site" style="width:auto;padding:0 4px;font-size:9.5px;" title="Append another motif KO / edit site to ${escapeHtml(ed.name)}">+ Site</button>
               ${first1dModel && head1d ? `<button type="button" class="tiny-btn" data-eact="vplot1d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot WT + Edited + Delta 1D (${escapeHtml(head1d)}) for ${escapeHtml(first1dModel.alias)}">\u03941D</button>` : ""}
+              ${firstHicModel ? `<button type="button" class="tiny-btn" data-eact="hic2d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot WT + inverted Delta Hi-C contact map for ${escapeHtml(firstHicModel.alias)}">\u0394Hi-C</button>` : ""}
               ${first2dModel ? `<button type="button" class="tiny-btn" data-eact="vplot2d" style="width:auto;padding:0 4px;font-size:9.5px;" title="Plot predicted Edited + signed Delta 2D V-plot for ${escapeHtml(first2dModel.alias)}">\u03942D</button>` : ""}
               <button type="button" class="tiny-btn close" data-eact="del" title="Delete edit & its tracks">&times;</button>
             </div>
@@ -4974,6 +6736,37 @@
               }
             });
           }
+          const eHicBtn = card.querySelector('[data-eact="hic2d"]');
+          if (eHicBtn && firstHicModel) {
+            eHicBtn.addEventListener("click", () => {
+              const aliasHic = firstHicModel.alias;
+              const existingHic = state.tracks.find((t) => t.kind === "model_hic" && t.modelAlias === aliasHic && !t.editId);
+              const targetHead = existingHic?.head || firstHicModel.hic_heads?.[1]?.name || firstHicModel.hic_heads?.[0]?.name || "contact_maps:mean";
+              const hasDiff = state.tracks.some(
+                (t) => t.kind === "model_hic" && t.modelAlias === aliasHic && t.head === targetHead && t.editId === ed.id && !!t.diffMode
+              );
+              let added = 0;
+              if (!existingHic) {
+                addModelHicTrack(aliasHic, targetHead, { orientation: "upright", deferFetch: true });
+                added += 1;
+              }
+              if (!hasDiff) {
+                addModelHicTrack(aliasHic, targetHead, {
+                  editId: ed.id,
+                  diffMode: true,
+                  orientation: "inverted",
+                  deferFetch: true,
+                });
+                added += 1;
+              }
+              if (added > 0) {
+                scheduleFetch(0);
+                setStatus(`Added WT + inverted \u0394 Hi-C (${targetHead}) for ${aliasHic} [${ed.name}]`);
+              } else {
+                setStatus(`WT + \u0394 Hi-C (${targetHead}) already plotted for ${aliasHic} [${ed.name}]`);
+              }
+            });
+          }
           const e2dBtn = card.querySelector('[data-eact="vplot2d"]');
           if (e2dBtn && first2dModel) {
             e2dBtn.addEventListener("click", () => {
@@ -5068,7 +6861,7 @@
               syncModelIndexes();
               const { mutated } = pruneTracksReferencingVtracks(
                 removedVtNames,
-                (t) => (t.kind === "model" || t.kind === "model_2d") && t.editId === ed.id
+                (t) => (t.kind === "model" || t.kind === "model_2d" || t.kind === "model_hic") && t.editId === ed.id
               );
               renderModelsSidebar();
               markUserEdited();
@@ -5141,6 +6934,8 @@
     if (deltaChk) deltaChk.checked = true;
     const p2dChk = document.getElementById("ed-plot-2d");
     if (p2dChk) p2dChk.checked = false;
+    const pHicChk = document.getElementById("ed-plot-hic");
+    if (pHicChk) pHicChk.checked = false;
     document.getElementById("ed-error")?.classList.add("hidden");
     syncEditOpFields();
     syncEditTargetSetUI(false);
@@ -5214,6 +7009,8 @@
       hSel.innerHTML = `<option value="">--</option>`;
       const p2dWrap = document.getElementById("ed-plot-2d-wrap");
       if (p2dWrap) p2dWrap.classList.add("hidden");
+      const pHicWrap = document.getElementById("ed-plot-hic-wrap");
+      if (pHicWrap) pHicWrap.classList.add("hidden");
       return;
     }
     for (const m of models) {
@@ -5268,6 +7065,23 @@
       renderOpts(wantHead);
       const p2dWrap = document.getElementById("ed-plot-2d-wrap");
       if (p2dWrap) p2dWrap.classList.toggle("hidden", !cur?.supports_2d);
+      const pHicWrap = document.getElementById("ed-plot-hic-wrap");
+      const pHicSel = document.getElementById("ed-hic-head");
+      if (pHicWrap && pHicSel) {
+        const hasHic = !!(cur?.supports_hic && Array.isArray(cur?.hic_heads) && cur.hic_heads.length > 0);
+        pHicWrap.classList.toggle("hidden", !hasHic);
+        if (hasHic) {
+          const prevVal = pHicSel.value;
+          pHicSel.innerHTML = cur.hic_heads
+            .map((hh) => `<option value="${escapeHtml(hh.name)}">${escapeHtml(hh.label)}</option>`)
+            .join("");
+          const defVal =
+            cur.hic_heads.some((hh) => hh.name === prevVal)
+              ? prevVal
+              : cur.hic_heads[1]?.name || cur.hic_heads[0]?.name || "";
+          if (defVal) pHicSel.value = defVal;
+        }
+      }
     };
     mSel.onchange = () => {
       const f = document.getElementById("ed-head-filter");
@@ -5481,6 +7295,15 @@
     if (p2dChk) {
       if (preset.plot2d !== undefined) p2dChk.checked = !!preset.plot2d;
       else if (preset.targetEditId) p2dChk.checked = false;
+    }
+    const pHicChk = document.getElementById("ed-plot-hic");
+    if (pHicChk) {
+      if (preset.plotHic !== undefined) pHicChk.checked = !!preset.plotHic;
+      else if (preset.targetEditId) pHicChk.checked = false;
+    }
+    const pHicSel = document.getElementById("ed-hic-head");
+    if (pHicSel && preset.hicHead && [...pHicSel.options].some((o) => o.value === preset.hicHead)) {
+      pHicSel.value = preset.hicHead;
     }
   }
 
@@ -5873,11 +7696,13 @@
     document.getElementById("vt-error").classList.add("hidden");
     document.getElementById("pssm-error").classList.add("hidden");
     document.getElementById("hm-error").classList.add("hidden");
+    document.getElementById("grp-error")?.classList.add("hidden");
     switchModalTab(tab);
     el.exprModal.classList.remove("hidden");
     if (tab === "vtrack") setVtMode("signal");
     if (tab === "pssm") setTimeout(updatePssmLogoPreview, 20);
     if (tab === "heatmap") renderHeatmapPicker();
+    if (tab === "group") renderGroupPicker();
   }
 
   /* Multi-Track Heatmap Modal Builder */
@@ -6038,12 +7863,135 @@
     openModal("heatmap");
   }
 
+  function renderGroupPicker() {
+    const filterVal = document.getElementById("grp-filter")?.value || "";
+    const allNames = getHeatmapCandidateNames();
+    const matched = matchHeatmapFilter(allNames, filterVal);
+    const selSourceSet = new Set(state.grpSelectedTracks.map((x) => x.source).filter(Boolean));
+
+    const mcEl = document.getElementById("grp-match-count");
+    if (mcEl) mcEl.textContent = `${matched.length.toLocaleString()} matching`;
+    const scEl = document.getElementById("grp-selected-count");
+    if (scEl) scEl.textContent = String(state.grpSelectedTracks.length);
+
+    const availEl = document.getElementById("grp-avail-list");
+    availEl.innerHTML = "";
+    const fragA = document.createDocumentFragment();
+    let shown = 0;
+    for (let i = 0; i < matched.length && shown < 200; i++) {
+      const name = matched[i];
+      if (selSourceSet.has(name)) continue;
+      const row = document.createElement("div");
+      row.className = "hm-row-item";
+      row.title = name;
+      row.innerHTML = `<span class="leaf-name">${escapeHtml(name)}</span><span style="color:var(--accent);">+</span>`;
+      row.addEventListener("click", () => {
+        if (state.grpSelectedTracks.length >= MAX_GROUP_TRACKS) return;
+        state.grpSelectedTracks.push({ source: name, label: name, trackId: null });
+        renderGroupPicker();
+      });
+      fragA.appendChild(row);
+      shown++;
+    }
+    if (shown === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:8px;color:var(--text-dim);font-size:11px;";
+      empty.textContent = matched.length ? "All matching tracks are selected" : "No matching tracks";
+      fragA.appendChild(empty);
+    }
+    availEl.appendChild(fragA);
+
+    const selEl = document.getElementById("grp-selected-list");
+    selEl.innerHTML = "";
+    const fragS = document.createDocumentFragment();
+    state.grpSelectedTracks.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "hm-row-item selected";
+      row.title = item.label || item.source || "";
+      row.innerHTML = `
+        <span class="leaf-name">${idx + 1}. ${escapeHtml(item.label || item.source || "")}</span>
+        <span style="display:flex;gap:2px;flex-shrink:0;">
+          <button type="button" class="tiny-btn" data-gup="${idx}" title="Move up">&#8593;</button>
+          <button type="button" class="tiny-btn" data-gdn="${idx}" title="Move down">&#8595;</button>
+          <button type="button" class="tiny-btn close" data-grm="${idx}" title="Remove">&times;</button>
+        </span>`;
+      row.querySelector("[data-gup]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (idx > 0) {
+          [state.grpSelectedTracks[idx - 1], state.grpSelectedTracks[idx]] = [
+            state.grpSelectedTracks[idx],
+            state.grpSelectedTracks[idx - 1],
+          ];
+          renderGroupPicker();
+        }
+      });
+      row.querySelector("[data-gdn]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (idx < state.grpSelectedTracks.length - 1) {
+          [state.grpSelectedTracks[idx + 1], state.grpSelectedTracks[idx]] = [
+            state.grpSelectedTracks[idx],
+            state.grpSelectedTracks[idx + 1],
+          ];
+          renderGroupPicker();
+        }
+      });
+      row.querySelector("[data-grm]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.grpSelectedTracks.splice(idx, 1);
+        renderGroupPicker();
+      });
+      fragS.appendChild(row);
+    });
+    if (state.grpSelectedTracks.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:8px;color:var(--text-dim);font-size:11px;";
+      empty.textContent = "Click tracks on the left or use 'Add matched' above.";
+      fragS.appendChild(empty);
+    }
+    selEl.appendChild(fragS);
+  }
+
+  function openGroupModal(editGroupId = null) {
+    state.grpEditId = editGroupId;
+    const grp = editGroupId ? state.trackGroups[editGroupId] : null;
+    if (grp) {
+      const members = state.tracks.filter((t) => t.groupId === grp.id);
+      state.grpSelectedTracks = members.map((t) => ({
+        trackId: t.id,
+        source: t.kind === "track" ? t.track : t.kind === "model" ? t.vtrackName : t.kind === "expr" ? t.expr : null,
+        label: t.label || t.track || t.expr || t.id,
+      }));
+      document.getElementById("grp-label").value = grp.label || "";
+      document.getElementById("grp-color").value = safeColor(grp.color);
+      document.getElementById("grp-shared-scale").checked = !!grp.sharedScale;
+      document.getElementById("grp-style").value = "auto";
+      document.getElementById("grp-binsize").value = "auto";
+      document.getElementById("grp-height").value = "80";
+      document.getElementById("btn-save-grp").textContent = "Update Track Group";
+    } else {
+      state.grpSelectedTracks = [];
+      document.getElementById("grp-label").value = "";
+      document.getElementById("grp-color").value = PALETTE[state.colorIdx % PALETTE.length];
+      document.getElementById("grp-shared-scale").checked = false;
+      document.getElementById("grp-style").value = "auto";
+      document.getElementById("grp-binsize").value = "auto";
+      document.getElementById("grp-height").value = "80";
+      document.getElementById("btn-save-grp").textContent = "Add Track Group";
+    }
+    document.getElementById("grp-filter").value = "";
+    openModal("group");
+  }
+
   function closeModal() {
     el.exprModal.classList.add("hidden");
     state.hmEditTrackId = null;
     state.hmSelectedTracks = [];
+    state.grpEditId = null;
+    state.grpSelectedTracks = [];
     const saveHmBtn = document.getElementById("btn-save-hm");
     if (saveHmBtn) saveHmBtn.textContent = "Add Heatmap Track";
+    const saveGrpBtn = document.getElementById("btn-save-grp");
+    if (saveGrpBtn) saveGrpBtn.textContent = "Add Track Group";
   }
 
   function switchModalTab(tab) {
@@ -6129,7 +8077,16 @@
     if (state.end - state.start <= 400) {
       rows.push({ label: "Reference DNA", h: 28, canvas: el.canvasSequence });
     }
+    let lastExportGid = null;
     for (const t of state.tracks) {
+      if (isTrackInCollapsedGroup(t)) continue;
+      if (t.groupId && state.trackGroups[t.groupId] && t.groupId !== lastExportGid) {
+        const g = state.trackGroups[t.groupId];
+        rows.push({ label: `\u25be ${g.label}`, color: g.color, h: 22, canvas: null, isGroupBanner: true });
+        lastExportGid = t.groupId;
+      } else if (!t.groupId) {
+        lastExportGid = null;
+      }
       const c = document.getElementById(`canvas_${t.id}`);
       if (c) rows.push({ label: t.label, color: t.color, h: t.height, canvas: c });
     }
@@ -6148,7 +8105,7 @@
     ctx.textBaseline = "middle";
     for (const r of rows) {
       ctx.fillStyle = pal.bgHeader;
-      ctx.fillRect(0, y, gutterW, r.h);
+      ctx.fillRect(0, y, r.isGroupBanner ? totalW : gutterW, r.h);
       if (r.color) {
         ctx.fillStyle = r.color;
         ctx.fillRect(8, y + r.h / 2 - 5, 8, 10);
@@ -6194,6 +8151,7 @@
       db_path: state.meta?.db_path || "",
       locus: { chrom: state.chrom, start: state.start, end: state.end },
       tracks: state.tracks.map((t) => ({ ...t })),
+      trackGroups: Object.values(state.trackGroups || {}).map((g) => ({ ...g })),
       vtracks: (state.meta?.vtracks || []).map((v) => ({ ...v })),
       seqEdits: (state.meta?.seq_edits || []).map((e) => ({ ...e })),
       modelVtracks: collectActiveModelVtracks(),
@@ -6391,7 +8349,22 @@
     }
     syncModelIndexes();
 
-    // 3. Restore tracks that are valid in the current DB
+    // 3. Restore track groups + tracks that are valid in the current DB
+    const restoredGroups = {};
+    const groupIdRemap = {};
+    for (const rawG of sess.trackGroups || []) {
+      if (!rawG || !rawG.id) continue;
+      const newGid = genId("grp");
+      groupIdRemap[String(rawG.id)] = newGid;
+      restoredGroups[newGid] = {
+        id: newGid,
+        label: String(rawG.label || "Group").slice(0, 120),
+        color: safeColor(rawG.color || nextColor()),
+        collapsed: !!rawG.collapsed,
+        sharedScale: !!rawG.sharedScale,
+      };
+    }
+
     const ivSet = new Set(state.meta?.intervals || []);
     const vtSet = new Set([
       ...(state.meta?.vtracks || []).map((v) => v.name),
@@ -6522,6 +8495,43 @@
         copy.editId = copy.editId || null;
         copy.diffMode = !!copy.diffMode && !!copy.editId;
         copy.label = copy.label || `${copy.modelAlias} (pred 2D)`;
+      } else if (copy.kind === "hic") {
+        if (!state.track2dMap[copy.track] && !state.trackMap[copy.track]) {
+          droppedCount += 1;
+          warnings.push(`Missing 2D track "${copy.track}"`);
+          continue;
+        }
+        copy.label = copy.label || copy.track;
+        copy.binsize = copy.binsize ?? "auto";
+        copy.func = copy.func || "auto";
+        copy.norm = copy.norm === "oe" ? "oe" : "none";
+        copy.colormap = copy.colormap || (copy.norm === "oe" ? "bwr" : "fall");
+        copy.displayMode = ["triangle", "arcs", "both"].includes(copy.displayMode) ? copy.displayMode : "triangle";
+        copy.arcTopK = Math.max(10, Math.min(500, Math.trunc(safeNum(copy.arcTopK, 80))));
+        copy.arcRank = copy.arcRank === "raw" ? "raw" : "enriched";
+        copy.orientation = copy.orientation === "inverted" ? "inverted" : "upright";
+        copy.maxDist = copy.maxDist ?? "auto";
+        copy.transform = copy.transform === "log1p" ? "log1p" : "none";
+        copy.scaleMode = copy.scaleMode || "p98";
+        copy.contrast = Math.max(0.25, Math.min(4, safeNum(copy.contrast, 1.0)));
+      } else if (copy.kind === "model_hic") {
+        if (copy.editId && editIdRemap[copy.editId]) {
+          copy.editId = editIdRemap[copy.editId];
+        }
+        copy.modelAlias = String(copy.modelAlias || "");
+        copy.head = String(copy.head || "contact_maps:mean");
+        copy.editId = copy.editId || null;
+        copy.diffMode = !!copy.diffMode && !!copy.editId;
+        copy.label = copy.label || `${copy.modelAlias} · ${copy.head}`;
+        copy.colormap = copy.colormap || (copy.diffMode ? "bwr" : "fall");
+        copy.displayMode = ["triangle", "arcs", "both"].includes(copy.displayMode) ? copy.displayMode : "triangle";
+        copy.arcTopK = Math.max(10, Math.min(500, Math.trunc(safeNum(copy.arcTopK, 80))));
+        copy.arcRank = copy.arcRank === "raw" ? "raw" : "enriched";
+        copy.orientation = copy.orientation === "inverted" ? "inverted" : "upright";
+        copy.maxDist = copy.maxDist ?? "auto";
+        copy.transform = copy.transform === "log1p" ? "log1p" : "none";
+        copy.scaleMode = copy.scaleMode || "p98";
+        copy.contrast = Math.max(0.25, Math.min(4, safeNum(copy.contrast, 1.0)));
       } else if (copy.kind === "interval") {
         if (!ivSet.has(copy.intervalName)) {
           droppedCount += 1;
@@ -6562,14 +8572,24 @@
       }
       // Coerce untrusted session fields cleanly
       copy.color = safeColor(copy.color || nextColor());
-      const maxH = copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" ? 640 : 420;
-      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" ? 156 : 80)));
+      const maxH = copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" || copy.kind === "hic" || copy.kind === "model_hic" ? 640 : 420;
+      copy.height = Math.max(36, Math.min(maxH, safeNum(copy.height, copy.kind === "hic" || copy.kind === "model_hic" ? 170 : copy.kind === "heatmap" || copy.kind === "fragments" || copy.kind === "model_2d" ? 156 : 80)));
       if (copy.yMin !== undefined) copy.yMin = safeNum(copy.yMin, 0);
       if (copy.yMax !== undefined) copy.yMax = safeNum(copy.yMax, 10);
       if (copy.sshift !== undefined) copy.sshift = Math.trunc(safeNum(copy.sshift, 0));
       if (copy.eshift !== undefined) copy.eshift = Math.trunc(safeNum(copy.eshift, 0));
       if (copy.prior !== undefined) copy.prior = safeNum(copy.prior, 0.01);
       if (copy.relThresh !== undefined) copy.relThresh = Math.max(0, Math.min(1, safeNum(copy.relThresh, 0.85)));
+      if (copy.groupId && groupIdRemap[String(copy.groupId)]) {
+        const oldGid = String(copy.groupId);
+        const newGid = groupIdRemap[oldGid];
+        copy.groupId = newGid;
+        if (copy.scaleMode === `group:${oldGid}`) {
+          copy.scaleMode = `group:${newGid}`;
+        }
+      } else if (copy.groupId) {
+        delete copy.groupId;
+      }
       restored.push(copy);
     }
 
@@ -6587,8 +8607,11 @@
     }
 
     state.tracks = restored;
+    state.trackGroups = restoredGroups;
+    normalizeTrackGroupContiguity();
     state.data.signals = {};
     state.data.fragments = {};
+    state.data.hic = {};
     state.data.pssmHits = {};
     state.hitBoxes = {};
 
@@ -6620,6 +8643,7 @@
   function loadDefaultStarterTracks() {
     const meta = state.meta;
     state.tracks = [];
+    state.trackGroups = {};
     if (meta.has_genes) {
       state.tracks.push({
         id: genId("genes"),
@@ -6729,19 +8753,27 @@
         clearTimeout(state.model2dFetchTimer);
         state.model2dFetchTimer = null;
       }
+      if (state.hicFetchTimer) {
+        clearTimeout(state.hicFetchTimer);
+        state.hicFetchTimer = null;
+      }
       if (state.abortCtrl) state.abortCtrl.abort();
       if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
       if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
+      if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
       closeTrackPopover();
       state.suppressAutoSaveUntilEdit = false;
       state.data.signals = {};
       state.data.fragments = {};
+      state.data.hic = {};
       state.data.pssmHits = {};
       state.data.genes = null;
       state.data.intervals = {};
       state.hitBoxes = {};
       state.modelPending = {};
       state.model2dPending = {};
+      state.hicPending = {};
+      state.hicHoverAnchors = null;
       loadDefaultStarterTracks();
       renderSidebar();
       renderTrackList();
@@ -7237,6 +9269,27 @@
         );
       }
     }
+    const activeHicTracks = state.tracks.filter((t) => t.kind === "hic");
+    if (activeHicTracks.length > 0) {
+      lines.push("", "# 2D Misha Hi-C contact tracks");
+      lines.push(`vp_2d = pm.gintervals_2d(${JSON.stringify(state.chrom)}, ${state.start}, ${state.end}, ${JSON.stringify(state.chrom)}, ${state.start}, ${state.end})`);
+      for (const ht of activeHicTracks) {
+        const hd = state.data.hic[ht.id];
+        const eb = hd?.effective_binsize || (Number(ht.binsize) || 10000);
+        const col = sanitizeIdent(ht.track.split(".").pop() || "hic");
+        lines.push(`hic_${col} = pm.gextract(${JSON.stringify(ht.track)}, intervals=vp_2d, iterator=[${eb}, ${eb}])`);
+      }
+    }
+    const activeModelHicTracks = state.tracks.filter((t) => t.kind === "model_hic");
+    if (activeModelHicTracks.length > 0) {
+      lines.push("", "# AlphaGenome predicted 2D Hi-C contact maps (2048 bp bins)");
+      for (const mt of activeModelHicTracks) {
+        const safeAlias = sanitizeIdent(mt.modelAlias);
+        lines.push(
+          `# hic_${safeAlias} = runner_${safeAlias}.predict_contact_maps(x_ohe, [${JSON.stringify(mt.head)}], rc_average=${state.modelMap[mt.modelAlias]?.rc_average ? "True" : "False"})`
+        );
+      }
+    }
     return lines.join("\n") + "\n";
   }
 
@@ -7438,6 +9491,7 @@
     });
     document.getElementById("act-add-vtrack").addEventListener("click", () => openModal("vtrack"));
     document.getElementById("act-add-heatmap").addEventListener("click", () => openHeatmapModal(null));
+    document.getElementById("act-add-group")?.addEventListener("click", () => openGroupModal(null));
     document.getElementById("act-add-edit").addEventListener("click", () => openModelModal("perturb"));
 
     // Shortcuts dialog
@@ -7679,7 +9733,7 @@
         const { mutated } = pruneTracksReferencingVtracks(
           removedVtNames,
           (t) =>
-            ((t.kind === "model" || t.kind === "model_2d") && !!t.editId && deletedIds.has(t.editId)) ||
+            ((t.kind === "model" || t.kind === "model_2d" || t.kind === "model_hic") && !!t.editId && deletedIds.has(t.editId)) ||
             (t.kind === "model" && !!t.vtrackName && !state.modelVtrackSet.has(t.vtrackName))
         );
         renderModelsSidebar();
@@ -8122,6 +10176,8 @@
         const plotPair = document.getElementById("ed-plot-pair").checked;
         const plotDelta = document.getElementById("ed-plot-delta").checked;
         const plot2d = !!document.getElementById("ed-plot-2d")?.checked && !!state.modelMap[targetModel]?.supports_2d;
+        const plotHic = !!document.getElementById("ed-plot-hic")?.checked && !!state.modelMap[targetModel]?.supports_hic;
+        const targetHicHead = document.getElementById("ed-hic-head")?.value || state.modelMap[targetModel]?.hic_heads?.[0]?.name || "contact_maps:mean";
 
         let tracksChanged = false;
         let vtrackError = null;
@@ -8226,6 +10282,27 @@
             tracksChanged = true;
           }
         }
+        if (plotHic && targetModel) {
+          const hasWtHic = state.tracks.some(
+            (t) => t.kind === "model_hic" && t.modelAlias === targetModel && t.head === targetHicHead && !t.editId
+          );
+          const hasDiffHic = state.tracks.some(
+            (t) => t.kind === "model_hic" && t.modelAlias === targetModel && t.head === targetHicHead && t.editId === ed.id && !!t.diffMode
+          );
+          if (!hasWtHic) {
+            addModelHicTrack(targetModel, targetHicHead, { orientation: "upright", deferFetch: true });
+            tracksChanged = true;
+          }
+          if (!hasDiffHic) {
+            addModelHicTrack(targetModel, targetHicHead, {
+              editId: ed.id,
+              diffMode: true,
+              orientation: "inverted",
+              deferFetch: true,
+            });
+            tracksChanged = true;
+          }
+        }
         if (tracksChanged) {
           renderTrackList();
         }
@@ -8253,6 +10330,7 @@
       }
     });
 
+    el.btnNewGroupSidebar?.addEventListener("click", () => openGroupModal(null));
     el.btnNewHeatmapSidebar.addEventListener("click", () => openHeatmapModal(null));
     el.btnNewVtrackSidebar.addEventListener("click", () => openModal("vtrack"));
     el.btnNewPssmSidebar.addEventListener("click", () => openModal("pssm"));
@@ -8261,6 +10339,7 @@
     document.getElementById("btn-cancel-vt").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-pssm").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-hm").addEventListener("click", closeModal);
+    document.getElementById("btn-cancel-grp")?.addEventListener("click", closeModal);
     el.exprModal.addEventListener("click", (e) => {
       if (e.target === el.exprModal) closeModal();
     });
@@ -8272,7 +10351,71 @@
         }
         if (b.dataset.mtab === "pssm") setTimeout(updatePssmLogoPreview, 20);
         if (b.dataset.mtab === "heatmap") renderHeatmapPicker();
+        if (b.dataset.mtab === "group") renderGroupPicker();
       });
+    });
+
+    // Track Group modal events
+    let grpFilterTimer = null;
+    document.getElementById("grp-filter")?.addEventListener("input", () => {
+      if (grpFilterTimer) clearTimeout(grpFilterTimer);
+      grpFilterTimer = setTimeout(renderGroupPicker, 120);
+    });
+    document.getElementById("btn-grp-add-matched")?.addEventListener("click", () => {
+      const q = document.getElementById("grp-filter").value || "";
+      const matched = matchHeatmapFilter(getHeatmapCandidateNames(), q).sort(naturalTrackCompare);
+      const selSet = new Set(state.grpSelectedTracks.map((x) => x.source).filter(Boolean));
+      for (const n of matched) {
+        if (state.grpSelectedTracks.length >= MAX_GROUP_TRACKS) break;
+        if (!selSet.has(n)) {
+          selSet.add(n);
+          state.grpSelectedTracks.push({ source: n, label: n, trackId: null });
+        }
+      }
+      renderGroupPicker();
+    });
+    document.getElementById("btn-grp-clear")?.addEventListener("click", () => {
+      state.grpSelectedTracks = [];
+      renderGroupPicker();
+    });
+    document.getElementById("btn-save-grp")?.addEventListener("click", () => {
+      const errEl = document.getElementById("grp-error");
+      errEl.classList.add("hidden");
+      if (state.grpSelectedTracks.length === 0) {
+        errEl.textContent = "Select at least one track for the group.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const label =
+        document.getElementById("grp-label").value.trim() ||
+        `Group (${state.grpSelectedTracks.length} tracks)`;
+      const color = document.getElementById("grp-color").value || nextColor();
+      const style = document.getElementById("grp-style").value || "auto";
+      const bsVal = document.getElementById("grp-binsize").value;
+      const binsize = bsVal === "auto" ? "auto" : parseInt(bsVal, 10);
+      const height = parseInt(document.getElementById("grp-height").value, 10) || 80;
+      const sharedScale = !!document.getElementById("grp-shared-scale").checked;
+
+      if (state.grpEditId && state.trackGroups[state.grpEditId]) {
+        updateTrackGroup(state.grpEditId, {
+          label,
+          color,
+          sharedScale,
+          style,
+          binsize,
+          height,
+          selectedItems: [...state.grpSelectedTracks],
+        });
+        setStatus(`Updated track group "${label}" (${state.grpSelectedTracks.length} tracks)`);
+      } else {
+        addTrackGroup(
+          state.grpSelectedTracks.map((x) => x.source).filter(Boolean),
+          { label, color, style, binsize, height, sharedScale }
+        );
+        setStatus(`Added track group "${label}" (${state.grpSelectedTracks.length} tracks)`);
+      }
+      state.grpEditId = null;
+      closeModal();
     });
 
     // Heatmap modal events
@@ -9063,6 +11206,7 @@
     const hadCytoband = !!state.meta?.has_cytoband;
     state.meta = meta;
     state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
+    state.track2dMap = Object.fromEntries((meta.tracks_2d || []).map((t) => [t.name, t]));
     state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
     state.fullTrackTree = null;
     syncModelIndexes();
@@ -9088,6 +11232,11 @@
     let mutated = false;
     state.tracks = state.tracks.filter((t) => {
       if (t.kind === "track" && !isValidTrackName(t.track)) {
+        removedIds.push(t.id);
+        mutated = true;
+        return false;
+      }
+      if (t.kind === "hic" && !state.track2dMap[t.track] && !state.trackMap[t.track]) {
         removedIds.push(t.id);
         mutated = true;
         return false;
@@ -9131,9 +11280,11 @@
       if (state.activePopoverTrackId === tid) closeTrackPopover();
       delete state.data.signals[tid];
       delete state.data.fragments[tid];
+      if (state.data.hic) delete state.data.hic[tid];
       delete state.data.pssmHits[tid];
       delete state.modelPending[tid];
       delete state.model2dPending[tid];
+      if (state.hicPending) delete state.hicPending[tid];
       delete state.hitBoxes[tid];
     }
     const activeTrackIds = new Set(state.tracks.map((t) => t.id));
@@ -9207,9 +11358,14 @@
       clearTimeout(state.model2dFetchTimer);
       state.model2dFetchTimer = null;
     }
+    if (state.hicFetchTimer) {
+      clearTimeout(state.hicFetchTimer);
+      state.hicFetchTimer = null;
+    }
     if (state.abortCtrl) state.abortCtrl.abort();
     if (state.modelAbortCtrl) state.modelAbortCtrl.abort();
     if (state.model2dAbortCtrl) state.model2dAbortCtrl.abort();
+    if (state.hicAbortCtrl) state.hicAbortCtrl.abort();
     closeTrackPopover();
     closeModelModal();
     closeModal();
@@ -9220,24 +11376,30 @@
     state.meta = meta;
     state.chromSizes = Object.fromEntries((meta.chromosomes || []).map((c) => [c.chrom, c.size]));
     state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
+    state.track2dMap = Object.fromEntries((meta.tracks_2d || []).map((t) => [t.name, t]));
     state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
     state.fullTrackTree = null;
     el.sidebarSearch.value = "";
     state.modelExpanded = {};
     state.hmEditTrackId = null;
     state.hmSelectedTracks = [];
+    state.grpEditId = null;
+    state.grpSelectedTracks = [];
     state.hoverX = null;
     state.hoverY = null;
     state.hoverTrackId = null;
+    state.hicHoverAnchors = null;
     state.selection = null;
     syncModelIndexes();
 
     state.tracks = [];
+    state.trackGroups = {};
     state.data = {
       cytobands: null,
       sequence: null,
       signals: {},
       fragments: {},
+      hic: {},
       pssmHits: {},
       genes: null,
       intervals: {},
@@ -9245,6 +11407,7 @@
     state.hitBoxes = {};
     state.modelPending = {};
     state.model2dPending = {};
+    state.hicPending = {};
     setPeakQueue([], "No regions loaded");
     const peakErr = document.getElementById("peak-error");
     if (peakErr) {
@@ -9461,6 +11624,7 @@
       state.meta = meta;
       state.chromSizes = Object.fromEntries(meta.chromosomes.map((c) => [c.chrom, c.size]));
       state.trackMap = Object.fromEntries((meta.tracks || []).map((t) => [t.name, t]));
+      state.track2dMap = Object.fromEntries((meta.tracks_2d || []).map((t) => [t.name, t]));
       state.pssmMap = Object.fromEntries((meta.pssms || []).map((p) => [p.id, p]));
       syncModelIndexes();
       state.fullTrackTree = null;
