@@ -531,7 +531,7 @@ def test_h4_m2_reload_unload_and_switch_db_rollback(tmp_path: Path, monkeypatch)
             "_load_catalog_locked",
             lambda: (_ for _ in ()).throw(RuntimeError("catalog boom")),
         )
-        with pytest.raises(RuntimeError, match="catalog boom"):
+        with pytest.raises(ValueError, match="catalog boom"):
             eng.unload_dataset(inside_ds)
         assert eng._cytoband_cache == {}
         assert eng._catalog_version > ver_u

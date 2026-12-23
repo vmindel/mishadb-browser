@@ -12,6 +12,7 @@ import pandas as pd
 import pymisha as pm
 
 from .engine_common import StaleRequestError
+from .engine_intervalsets import _interval_entry
 
 
 MAX_INTERVALS_RETURNED = 3_000
@@ -184,17 +185,30 @@ class IntervalsMixin:
             if cached is not None:
                 self._iv_cache.move_to_end(key)
                 return cached
+            whole = self._lookup_interval_set(name)
+        if whole is not None:
+            return whole.entry(chrom)
+
+        with self._lock:
+            if not pm.gintervals_exists(name):
+                raise ValueError(f"Interval set not found: {name}")
+
+        # A single-file set is parsed once, whole, and off the engine lock.
+        whole = self._get_interval_set(name)
+        if whole is not None:
+            entry = whole.entry(chrom)
+            if not whole.retained:  # over the memory budget: keep this chromosome only
+                self._cache_interval_entry(key, entry, whole.version)
+            return entry
 
         with self._lock:
             ver = self._catalog_version
-            if not pm.gintervals_exists(name):
-                raise ValueError(f"Interval set not found: {name}")
             # Columns are described once per set, so colours don't change between chromosomes.
             with self._cache_lock:
                 columns = self._iv_columns_cache.get(name)
             described = None  # rows to describe the set by, on a columns-cache miss
             if columns is None and not pm.gintervals_is_bigset(name):
-                # A single-file set is read whole even for one chromosome, so load it once.
+                # A single-file 2D set, rejected below.
                 df = described = pm.gintervals_load(name)
                 if df is not None and "chrom" in df.columns:
                     df = df[df["chrom"] == chrom]
@@ -214,35 +228,23 @@ class IntervalsMixin:
                     if self._catalog_version == ver:
                         self._iv_columns_cache[name] = columns
 
-        if df is None or len(df) == 0:
-            entry = {
-                "df": pd.DataFrame(),
-                "starts": np.empty(0, dtype=np.int64),
-                "ends": np.empty(0, dtype=np.int64),
-                "prefix_max_end": np.empty(0, dtype=np.int64),
-                "columns": columns,
-            }
-        else:
+        if df is not None and len(df) > 0:
             if not {"start", "end"}.issubset(df.columns):
                 raise ValueError(f"Interval set '{name}' is not a 1D interval set.")
             df = df.sort_values("start").reset_index(drop=True)
-            starts = df["start"].to_numpy(dtype=np.int64, copy=True)
-            ends = df["end"].to_numpy(dtype=np.int64, copy=True)
-            prefix_max_end = np.maximum.accumulate(ends)
-            entry = {
-                "df": df,
-                "starts": starts,
-                "ends": ends,
-                "prefix_max_end": prefix_max_end,
-                "columns": columns,
-            }
+        entry = _interval_entry(df, columns)
+        self._cache_interval_entry(key, entry, ver)
+        return entry
 
+    def _describe_set_rows(self, df: pd.DataFrame) -> list[dict[str, Any]]:
+        return self._describe_interval_columns(_sample_interval_rows(df))
+
+    def _cache_interval_entry(self, key: tuple[str, str], entry: dict[str, Any], ver: int) -> None:
         with self._cache_lock:
             if self._catalog_version == ver:
                 self._iv_cache[key] = entry
                 while len(self._iv_cache) > INTERVAL_CACHE_LIMIT:
                     self._iv_cache.popitem(last=False)
-        return entry
 
     def query_intervals(
         self, name: str, chrom: str, start: int, end: int
@@ -373,10 +375,17 @@ class IntervalsMixin:
             "ends": np.empty(0, dtype=np.int64),
             "prefix_max_end": np.empty(0, dtype=np.int64),
         }
-        with self._lock:
-            ver = self._catalog_version
-            exons_set = self.exons_set
-            df = pm.gintervals_load(exons_set, chrom=chrom) if exons_set else None
+        while True:
+            with self._lock:
+                ver = self._catalog_version
+                exons_set = self.exons_set
+            try:
+                df = self._load_set_rows(exons_set, chrom) if exons_set else None
+                break
+            except Exception:
+                with self._lock:
+                    if self._catalog_version == ver:
+                        raise
         if not exons_set or df is None or len(df) == 0:
             return self._cache_genes(chrom, empty, ver)
 
@@ -527,7 +536,14 @@ class IntervalsMixin:
                     return self._gene_index
                 chrom_sizes_snap = dict(self.chrom_sizes)
                 chrom_aliases_snap = dict(self._chrom_aliases)
-                df = pm.gintervals_load(source_set)
+
+            try:
+                df = self._load_set_rows(source_set)
+            except Exception:
+                with self._lock:
+                    if self._catalog_version == ver:
+                        raise
+                return []
 
             if df is None or len(df) == 0:
                 with self._lock:

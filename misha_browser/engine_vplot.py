@@ -270,8 +270,12 @@ class VPlotMixin:
                 model_lmin = int(rec.get("vplot_len_min", 40))
                 model_lstep = int(rec.get("vplot_len_step", 4))
                 model_lmax = int(rec.get("vplot_len_max", 296))
-                lo_len = max(1, int(spec.get("min_len") if spec.get("min_len") is not None else 20))
-                hi_len = max(lo_len + model_lstep, min(5000, int(spec.get("max_len") if spec.get("max_len") is not None else 300)))
+                try:
+                    lo_len = max(1, int(spec.get("min_len") if spec.get("min_len") is not None else 20))
+                    hi_len = max(lo_len + model_lstep, min(5000, int(spec.get("max_len") if spec.get("max_len") is not None else 300)))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    out_tracks.append({"id": tid, "model_alias": alias, "error": f"Invalid min_len/max_len: {exc}"})
+                    continue
                 len_bins = max(16, min(120, int(round((hi_len - lo_len) / float(max(1, model_lstep))))))
 
                 n_win = estimate_model_windows(span, int(rec["out_span"]), int(rec["stride"]))

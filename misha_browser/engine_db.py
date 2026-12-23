@@ -174,6 +174,7 @@ class DBRuntimeMixin:
             self._iv_columns_cache.clear()
             self._gene_chrom_cache.clear()
             self._cytoband_cache.clear()
+            self._clear_interval_sets()
 
     def _bump_catalog_version_and_clear_caches_locked(self) -> None:
         """Atomically advance _catalog_version and clear catalog caches. Caller holds self._lock."""
@@ -183,6 +184,7 @@ class DBRuntimeMixin:
             self._iv_columns_cache.clear()
             self._gene_chrom_cache.clear()
             self._cytoband_cache.clear()
+            self._clear_interval_sets()
 
     # ------------------------------------------------------------------
     # Shared mount / rollback steps (callers hold self._lock)
@@ -429,6 +431,8 @@ class DBRuntimeMixin:
             if resolved_str not in self.datasets:
                 raise ValueError(f"Dataset is not currently mounted: {resolved_str}")
             remaining = [d for d in self.datasets if d != resolved_str]
+            snap = self._snapshot_catalog_locked()
+            catalog_err: Exception | None = None
 
             need_rebuild = not hasattr(pm, "gdataset_unload")
             if not need_rebuild:
@@ -453,10 +457,7 @@ class DBRuntimeMixin:
                     if gsetroot_ok:
                         self.datasets = loaded_remaining
                     _clear_gvtrack_cache_safe()
-                    try:
-                        self._load_catalog_locked()
-                    except Exception:
-                        pass
+                    catalog_err = self._reload_catalog_or_restore_locked(snap)
                     if gsetroot_ok:
                         self._prune_dangling_user_vtracks_locked()
                         self._rebind_all_vtracks_locked()
@@ -466,16 +467,23 @@ class DBRuntimeMixin:
                     raise ValueError(
                         f"Failed to rebuild DB root '{self.db_path}' while unloading dataset '{resolved_str}': {rebuild_err}"
                     ) from rebuild_err
+                problems: list[str] = []
                 if remount_errors:
+                    problems.append(f"failed to remount dataset(s): {'; '.join(remount_errors)}")
+                if catalog_err is not None:
+                    problems.append(f"failed to refresh catalog: {catalog_err}")
+                if problems:
                     raise ValueError(
-                        f"Unloaded '{resolved_str}', but failed to remount dataset(s): {'; '.join(remount_errors)}"
-                    )
+                        f"Unloaded '{resolved_str}', but {' and '.join(problems)}"
+                    ) from catalog_err
             else:
                 self.datasets = remaining
-                try:
-                    self._load_catalog_locked()
-                finally:
-                    self._invalidate_after_mount_change_locked(prune_vtracks=True)
+                catalog_err = self._reload_catalog_or_restore_locked(snap)
+                self._invalidate_after_mount_change_locked(prune_vtracks=True)
+                if catalog_err is not None:
+                    raise ValueError(
+                        f"Unloaded '{resolved_str}', but failed to refresh catalog: {catalog_err}"
+                    ) from catalog_err
 
         self._refresh_gene_index_async()
         self.warm_worker()

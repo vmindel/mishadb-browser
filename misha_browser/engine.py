@@ -13,6 +13,7 @@ stale-viewport bookkeeping.  It also re-exports the names callers import from
     engine_models      model registry, model virtual tracks, sequence edits
     engine_signals     binned viewport signals
     engine_intervals   cytobands, interval sets, genes, locus search
+    engine_intervalsets  memory-bounded store of parsed single-file interval sets
     engine_motifs      reference sequence, PSSMs, motif hits
     engine_fragments   2D fragment stores
     engine_vplot       model-predicted 2D V-plots
@@ -37,7 +38,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import OrderedDict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,7 @@ from .engine_fragments import FragmentsMixin
 from .engine_heavy import HeavyQueryMixin
 from .engine_hic import HicMixin, MAX_HIC_BINS, VALID_HIC_FUNCS, _NICE_HIC_BINS
 from .engine_inference import InferenceGuardMixin
+from .engine_intervalsets import DEFAULT_INTERVAL_SET_CACHE_BYTES, IntervalSetStoreMixin
 from .engine_intervals import (
     GENE_CACHE_LIMIT,
     INTERVAL_CACHE_LIMIT,
@@ -165,6 +167,7 @@ class MishaEngine(
     ModelsMixin,
     SignalsMixin,
     IntervalsMixin,
+    IntervalSetStoreMixin,
     MotifsMixin,
     FragmentsMixin,
     VPlotMixin,
@@ -193,6 +196,7 @@ class MishaEngine(
         allow_runtime_db_switch: bool = True,
         db_root: str | Path | None = None,
         heavy_query_timeout: float | None = DEFAULT_HEAVY_QUERY_TIMEOUT,
+        interval_set_cache_bytes: int = DEFAULT_INTERVAL_SET_CACHE_BYTES,
     ):
         self.db_path = str(Path(db_path).expanduser().resolve())
         self.datasets = [str(Path(d).expanduser().resolve()) for d in (datasets or [])]
@@ -206,6 +210,12 @@ class MishaEngine(
         self._cache_lock = threading.Lock()
         self._iv_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._iv_columns_cache: dict[str, list[dict[str, Any]]] = {}  # per set, not per chrom
+        # Parsed single-file interval sets, evicted by set to stay within a byte budget
+        # (0 keeps none), and the reads in progress by (name, catalog version).
+        self._iv_sets: OrderedDict[str, Any] = OrderedDict()
+        self._iv_sets_bytes = 0
+        self._iv_sets_max_bytes = max(0, int(interval_set_cache_bytes))
+        self._iv_flights: dict[tuple[str, int], Future] = {}
         self._gene_chrom_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cytoband_cache: dict[str, list[dict[str, Any]]] = {}
         self._gene_index: list[dict[str, Any]] | None = None
@@ -477,6 +487,16 @@ class MishaEngine(
             return self._get_track_info_locked(track)
 
     def get_metadata(self) -> dict[str, Any]:
+        # Picking the default locus loads genes: do that first without the lock, so that
+        # reading the exon set does not stall other requests. The answer itself is computed
+        # under the lock, from the cached genes.
+        with self._lock:
+            chrom = self.chromosomes[0]["chrom"] if self.chromosomes and self.exons_set else None
+        if chrom is not None:
+            try:
+                self._load_genes_for_chrom(chrom)
+            except Exception:
+                pass  # _suggest_default_locus falls back to a fixed window
         with self._lock:
             # First: picking the default locus loads genes, which resolves gene_label_col.
             default_locus = self._suggest_default_locus()
