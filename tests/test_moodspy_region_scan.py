@@ -20,6 +20,7 @@ import gzip
 import json
 import shutil
 import subprocess
+import sys
 import warnings
 from collections import OrderedDict
 from pathlib import Path
@@ -1257,17 +1258,44 @@ const MishaUtils = require(path.join(staticDir, "utils.js"));
 const MishaGroups = require(path.join(staticDir, "groups.js"));
 const MishaCodegen = require(path.join(staticDir, "codegen.js"));
 
-function makeState(tracks) {
-  return {
-    chrom: "chr1", start: 1000, end: 4000, theme: "dark", showEditBands: false,
-    meta: { genome: "mm10", db_path: "/db/mm10", datasets: [], vtracks: [], seq_edits: [], model_vtracks: [] },
-    tracks, trackGroups: {}, pssmMap: {}, modelMap: {}, fragMap: {},
-    data: { signals: {}, pssmHits: {}, intervals: {}, hic: {}, fragments: {} },
+const CTCF_PSSM = {
+  id: "CTCF",
+  name: "CTCF (MA0139)",
+  prior: 0.01,
+  length: 3,
+  matrix: [[0.1, 0.7, 0.1, 0.1], [0.25, 0.25, 0.25, 0.25], [0.05, 0.05, 0.85, 0.05]],
+};
+const AP1_PSSM = {
+  id: "AP1",
+  name: "AP-1 (FOS/JUN)",
+  prior: 0.01,
+  length: 2,
+  matrix: [[0.05, 0.05, 0.05, 0.85], [0.05, 0.05, 0.85, 0.05]],
+};
+
+function makeState(tracks, extra = {}) {
+  const baseMeta = {
+    genome: "mm10",
+    db_path: "/db/mm10",
+    datasets: [],
+    vtracks: [],
+    seq_edits: [],
+    model_vtracks: [],
+    motif_collections: [
+      { id: "jaspar2024", name: "JASPAR 2024", source: "file", path: "/ref/jaspar2024.meme", n_motifs: 800 },
+      { id: "uploaded_col", name: "Uploaded", source: "upload", path: null, n_motifs: 2 },
+    ],
   };
+  return Object.assign({
+    chrom: "chr1", start: 1000, end: 4000, theme: "dark", showEditBands: false,
+    meta: Object.assign(baseMeta, extra.meta || {}),
+    tracks, trackGroups: {}, pssmMap: { CTCF: CTCF_PSSM, AP1: AP1_PSSM }, modelMap: {}, fragMap: {},
+    data: { signals: {}, pssmHits: {}, intervals: {}, hic: {}, fragments: {} },
+  }, extra.state || {});
 }
 
-function build(tracks) {
-  const state = makeState(tracks);
+function build(tracks, extra = {}) {
+  const state = makeState(tracks, extra);
   return MishaCodegen.buildPygtSnippet({
     state,
     R,
@@ -1284,16 +1312,115 @@ const baseHits = [
   { chrom: "chr2", start: 1500, end: 1510, motif: "CHR2", strand: "+", score: 11.0 },
 ];
 
+// 1. Live recomputation from a file-backed collection (2 tracks share one read_motifs call:
+//    track 1 = full collection on sub-region; track 2 = subset + filterMotif on full view)
+const codeFileCol = build([
+  {
+    id: "c1", kind: "moodspy_hits", label: "JASPAR Sub", height: 76,
+    region: { chrom: "chr1", start: 1500, end: 2500 },
+    scanParams: {
+      collection_id: "jaspar2024", motif_labels: null, p_cutoff: 1e-4, bg: "subject",
+      remove_overlaps: "opposite", strand_mode: "both", max_hits: 2000,
+    },
+    hits: baseHits.slice(0, 2),
+  },
+  {
+    id: "c2", kind: "moodspy_hits", label: "JASPAR Subset", height: 76,
+    region: { chrom: "chr1", start: 1000, end: 4000 },
+    filterMotif: "MA0139.1_CTCF",
+    scanParams: {
+      collection_id: "jaspar2024", motif_labels: ["MA0139.1_CTCF", "MA0099.2_AP1"], p_cutoff: 5e-5, bg: "even",
+      remove_overlaps: "any", strand_mode: "fwd", max_hits: 500,
+    },
+    hits: [{ chrom: "chr1", start: 1200, end: 1219, motif: "MA0139.1_CTCF", strand: "+", score: 17.5, color: "#38bdf8" }],
+  },
+]);
+
+// 2. Live recomputation from browser PSSMs
+const codeBrowserPssms = build([
+  {
+    id: "b1", kind: "moodspy_hits", label: "Browser Scan", height: 76,
+    region: { chrom: "chr1", start: 1000, end: 4000 },
+    scanParams: {
+      collection_id: null, pssm_ids: ["CTCF", "AP1"], p_cutoff: 5e-5, bg: "even",
+      remove_overlaps: "opposite", strand_mode: "both", max_hits: 2000,
+    },
+    hits: baseHits.slice(0, 2),
+  },
+]);
+
+// 3. Uploaded collection (no path on disk) falls back gracefully to embedded hits + comment
+const codeUploadFallback = build([
+  {
+    id: "u1", kind: "moodspy_hits", label: "Uploaded Scan", height: 76,
+    region: { chrom: "chr1", start: 1000, end: 4000 },
+    scanParams: { collection_id: "uploaded_col", p_cutoff: 5e-5, bg: "even" },
+    hits: baseHits,
+  },
+]);
+
+// 4. Non-overlapping scanned region is skipped cleanly without importing moodspy
+const codeDisjointReg = build([
+  {
+    id: "d1", kind: "moodspy_hits", label: "Far Scan", height: 76,
+    region: { chrom: "chr1", start: 9000, end: 12000 },
+    scanParams: { collection_id: "jaspar2024", p_cutoff: 5e-5, bg: "even" },
+    hits: [],
+  },
+]);
+
+// 5. Fallback behavior when scanParams is absent (embedded hits, filterMotif, showLabels=false, empty)
 const codeAll = build([{ id: "m1", kind: "moodspy_hits", label: "Scan Hits", height: 76, hits: baseHits }]);
 const codeFilt = build([{ id: "m2", kind: "moodspy_hits", label: "CTCF Only", filterMotif: "CTCF", hits: baseHits }]);
 const codeNoLbl = build([{ id: "m3", kind: "moodspy_hits", label: "No Labels", showLabels: false, hits: baseHits }]);
 const codeEmpty = build([{ id: "m4", kind: "moodspy_hits", label: "Empty Scan", hits: [baseHits[2], baseHits[3]] }]);
 
-process.stdout.write(JSON.stringify({ codeAll, codeFilt, codeNoLbl, codeEmpty }));
+process.stdout.write(JSON.stringify({
+  codeFileCol, codeBrowserPssms, codeUploadFallback, codeDisjointReg,
+  codeAll, codeFilt, codeNoLbl, codeEmpty,
+}));
 """,
         str(STATIC_DIR),
     )
     data = json.loads(out)
+
+    code_col = data["codeFileCol"]
+    compile(code_col, "<pygt_moodspy_filecol>", "exec")
+    assert "import moodspy as mpy" in code_col
+    assert "def moodspy_hits(" in code_col
+    assert "# Multi-motif moodspy scan tracks" not in code_col
+    assert code_col.count('mpy.read_motifs("/ref/jaspar2024.meme")') == 1
+    assert 'pm.gintervals("chr1", 1500, 2500)' in code_col
+    assert 'p_cutoff=0.0001, bg="subject", remove_overlaps="opposite", max_hits=2000' in code_col
+    assert '{"MA0139.1_CTCF", "MA0099.2_AP1"}' in code_col
+    assert 'p_cutoff=0.00005, bg="even", remove_overlaps="any", strand_mode="fwd", max_hits=500, filter_motif="MA0139.1_CTCF"' in code_col
+    assert "pd.DataFrame([" not in code_col
+    assert 'pygt.intervals(ms_jaspar_sub, axes[0], region, color_by="motif"' in code_col
+    assert 'pygt.intervals(ms_jaspar_subset, axes[1], region, color_by="motif"' in code_col
+
+    code_pssm = data["codeBrowserPssms"]
+    compile(code_pssm, "<pygt_moodspy_pssms>", "exec")
+    assert "import moodspy as mpy" in code_pssm
+    assert "def moodspy_hits(" in code_pssm
+    assert "pssm_ctcf = pd.DataFrame([" in code_pssm
+    assert "pssm_ap1 = pd.DataFrame([" in code_pssm
+    assert 'mpy.Motif.from_probabilities(pssm_ctcf[list("ACGT")].to_numpy(dtype=float).T, id="CTCF", name="CTCF", nsites=100)' in code_pssm
+    assert 'mpy.Motif.from_probabilities(pssm_ap1[list("ACGT")].to_numpy(dtype=float).T, id="AP1", name="AP1", nsites=100)' in code_pssm
+    assert 'moodspy_hits(motifs_browser_scan, vp, p_cutoff=0.00005, bg="even", remove_overlaps="opposite", max_hits=2000)' in code_pssm
+
+    code_up = data["codeUploadFallback"]
+    compile(code_up, "<pygt_moodspy_upload>", "exec")
+    assert "import moodspy as mpy" not in code_up
+    assert "def moodspy_hits(" not in code_up
+    assert 'Uploaded motif collection "Uploaded" has no file path on disk' in code_up
+    assert '["chr1", 1200, 1219, "CTCF", "+", 17.5]' in code_up
+
+    code_disj = data["codeDisjointReg"]
+    compile(code_disj, "<pygt_moodspy_disjoint>", "exec")
+    assert "import moodspy as mpy" not in code_disj
+    assert "def moodspy_hits(" not in code_disj
+    assert "# Not drawn:" in code_disj
+    assert "Far Scan: scanned region chr1:9000-12000 does not overlap chr1:1000-4000" in code_disj
 
     code_all = data["codeAll"]
     compile(code_all, "<pygt_moodspy_all>", "exec")
@@ -1321,6 +1448,170 @@ process.stdout.write(JSON.stringify({ codeAll, codeFilt, codeNoLbl, codeEmpty })
     assert "pd.DataFrame([" not in code_empty
     assert "# Not drawn:" in code_empty
     assert "Empty Scan: no moodspy hits overlapping chr1:1000-4000" in code_empty
+
+
+def test_frontend_codegen_pygt_moodspy_hits_executes_live(
+    moodspy_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Execute the generated pygenomic_tracks script live and verify parity with engine scans."""
+    _require_moodspy()
+    import types
+
+    jaspar_file = tmp_path / "pair.jaspar"
+    jaspar_file.write_text(SAMPLE_JASPAR, encoding="utf-8")
+
+    engine = MishaEngine(moodspy_db)
+    try:
+        engine.load_motif_collection_file(jaspar_file, alias="jpair")
+        pssm_scan = engine.scan_region_moodspy(
+            chrom="chr1",
+            start=0,
+            end=CHR1_LEN,
+            pssm_ids=["CTCF", "AP1", "Ebox_CAGCTG"],
+            p_cutoff=5e-4,
+            bg="even",
+            remove_overlaps="opposite",
+            strand_mode="both",
+        )
+        col_scan = engine.scan_region_moodspy(
+            chrom="chr1",
+            start=0,
+            end=CHR1_LEN,
+            collection_id="jpair",
+            motif_labels=["MA0139.1_CTCF", "MA0099.2_AP1"],
+            p_cutoff=1e-4,
+            bg="even",
+            remove_overlaps="opposite",
+            strand_mode="both",
+        )
+        meta = engine.get_metadata()
+    finally:
+        engine.shutdown()
+
+    pssm_map = {p["id"]: p for p in meta["pssms"] if p["id"] in {"CTCF", "AP1", "Ebox_CAGCTG"}}
+    payload = {
+        "dbPath": str(moodspy_db),
+        "chrom": "chr1",
+        "start": 0,
+        "end": CHR1_LEN,
+        "pssmMap": pssm_map,
+        "collections": meta["motif_collections"],
+        "tracks": [
+            {
+                "id": "t_pssm",
+                "kind": "moodspy_hits",
+                "label": "Browser Motifs",
+                "height": 76,
+                "region": {"chrom": "chr1", "start": 0, "end": CHR1_LEN},
+                "scanParams": {
+                    "collection_id": None,
+                    "pssm_ids": ["CTCF", "AP1", "Ebox_CAGCTG"],
+                    "p_cutoff": 5e-4,
+                    "bg": "even",
+                    "remove_overlaps": "opposite",
+                    "strand_mode": "both",
+                    "max_hits": 2000,
+                },
+                "hits": pssm_scan["hits"],
+            },
+            {
+                "id": "t_col",
+                "kind": "moodspy_hits",
+                "label": "JASPAR Pair",
+                "height": 76,
+                "region": {"chrom": "chr1", "start": 0, "end": CHR1_LEN},
+                "scanParams": {
+                    "collection_id": "jpair",
+                    "collection_path": str(jaspar_file.resolve()),
+                    "motif_labels": ["MA0139.1_CTCF", "MA0099.2_AP1"],
+                    "p_cutoff": 1e-4,
+                    "bg": "even",
+                    "remove_overlaps": "opposite",
+                    "strand_mode": "both",
+                    "max_hits": 2000,
+                },
+                "hits": col_scan["hits"],
+            },
+        ],
+    }
+
+    code = _run_node(
+        r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const staticDir = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf8");
+const sandbox = {
+  window: { devicePixelRatio: 1 },
+  Math, Number, String, Array, Object, Set, Map, Float64Array, Int32Array, Uint8Array, Uint8ClampedArray,
+  parseInt, parseFloat, isNaN, isFinite,
+};
+vm.createContext(sandbox);
+vm.runInContext(rendererSrc, sandbox);
+const R = sandbox.window.MishaRenderer;
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaGroups = require(path.join(staticDir, "groups.js"));
+const MishaCodegen = require(path.join(staticDir, "codegen.js"));
+
+const state = {
+  chrom: payload.chrom, start: payload.start, end: payload.end, theme: "dark", showEditBands: false,
+  meta: {
+    genome: "mm10", db_path: payload.dbPath, datasets: [], vtracks: [], seq_edits: [],
+    model_vtracks: [], motif_collections: payload.collections,
+  },
+  tracks: payload.tracks, trackGroups: {}, pssmMap: payload.pssmMap, modelMap: {}, fragMap: {},
+  data: { signals: {}, pssmHits: {}, intervals: {}, hic: {}, fragments: {} },
+};
+const code = MishaCodegen.buildPygtSnippet({
+  state,
+  R,
+  sanitizeIdent: MishaUtils.sanitizeIdent,
+  pyCommentText: MishaUtils.pyCommentText,
+  isTrackInCollapsedGroup: (t) => MishaGroups.isTrackInCollapsedGroup(state, t),
+});
+process.stdout.write(code);
+""",
+        str(STATIC_DIR),
+        json.dumps(payload),
+    )
+
+    captured: list[tuple[str, Any, dict[str, Any]]] = []
+
+    class _FakeFig:
+        def savefig(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    fake_pygt = types.ModuleType("pygenomic_tracks")
+    fake_pygt.Region = lambda chrom, start, end: (chrom, start, end)
+    fake_pygt.figure = lambda region, heights, width=10: (_FakeFig(), [f"ax{i}" for i in range(len(heights))])
+
+    def _fake_intervals(df: Any, ax: Any, region: Any, **kwargs: Any) -> Any:
+        captured.append((str(kwargs.get("label", "")), df.copy(), kwargs))
+        return ax
+
+    fake_pygt.intervals = _fake_intervals
+    monkeypatch.setitem(sys.modules, "pygenomic_tracks", fake_pygt)
+
+    ns: dict[str, Any] = {}
+    exec(compile(code, "<pygt_moodspy_live_exec>", "exec"), ns)
+
+    assert len(captured) == 2
+    lbl0, df0, kw0 = captured[0]
+    lbl1, df1, kw1 = captured[1]
+    assert lbl0 == "Browser Motifs"
+    assert lbl1 == "JASPAR Pair"
+    assert kw0["color_by"] == "motif" and kw0["strand"] == "strand"
+    assert kw1["color_by"] == "motif" and kw1["strand"] == "strand"
+
+    got_pssm = {(r.chrom, int(r.start), int(r.end), str(r.motif), str(r.strand)) for r in df0.itertuples()}
+    exp_pssm = {(h["chrom"], h["start"], h["end"], h["motif"], h["strand"]) for h in pssm_scan["hits"]}
+    assert got_pssm == exp_pssm
+
+    got_col = {(r.chrom, int(r.start), int(r.end), str(r.motif), str(r.strand)) for r in df1.itertuples()}
+    exp_col = {(h["chrom"], h["start"], h["end"], h["motif"], h["strand"]) for h in col_scan["hits"]}
+    assert got_col == exp_col
 
 
 def test_frontend_sessions_compact_and_restore_moodspy_hits() -> None:
@@ -1451,6 +1742,7 @@ const sessMod = MishaSessions.create(ctx);
           strand_mode: "both",
           max_hits: 99999,
           collection_id: "my_col",
+          collection_path: "/ref/my_col.meme",
           pssm_ids: ["CTCF", 123],
           motif_labels: ["MA0139.1_CTCF", null],
         },
@@ -1486,6 +1778,7 @@ const sessMod = MishaSessions.create(ctx);
   assert.equal(t0.showLabels, false);
   assert.equal(t0.scanParams.p_cutoff, 0.1);
   assert.equal(t0.scanParams.max_hits, 5000);
+  assert.equal(t0.scanParams.collection_path, "/ref/my_col.meme");
   assert.deepEqual(t0.scanParams.pssm_ids, ["CTCF"]);
   assert.deepEqual(t0.scanParams.motif_labels, ["MA0139.1_CTCF"]);
   assert.equal(t0.motifs.length, 1);

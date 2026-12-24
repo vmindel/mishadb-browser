@@ -450,7 +450,7 @@
       }
     }
     const activeMoodspyTracks = activeTracks.filter((t) => t.kind === "moodspy_hits");
-    if (activeMoodspyTracks.length > 0) {
+    if (!opt && activeMoodspyTracks.length > 0) {
       lines.push("", "# Multi-motif moodspy scan tracks (use the Moodspy modal Copy Python button to reproduce each scan)");
       for (const ms of activeMoodspyTracks) {
         const nHits = Array.isArray(ms.hits) ? ms.hits.length : 0;
@@ -510,6 +510,37 @@
       "            pos = region.start + int(i)",
       '            rows.append((region.chrom, pos, pos + n, "+" if st > 0 else "-", float(sc[i])))',
       '    return pd.DataFrame(rows, columns=["chrom", "start", "end", "strand", "score"])',
+    ],
+    moodspy: [
+      'def moodspy_hits(motifs, scope, p_cutoff=5e-5, bg="even", remove_overlaps="opposite", strand_mode="both", max_hits=None, filter_motif=None):',
+      '    """Scan a pymisha interval with moodspy and return a BED-like table (0-based, half-open)."""',
+      "    if not motifs:",
+      '        return pd.DataFrame(columns=["chrom", "start", "end", "motif", "strand", "score"])',
+      '    chrom = str(scope["chrom"].iloc[0])',
+      '    start = int(scope["start"].iloc[0])',
+      "    seq = str(pm.gseq_extract(scope)[0]).upper()",
+      '    hits = mpy.match_motifs(motifs, [seq], bg=bg, p_cutoff=p_cutoff, out="positions")',
+      "    if hits is None or len(hits) == 0:",
+      '        return pd.DataFrame(columns=["chrom", "start", "end", "motif", "strand", "score"])',
+      "    hits = hits.assign(",
+      "        chrom=chrom,",
+      '        start=hits["start"].astype(int) + start,',
+      '        end=hits["end"].astype(int) + start,',
+      '        motif=hits["motif"].astype(str),',
+      '        strand=hits["strand"].astype(str),',
+      "    )",
+      '    if strand_mode == "fwd":',
+      '        hits = hits[hits["strand"] == "+"]',
+      '    elif strand_mode == "rev":',
+      '        hits = hits[hits["strand"] == "-"]',
+      '    if remove_overlaps and remove_overlaps != "none" and len(hits) > 0:',
+      "        hits = mpy.remove_overlaps(hits, strands=remove_overlaps)",
+      '        hits = hits.assign(motif=hits["motif"].astype(str), strand=hits["strand"].astype(str))',
+      "    if max_hits and len(hits) > max_hits:",
+      '        hits = hits.sort_values(["score", "start", "motif"], ascending=[False, True, True]).head(max_hits)',
+      "    if filter_motif:",
+      '        hits = hits[hits["motif"] == filter_motif]',
+      '    return hits[["chrom", "start", "end", "motif", "strand", "score"]].reset_index(drop=True)',
     ],
     colorbar: [
       "def side_colorbar(ax, mappable, label=None):",
@@ -573,7 +604,7 @@
       '        side_colorbar(ax, ax.images[-1], "fragments")',
     ],
   };
-  const PYGT_HELPER_ORDER = ["transform", "threshold", "hits", "colorbar", "heatmap", "vplot"];
+  const PYGT_HELPER_ORDER = ["transform", "threshold", "hits", "moodspy", "colorbar", "heatmap", "vplot"];
   const PYGT_CMAPS = {
     viridis: "viridis", magma: "magma", inferno: "inferno", whiteRed: "YlOrRd",
     blues: "Blues", rdbu: "RdBu_r", fall: "afmhot_r", bwr: "bwr",
@@ -638,8 +669,17 @@
     const skipped = [];
     const scaleGroups = new Map(); // "group:<id>" -> [axis index]
     const pssmVars = {};
+    const motifColVars = {};
     const ivVars = {};
     const castIvCols = new Set();
+
+    const motifColVar = (colPath, colId) => {
+      if (motifColVars[colPath]) return motifColVars[colPath];
+      const v = uniq(`motifs_${sanitizeIdent(colId || "collection").toLowerCase()}`);
+      data.push(`${v} = mpy.read_motifs(${q(colPath)})`);
+      motifColVars[colPath] = v;
+      return v;
+    };
 
     const pssmVar = (id) => {
       if (pssmVars[id]) return pssmVars[id];
@@ -830,6 +870,18 @@
           ],
         });
       } else if (t.kind === "moodspy_hits") {
+        const reg = t.region && typeof t.region === "object" ? t.region : null;
+        const regChrom = reg && typeof reg.chrom === "string" && reg.chrom ? reg.chrom : null;
+        const regStart = reg && Number.isFinite(Number(reg.start)) ? Math.max(0, Math.trunc(Number(reg.start))) : null;
+        const regEnd = reg && Number.isFinite(Number(reg.end)) ? Math.trunc(Number(reg.end)) : null;
+        const hasValidReg = Boolean(regChrom && regStart !== null && regEnd !== null && regEnd > regStart);
+        if (hasValidReg && (regChrom !== state.chrom || regEnd <= state.start || regStart >= state.end)) {
+          skipped.push(
+            `${label}: scanned region ${regChrom}:${regStart}-${regEnd} does not overlap ${state.chrom}:${state.start}-${state.end}`
+          );
+          continue;
+        }
+
         const rawHits = Array.isArray(t.hits) ? t.hits : [];
         const filtered = t.filterMotif
           ? rawHits.filter((h) => h && h.motif === t.filterMotif)
@@ -840,22 +892,131 @@
           const he = Number(h.end);
           return Number.isFinite(hs) && Number.isFinite(he) && he > state.start && hs < state.end;
         });
-        if (inView.length === 0) {
+
+        const sp = t.scanParams && typeof t.scanParams === "object" ? t.scanParams : null;
+        const colId = sp && typeof sp.collection_id === "string" && sp.collection_id ? sp.collection_id : null;
+        const colMeta = colId
+          ? (state.meta?.motif_collections || []).find(
+              (c) => String(c?.id ?? c?.collection_id ?? "") === colId
+            ) || null
+          : null;
+        const colPath =
+          (colMeta && typeof colMeta.path === "string" && colMeta.path ? colMeta.path : "") ||
+          (sp && typeof sp.collection_path === "string" && sp.collection_path ? sp.collection_path : "");
+        const validPssmIds =
+          sp && Array.isArray(sp.pssm_ids)
+            ? [...new Set(sp.pssm_ids.map(String).filter((id) => {
+                const p = state.pssmMap?.[id];
+                return Boolean(p && Array.isArray(p.matrix) && p.matrix.length > 0);
+              }))]
+            : [];
+        const canLiveScan = Boolean(sp && (colId ? Boolean(colPath) : validPssmIds.length > 0));
+
+        if (!canLiveScan && inView.length === 0) {
           skipped.push(`${label}: no moodspy hits overlapping ${state.chrom}:${state.start}-${state.end}`);
           continue;
         }
+
         const mv = uniq(`ms_${sanitizeIdent(t.label || t.id || "hits").toLowerCase()}`);
-        data.push(`${mv} = pd.DataFrame([`);
-        for (const h of inView) {
-          const hChrom = String(h.chrom || state.chrom);
-          const hStart = Math.trunc(Number(h.start));
-          const hEnd = Math.trunc(Number(h.end));
-          const hMotif = String(h.motif ?? "");
-          const hStrand = h.strand === "-" ? "-" : "+";
-          const hScore = Number.isFinite(Number(h.score)) ? String(Number(Number(h.score).toPrecision(6))) : "0.0";
-          data.push(`    [${q(hChrom)}, ${hStart}, ${hEnd}, ${q(hMotif)}, ${q(hStrand)}, ${hScore}],`);
+        if (canLiveScan) {
+          extraImports.add("moodspy as mpy");
+          helpers.add("moodspy");
+
+          const motifParts = [];
+          if (validPssmIds.length > 0) {
+            const pssmPairs = validPssmIds.map((pid) => [pid, pssmVar(pid)]).filter(([, pv]) => Boolean(pv));
+            if (pssmPairs.length > 0) {
+              const mPssmsVar = uniq(`motifs_${sanitizeIdent(t.label || t.id || "pssms").toLowerCase()}`);
+              data.push(`${mPssmsVar} = [`);
+              for (const [pid, pv] of pssmPairs) {
+                data.push(
+                  `    mpy.Motif.from_probabilities(${pv}[list("ACGT")].to_numpy(dtype=float).T, id=${q(pid)}, name=${q(pid)}, nsites=100),`
+                );
+              }
+              data.push("]");
+              motifParts.push(mPssmsVar);
+            }
+          }
+          if (colId && colPath) {
+            const baseColVar = motifColVar(colPath, colId);
+            const totalCol = Number(colMeta?.n_motifs ?? colMeta?.count);
+            const labelsList = Array.isArray(sp.motif_labels)
+              ? [...new Set(sp.motif_labels.map(String).filter(Boolean))]
+              : null;
+            const isSubset =
+              labelsList &&
+              labelsList.length > 0 &&
+              !(Number.isFinite(totalCol) && totalCol > 0 && labelsList.length >= totalCol);
+            if (isSubset) {
+              const selVar = uniq(`sel_${sanitizeIdent(colId).toLowerCase()}`);
+              const subVar = uniq(`motifs_${sanitizeIdent(colId).toLowerCase()}_sel`);
+              data.push(`${selVar} = {${labelsList.map((l) => q(l)).join(", ")}}`);
+              data.push(
+                `${subVar} = [m for m in ${baseColVar} if m.label in ${selVar} or m.id in ${selVar} or m.name in ${selVar}]`
+              );
+              motifParts.push(subVar);
+            } else {
+              motifParts.push(baseColVar);
+            }
+          }
+
+          let scopeExpr = "vp";
+          if (hasValidReg && (regStart > state.start || regEnd < state.end)) {
+            const scopeVar = uniq(`${mv}_scope`);
+            data.push(
+              `${scopeVar} = pm.gintervals(${q(regChrom)}, ${regStart}, ${regEnd})  # scanned sub-region; replace with vp to scan the full plot window`
+            );
+            scopeExpr = scopeVar;
+          }
+
+          const pRaw = Number(sp.p_cutoff);
+          const pCutoff = Number.isFinite(pRaw) && pRaw > 0 && pRaw <= 1 ? String(pRaw) : "5e-5";
+          let bgArg = '"even"';
+          if (Array.isArray(sp.bg) && sp.bg.length === 4) {
+            bgArg = `[${sp.bg.map((x) => num(x, 0.25)).join(", ")}]`;
+          } else if (sp.bg === "subject") {
+            bgArg = '"subject"';
+          } else if (sp.bg === "even") {
+            bgArg = '"even"';
+          }
+          const ro = ["opposite", "any", "none"].includes(sp.remove_overlaps) ? sp.remove_overlaps : "opposite";
+          const sm = sp.strand_mode === "fwd" ? "fwd" : sp.strand_mode === "rev" ? "rev" : "both";
+          const maxHitsRaw = Number(sp.max_hits);
+          const maxHits = Number.isFinite(maxHitsRaw) && maxHitsRaw >= 1 ? Math.trunc(maxHitsRaw) : null;
+
+          const callArgs = [
+            motifParts.join(" + "),
+            scopeExpr,
+            `p_cutoff=${pCutoff}`,
+            `bg=${bgArg}`,
+            `remove_overlaps=${q(ro)}`,
+          ];
+          if (sm !== "both") callArgs.push(`strand_mode=${q(sm)}`);
+          if (maxHits !== null) callArgs.push(`max_hits=${maxHits}`);
+          if (t.filterMotif) callArgs.push(`filter_motif=${q(t.filterMotif)}`);
+          data.push(`${mv} = moodspy_hits(${callArgs.join(", ")})`);
+        } else {
+          if (colId && !colPath) {
+            data.push(
+              `# Uploaded motif collection "${pyCommentText(colMeta?.name || colId)}" has no file path on disk; embedding browser hits.`
+            );
+            data.push(
+              `# To rescan from scratch, load the motif file with mpy.read_motifs("<path>") and call mpy.match_motifs(...).`
+            );
+          }
+          data.push(`${mv} = pd.DataFrame([`);
+          for (const h of inView) {
+            const hChrom = String(h.chrom || state.chrom);
+            const hStart = Math.trunc(Number(h.start));
+            const hEnd = Math.trunc(Number(h.end));
+            const hMotif = String(h.motif ?? "");
+            const hStrand = h.strand === "-" ? "-" : "+";
+            const hScore = Number.isFinite(Number(h.score)) ? String(Number(Number(h.score).toPrecision(6))) : "0.0";
+            data.push(`    [${q(hChrom)}, ${hStart}, ${hEnd}, ${q(hMotif)}, ${q(hStrand)}, ${hScore}],`);
+          }
+          data.push(`], columns=["chrom", "start", "end", "motif", "strand", "score"])`);
         }
-        data.push(`], columns=["chrom", "start", "end", "motif", "strand", "score"])`);
+
         const moodspyPal =
           (typeof window !== "undefined" && Array.isArray(window.MishaMoodspy?.MOTIF_HIT_PALETTE)
             ? window.MishaMoodspy.MOTIF_HIT_PALETTE
@@ -883,12 +1044,19 @@
         }
         args.push('strand="strand"');
         let h = relHeight(t.height, 76);
-        if (t.showLabels !== false && inView.length <= 160) {
+        const allowLabels =
+          t.showLabels !== false &&
+          (inView.length > 0
+            ? inView.length <= 160
+            : (validPssmIds.length > 0 && validPssmIds.length <= 12) || Boolean(t.filterMotif));
+        if (allowLabels) {
           args.push('label_by="motif"');
-          const rows = labelledRowCount(
-            inView.map((it) => [Math.trunc(Number(it.start)), Math.trunc(Number(it.end)), String(it.motif ?? "")])
-          );
-          h = String(Math.min(4, Math.max(Number(h), Number((0.15 + 0.27 * rows).toFixed(2)))));
+          if (inView.length > 0) {
+            const rows = labelledRowCount(
+              inView.map((it) => [Math.trunc(Number(it.start)), Math.trunc(Number(it.end)), String(it.motif ?? "")])
+            );
+            h = String(Math.min(4, Math.max(Number(h), Number((0.15 + 0.27 * rows).toFixed(2)))));
+          }
         }
         args.push(`label=${q(label)}`);
         plots.push({
@@ -1067,7 +1235,7 @@
 
     // Assemble: imports, helper functions, setup + extraction (from the pymisha snippet), extra data, figure.
     // The pymisha snippet opens with its import block; pandas and pygt join it here.
-    const importOrder = ["matplotlib as mpl", "numpy as np", "pandas as pd", "pymisha as pm", "pymisha_nn as pmnn", "pyvplot as pv", "pygenomic_tracks as pygt"];
+    const importOrder = ["matplotlib as mpl", "numpy as np", "pandas as pd", "pymisha as pm", "pymisha_nn as pmnn", "pyvplot as pv", "moodspy as mpy", "pygenomic_tracks as pygt"];
     const bodyStart = core.findIndex((l) => !l.startsWith("import "));
     const imports = new Set([...core.slice(0, bodyStart).map((l) => l.slice("import ".length)), "pandas as pd", "pygenomic_tracks as pygt", ...extraImports]);
     const body = core.slice(bodyStart);

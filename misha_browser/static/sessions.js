@@ -886,6 +886,7 @@
             if (typeof sp.strand_mode === "string") cleanSp.strand_mode = sp.strand_mode.slice(0, 32);
             if (sp.max_hits != null) cleanSp.max_hits = Math.max(1, Math.min(5000, Math.trunc(ctx.safeNum(sp.max_hits, 2000))));
             if (typeof sp.collection_id === "string" && sp.collection_id) cleanSp.collection_id = sp.collection_id.slice(0, 200);
+            if (typeof sp.collection_path === "string" && sp.collection_path) cleanSp.collection_path = sp.collection_path.slice(0, 1024);
             if (Array.isArray(sp.pssm_ids)) cleanSp.pssm_ids = sp.pssm_ids.filter((x) => typeof x === "string").slice(0, 2000);
             if (Array.isArray(sp.motif_labels)) cleanSp.motif_labels = sp.motif_labels.filter((x) => typeof x === "string").slice(0, 5000);
             else if (sp.motif_labels === null) cleanSp.motif_labels = null;

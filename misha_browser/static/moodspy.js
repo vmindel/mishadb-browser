@@ -1181,6 +1181,7 @@
           strand_mode: params.strand_mode,
           max_hits: params.max_hits,
           collection_id: activeSource === "browser" ? null : activeSource,
+          collection_path: activeSource === "browser" ? null : (findCollection(activeSource)?.path || null),
           pssm_ids: activeSource === "browser" ? reqPssmIds : [],
           motif_labels: activeSource === "browser" ? null : reqMotifLabels,
         };
