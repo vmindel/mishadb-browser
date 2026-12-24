@@ -732,6 +732,117 @@ def test_motif_path_security_symlink_escape_and_upload_policy(
         engine.shutdown()
 
 
+def test_db_motifs_dir_autoload_reload_switch_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """<GROOT>/motifs/ auto-loads lazily on startup, reload_db, and switch_db."""
+    _require_moodspy()
+    import shutil as _shutil
+
+    allowed_root = tmp_path / "lab_root"
+    outside_dir = tmp_path / "outside"
+    allowed_root.mkdir()
+    outside_dir.mkdir()
+
+    def _make_mini_db(db_dir: Path, genome: str) -> Path:
+        (db_dir / "tracks").mkdir(parents=True, exist_ok=True)
+        (db_dir / "seq").mkdir(parents=True, exist_ok=True)
+        (db_dir / "chrom_sizes.txt").write_text("chr1\t2000\n", encoding="utf-8")
+        (db_dir / "seq" / "chr1.seq").write_bytes(b"ACGT" * 500)
+        (db_dir / "genome_info.yaml").write_text(f"name: {genome}\n", encoding="utf-8")
+        return db_dir
+
+    db_mm10 = _make_mini_db(allowed_root / "mm10", "mm10")
+    db_hg38 = _make_mini_db(allowed_root / "hg38", "hg38")
+
+    shared_h14 = allowed_root / "H14CORE_meme_format.meme"
+    shared_h14.write_text(SAMPLE_MEME, encoding="utf-8")
+    shared_jaspar = allowed_root / "jaspar2024.jaspar"
+    shared_jaspar.write_text(SAMPLE_JASPAR, encoding="utf-8")
+    outside_secret = outside_dir / "secret.meme"
+    outside_secret.write_text(SAMPLE_MEME, encoding="utf-8")
+
+    # mm10/motifs has a symlink with clean alias name, a real file, a hidden file, a corrupt file, and a non-motif file
+    mm10_motifs = db_mm10 / "motifs"
+    mm10_motifs.mkdir()
+    (mm10_motifs / "H14CORE.meme").symlink_to(shared_h14)
+    (mm10_motifs / "JASPAR2024.jaspar").symlink_to(shared_jaspar)
+    (mm10_motifs / ".hidden.meme").write_text(SAMPLE_MEME, encoding="utf-8")
+    (mm10_motifs / "README.md").write_text("not motifs\n", encoding="utf-8")
+    (mm10_motifs / "corrupt.meme").write_text("not a valid meme file at all\n", encoding="utf-8")
+
+    # hg38/motifs has a HOMER file + an escaping symlink outside db_root/motifs_root
+    hg38_motifs = db_hg38 / "motifs"
+    hg38_motifs.mkdir()
+    (hg38_motifs / "hg_klf.motif").write_text(SAMPLE_HOMER, encoding="utf-8")
+    (hg38_motifs / "escape.meme").symlink_to(outside_secret)
+
+    # 1. Startup auto-loads <GROOT>/motifs/, deduplicating any path already passed via CLI --motifs
+    engine = MishaEngine(
+        db_mm10,
+        allow_runtime_db_switch=True,
+        db_root=allowed_root,
+        allow_runtime_motifs_load=True,
+        motifs_root=allowed_root,
+        initial_motif_collections=[("cli_jaspar", str(shared_jaspar))],
+    )
+    try:
+        cols = engine.list_motif_collections()
+        by_id = {c["id"]: c for c in cols}
+        # CLI --motifs kept its explicit alias & source="file"; JASPAR2024 symlink was NOT duplicated
+        assert set(by_id) == {"cli_jaspar", "H14CORE"}
+        assert by_id["cli_jaspar"]["source"] == "file"
+        assert by_id["H14CORE"]["source"] == "db"
+        assert by_id["H14CORE"]["path"] == str(shared_h14.resolve())
+        assert by_id["H14CORE"]["n_motifs"] == 1
+
+        # Add an uploaded collection (must survive reload_db and switch_db)
+        up = engine.import_motif_collection_text(
+            content=SAMPLE_HOMER,
+            name="user_upload",
+            filename="user_upload.motif",
+            fmt="homer",
+        )
+        assert up["source"] == "upload"
+
+        # 2. reload_db picks up newly added/removed files in <GROOT>/motifs/
+        (mm10_motifs / "extra_homer.motif").write_text(SAMPLE_HOMER, encoding="utf-8")
+        meta_reloaded = engine.reload_db()
+        reloaded_ids = {c["id"]: c["source"] for c in meta_reloaded["motif_collections"]}
+        assert reloaded_ids == {
+            "cli_jaspar": "file",
+            "user_upload": "upload",
+            "H14CORE": "db",
+            "extra_homer": "db",
+        }
+
+        # 3. switch_db replaces mm10's DB collections with hg38's DB collections,
+        #    preserves CLI "file" + "upload", and blocks symlink escaping db_root/motifs_root
+        meta_hg38 = engine.switch_db(db_hg38)
+        hg38_cols = {c["id"]: c["source"] for c in meta_hg38["motif_collections"]}
+        assert hg38_cols == {
+            "cli_jaspar": "file",
+            "user_upload": "upload",
+            "hg_klf": "db",
+        }
+        assert "H14CORE" not in hg38_cols
+        assert "escape" not in hg38_cols
+
+        # 4. Removing <GROOT>/motifs/ and reloading clears DB collections cleanly
+        _shutil.rmtree(hg38_motifs)
+        meta_empty = engine.reload_db()
+        assert {c["id"]: c["source"] for c in meta_empty["motif_collections"]} == {
+            "cli_jaspar": "file",
+            "user_upload": "upload",
+        }
+    finally:
+        engine.shutdown()
+
+    # 5. Graceful no-op when moodspy is unavailable
+    monkeypatch.setattr(moodspy_scan, "moodspy_available", lambda _d=None: (False, None))
+    assert moodspy_scan.load_db_motif_collections(db_mm10) == []
+
+
 # ---------------------------------------------------------------------------
 # 2. REST API (/api/moodspy/*) via FastAPI TestClient
 # ---------------------------------------------------------------------------

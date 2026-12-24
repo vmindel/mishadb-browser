@@ -96,7 +96,7 @@ Without activating the environment, call it by full path (`.venv/bin/misha-brows
 | `--frags [ALIAS=]PATH` | *(none)* | Load a `pyvplot.FragmentStore` `.frags.npz` file as a 2D cut-end / V-plot track (repeatable) |
 | `--frags-dir DIR` | *(none)* | Discover and load all `.frags.npz` files in a directory (repeatable) |
 | `--frags-root DIR` | *(none)* | Allowlisted directory root for loading `.frags.npz` files from **`+ Add → 2D fragments`** (defaults to `--models-root`) |
-| `--motifs [ALIAS=]PATH` | *(none)* | Load an external PWM/motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM, `.gz`) or directory of motif files for `moodspy` region scanning (repeatable) |
+| `--motifs [ALIAS=]PATH` | *(none)* | Load an external PWM/motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM, `.gz`) or directory of motif files for `moodspy` region scanning (repeatable; files in `<GROOT>/motifs/` are also auto-loaded per DB on startup, reload, and DB switch) |
 | `--motifs-root DIR` | *(none)* | Allowlisted directory root for loading server-side motif files from the UI (defaults to `--models-root`; on non-loopback hosts, `--motifs-root`, `--models-root`, or `--allow-model-load` enables runtime motif file loading, confined to `DIR` when set) |
 | `--moodspy-dir DIR` | *(auto)* | Optional path to a local `moodspy` checkout if not pip-installed (env: `MOODSPY_DIR`) |
 | `--token TOKEN` | *(auto)* | Access token required by every request (env: `MISHA_BROWSER_TOKEN`, which unlike the flag is not visible in `ps`; characters `A-Z a-z 0-9 . _ ~ -`). Auto-generated on non-loopback binds; off on loopback binds unless given |

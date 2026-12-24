@@ -7,6 +7,7 @@ Mirrors ``misha_browser/fragments.py``: ``moodspy`` is imported lazily so the re
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -22,6 +23,8 @@ import numpy as np
 
 from .engine_common import _normalize_strand_mode
 from .models import _LAB_USER_DIR, _MODULES_DIR, sanitize_alias
+
+log = logging.getLogger(__name__)
 
 
 MAX_MOODSPY_SPAN = 200_000
@@ -332,6 +335,7 @@ def load_motif_collection_from_file(
     path: str | Path,
     *,
     alias: str | None = None,
+    source: str = "file",
     moodspy_dir: str | None = None,
 ) -> dict[str, Any]:
     """Load a motif collection file using ``moodspy.read_motifs``."""
@@ -350,10 +354,84 @@ def load_motif_collection_from_file(
         motifs=motifs,
         cid=cid,
         display_name=display_name,
-        source="file",
+        source=source,
         path=str(p),
         mp=mp,
     )
+
+
+def _path_is_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def load_db_motif_collections(
+    db_path: Path | str,
+    *,
+    allowed_roots: Sequence[Path | str] | None = None,
+    moodspy_dir: str | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-load motif collection files placed in ``<GROOT>/motifs/``.
+
+    Returns an empty list when ``<GROOT>/motifs/`` does not exist or ``moodspy`` is unavailable.
+    Unreadable/corrupt files and symlinks escaping ``allowed_roots`` (when specified) are
+    skipped with a warning so a stray file never blocks startup, reload, or DB switching.
+    """
+    motifs_dir = Path(db_path) / "motifs"
+    if not motifs_dir.is_dir():
+        return []
+    if not moodspy_available(moodspy_dir)[0]:
+        return []
+
+    roots_resolved: list[Path] | None = None
+    if allowed_roots is not None:
+        roots_resolved = [Path(r).expanduser().resolve() for r in allowed_roots]
+
+    try:
+        entries = sorted(motifs_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        log.warning("Could not list DB motifs directory '%s': %s", motifs_dir, exc)
+        return []
+
+    loaded: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for entry in entries:
+        if entry.name.startswith(".") or not _is_motif_filename(entry.name):
+            continue
+        try:
+            resolved = entry.resolve(strict=True)
+        except OSError as exc:
+            log.warning("Skipping unreadable DB motif entry '%s': %s", entry, exc)
+            continue
+        if not resolved.is_file():
+            continue
+        if roots_resolved is not None and not any(_path_is_within_root(resolved, root) for root in roots_resolved):
+            log.warning(
+                "Skipping DB motif entry '%s' -> '%s' (outside allowed roots).",
+                entry,
+                resolved,
+            )
+            continue
+        res_str = str(resolved)
+        if res_str in seen_paths:
+            continue
+        seen_paths.add(res_str)
+        alias = _strip_motif_ext(entry.name)
+        try:
+            rec = load_motif_collection_from_file(
+                resolved,
+                alias=alias,
+                source="db",
+                moodspy_dir=moodspy_dir,
+            )
+        except Exception as exc:
+            log.warning("Skipping DB motif file '%s': %s", entry, exc)
+            continue
+        loaded.append(rec)
+    return loaded
 
 
 def _safe_temp_filename(filename: str | None, fallback_name: str | None) -> str:

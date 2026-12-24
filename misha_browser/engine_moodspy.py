@@ -26,6 +26,7 @@ from .moodspy_scan import (
     _motif_signature,
     discover_motif_files,
     import_moodspy,
+    load_db_motif_collections,
     load_motif_collection_from_file,
     moodspy_available,
     parse_motif_collection_text,
@@ -122,9 +123,9 @@ class MoodspyMixin:
     def _store_collection_locked(self, rec: dict[str, Any]) -> dict[str, Any]:
         """Insert ``rec`` under a unique slugified id (idempotent reload for identical file path)."""
         base_id = rec["id"]
-        if rec["source"] == "file" and rec["path"]:
+        if rec["source"] in ("file", "db") and rec["path"]:
             for existing_id, existing in self._motif_collections.items():
-                if existing["source"] == "file" and existing["path"] == rec["path"]:
+                if existing["source"] in ("file", "db") and existing["path"] == rec["path"]:
                     rec["id"] = existing_id
                     self._motif_collections[existing_id] = rec
                     return serialize_motif_collection(rec)
@@ -137,6 +138,57 @@ class MoodspyMixin:
         rec["id"] = cid
         self._motif_collections[cid] = rec
         return serialize_motif_collection(rec)
+
+    def _refresh_db_motif_collections(
+        self,
+        db_path: str | Path,
+        *,
+        enforce_roots: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Auto-load ``<GROOT>/motifs/`` collections off-lock and swap ``source == 'db'`` entries.
+
+        Preserves CLI/runtime ``source == 'file'`` and browser ``source == 'upload'`` collections,
+        and avoids duplicating any DB file whose canonical path is already loaded as ``'file'``.
+        """
+        target_db = Path(db_path).expanduser().resolve()
+        allowed_roots: list[Path] | None = None
+        if enforce_roots:
+            roots: list[Path] = []
+            if self.db_root is not None:
+                roots.append(Path(self.db_root))
+            if self.motifs_root is not None:
+                roots.append(Path(self.motifs_root))
+            if roots:
+                allowed_roots = [target_db, *roots]
+            elif not self.allow_runtime_motifs_load:
+                allowed_roots = [target_db]
+
+        # Parse motif files outside all locks so DB/viewport requests never stall.
+        db_recs = load_db_motif_collections(
+            target_db,
+            allowed_roots=allowed_roots,
+            moodspy_dir=self.moodspy_dir,
+        )
+
+        # Follow strict lock order (_lock -> _moodspy_lock) and guard against a concurrent DB switch.
+        loaded: list[dict[str, Any]] = []
+        with self._lock:
+            if Path(self.db_path).expanduser().resolve() != target_db:
+                return []
+            with self._moodspy_lock:
+                self._motif_collections = {
+                    k: v for k, v in self._motif_collections.items() if v.get("source") != "db"
+                }
+                existing_file_paths = {
+                    v["path"]
+                    for v in self._motif_collections.values()
+                    if v.get("source") == "file" and v.get("path")
+                }
+                for rec in db_recs:
+                    if rec.get("path") and rec["path"] in existing_file_paths:
+                        continue
+                    loaded.append(self._store_collection_locked(rec))
+        return loaded
 
     def load_motif_collection_file(
         self,

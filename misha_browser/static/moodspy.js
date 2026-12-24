@@ -428,6 +428,9 @@
     let editingTrackId = null;
     let lastModalTrackId = undefined;
     let activeSource = "browser";
+    let userPickedSource = false;
+    let cachedDbPath = null;
+    let cachedColSigs = {};
     let collectionMotifCache = {};
     let selectedIds = new Set();
     let selectAllMode = false;
@@ -1018,6 +1021,34 @@
         pathRow.classList.toggle("hidden", !allowRuntimeLoad);
       }
 
+      const curDbPath = String(state.meta?.db_path || "");
+      if (cachedDbPath !== null && cachedDbPath !== curDbPath) {
+        collectionMotifCache = {};
+        cachedColSigs = {};
+        activeSource = "browser";
+        userPickedSource = false;
+        lastScanResult = null;
+        lastScanParams = null;
+        activeMotifFilter = null;
+      }
+      cachedDbPath = curDbPath;
+      const nextSigs = {};
+      for (const c of collectionsList()) {
+        const cid = collectionIdOf(c);
+        if (!cid) continue;
+        const sig = `${c.path || ""}|${c.n_motifs ?? ""}|${c.source || ""}`;
+        nextSigs[cid] = sig;
+        if (cachedColSigs[cid] && cachedColSigs[cid] !== sig) {
+          delete collectionMotifCache[cid];
+        }
+      }
+      for (const cid of Object.keys(collectionMotifCache)) {
+        if (!Object.prototype.hasOwnProperty.call(nextSigs, cid)) {
+          delete collectionMotifCache[cid];
+        }
+      }
+      cachedColSigs = nextSigs;
+
       editingTrackId = opts.trackId || null;
       const track = editingTrackId
         ? (state.tracks || []).find((t) => t.id === editingTrackId) || null
@@ -1082,7 +1113,12 @@
         }
       } else {
         region = opts.region || state.region || { chrom: state.chrom, start: state.start, end: state.end };
-        targetSource = activeSource;
+        const cols = collectionsList();
+        if (!userPickedSource && activeSource === "browser" && cols.length > 0) {
+          targetSource = collectionIdOf(cols[0]) || "browser";
+        } else {
+          targetSource = activeSource;
+        }
       }
 
       const regInput = byId("mspy-region-input");
@@ -1306,6 +1342,7 @@
       });
 
       byId("mspy-source-select")?.addEventListener("change", (e) => {
+        userPickedSource = true;
         switchSource(e.target.value);
       });
 

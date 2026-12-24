@@ -39,10 +39,15 @@ class DBRuntimeMixin:
                 db_pssms = load_db_pssms(Path(self.db_path))
                 self._pssms = {k: v for k, v in self._pssms.items() if v["source"] != "db"}
                 self._pssms.update(db_pssms)
+                active_db = self.db_path
             finally:
                 self._clear_vplot_2d_cache_locked(None)
                 self._clear_hic_cache_locked(None)
                 self._invalidate_after_mount_change_locked(prune_vtracks=True)
+        self._refresh_db_motif_collections(
+            active_db,
+            enforce_roots=(self.db_root is not None or self.motifs_root is not None),
+        )
         # Gene index is invalidated instantaneously by _catalog_version mismatch.
         self._start_gene_index_build()
         return self.get_metadata()
@@ -578,6 +583,7 @@ class DBRuntimeMixin:
             except Exception:
                 pass
 
+        self._refresh_db_motif_collections(new_db, enforce_roots=True)
         self._refresh_gene_index_async()
         self.warm_worker()
         return self.get_metadata()

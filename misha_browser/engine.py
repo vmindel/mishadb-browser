@@ -347,6 +347,8 @@ class MishaEngine(
             for alias, mpath in initial_motif_collections:
                 self.load_motif_collection_file(mpath, alias=alias, check_policy=False)
 
+        self._refresh_db_motif_collections(self.db_path, enforce_roots=False)
+
         self._start_gene_index_build()
 
     def _load_catalog_locked(self) -> None:
