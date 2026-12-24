@@ -101,6 +101,37 @@ The gene track comes from the UCSC annotation, not from the database's own gene 
 transcript models can differ from what the browser shows. An interval set with no category column is
 drawn in its track colour; the browser tints such a set by strand.
 
+### Region selector
+
+Select part of the view to act on just that part. Either hold `Alt` (`Option` on a Mac) and drag
+across the ruler or any track, or click **Region** in the top bar and then drag. Where the desktop
+takes `Alt` + drag for itself (some Linux window managers), use the button.
+
+The selection is kept in genomic coordinates (0-based, half-open, like every coordinate in the
+browser), so it stays on its bases while you pan and zoom, and it is drawn across every track. A menu
+opens where the drag ended; the **Region** button reopens it and shows the region's size.
+
+| Menu item | What it does |
+|---|---|
+| Coordinate box | Type exact coordinates (`chr17:35506000-35508500`, or just `35506000-35508500`) and press `Enter` |
+| Zoom to region | Navigates to the region and clears the selection |
+| Coordinates | Copies `chrom:start-end` |
+| DNA sequence | Copies the region's FASTA (≤ 50 kb), exactly the selected bases even under 10 bp |
+| `pymisha` Python snippet | The same snippet as the Share menu, with the region as the window |
+| `pygenomic_tracks` plot code | The same plot script, drawing only the region |
+| Mutate this region… | Opens the in-silico edit dialog (section 6) with the region filled in |
+| Select another region | Arms the next drag |
+| Clear selection | Also `Esc` |
+
+Code copied for a region uses the bin sizes the browser itself would use at that zoom: it asks the
+server for the region's tracks as a zoom to it would (tracks that run a model are worked out without
+running the model). While a region is selected, the Share menu's whole-view `pygenomic_tracks` code
+marks it with `pygt.highlight`.
+
+`Shift` + drag is unchanged: it zooms to the dragged span straight away. `Alt` + click on a motif hit
+or heatmap row also still works; only an `Alt` *drag* selects. The selection is not part of saved
+sessions or share links, and switching database clears it.
+
 ---
 
 ## 6. Live ML Model Virtual Tracks & In-Silico Perturbations

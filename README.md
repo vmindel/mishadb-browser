@@ -169,6 +169,7 @@ For local Mac usage (CPU or Apple Silicon MPS), install `torch` + `pymisha_nn` i
 | Pan left / right | Click + drag on any track or ruler, horizontal scroll, or `←` / `→` |
 | Zoom in / out | Mouse wheel / pinch (anchored under cursor), `+` / `-`, or double-click |
 | Box zoom | `Shift` + drag across ruler or any track |
+| Select a region | `Alt` / `Option` + drag across ruler or any track, or click **Region** and drag. A menu offers zoom, copy coordinates / FASTA / `pymisha` or `pygenomic_tracks` code for the region, and in-silico mutation. `Esc` clears |
 | Jump along chromosome | Click or drag on the top chromosome ideogram |
 | Search gene or locus | `/` (accepts gene symbols like `Hand1` or coordinates like `chr1:3,670,000-3,680,000`) |
 | Previous / Next peak | `[` / `]` (when a `gscreen` or BED peak queue is loaded) |

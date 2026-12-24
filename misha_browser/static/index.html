@@ -53,6 +53,10 @@
           <button id="btn-whole-chrom" type="button" class="icon-btn" title="Whole chromosome" aria-label="Zoom to whole chromosome">&#10530;</button>
         </div>
 
+        <div class="menu-wrap region-wrap">
+          <button id="btn-region" type="button" class="btn btn-ghost btn-sm" title="Select a region: click, then drag across the tracks (or Alt/Option + drag). Esc clears it." aria-haspopup="true">Region</button>
+        </div>
+
         <div id="peak-nav-pill" class="peak-nav-pill hidden" title="Peak queue navigation ([ prev, ] next)">
           <button id="btn-peak-prev" type="button" class="tiny-btn" title="Previous region ([)" aria-label="Previous region">&#9664;</button>
           <span id="peak-nav-label" class="peak-nav-label">1 / 1</span>
@@ -378,6 +382,7 @@
             <span><kbd>drag</kbd> pan</span>
             <span><kbd>wheel</kbd> zoom</span>
             <span><kbd>shift</kbd>+drag box zoom</span>
+            <span><kbd>alt</kbd>+drag select region</span>
             <span><kbd>/</kbd> search</span>
             <button id="btn-help" type="button" class="status-link" title="Keyboard shortcuts and gestures (?)">All shortcuts <kbd>?</kbd></button>
           </div>
@@ -388,6 +393,27 @@
 
   <!-- Track Settings Popover (shared, positioned dynamically) -->
   <div id="track-popover" class="popover track-popover hidden"></div>
+
+  <!-- Region selector menu (positioned dynamically: beside the selection, or under the Region button) -->
+  <div id="region-popover" class="popover menu-popover region-popover hidden" role="dialog" aria-label="Selected region">
+    <div class="menu-label">Selected region <span id="region-size" class="menu-hint"></span></div>
+    <div class="region-coords-row">
+      <input id="region-input" type="text" spellcheck="false" autocomplete="off" aria-label="Selected region coordinates (0-based, half-open)" title="Edit to set exact coordinates, then press Enter" />
+    </div>
+    <button type="button" class="menu-item" id="act-region-zoom">Zoom to region</button>
+    <div class="menu-sep"></div>
+    <div class="menu-label">Copy for this region</div>
+    <button type="button" class="menu-item" id="act-region-coords">Coordinates</button>
+    <button type="button" class="menu-item" id="act-region-fasta">DNA sequence <span class="menu-hint">FASTA &le; 50 kb</span></button>
+    <button type="button" class="menu-item" id="act-region-code">pymisha Python snippet</button>
+    <button type="button" class="menu-item" id="act-region-pygt">pygenomic_tracks plot code</button>
+    <div class="menu-sep"></div>
+    <div class="menu-label">Model</div>
+    <button type="button" class="menu-item" id="act-region-mutate">Mutate this region&hellip; <span class="menu-hint">in-silico edit</span></button>
+    <div class="menu-sep"></div>
+    <button type="button" class="menu-item" id="act-region-reselect">Select another region</button>
+    <button type="button" class="menu-item" id="act-region-clear">Clear selection <span class="menu-hint">Esc</span></button>
+  </div>
 
   <!-- Hover Tooltip -->
   <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
@@ -1222,6 +1248,7 @@
               <dt><kbd>wheel</kbd> / <kbd>+</kbd> <kbd>-</kbd></dt><dd>Zoom, anchored under the cursor</dd>
               <dt><kbd>double-click</kbd></dt><dd>Zoom in on a position</dd>
               <dt><kbd>shift</kbd> + <kbd>drag</kbd></dt><dd>Box zoom on the ruler or any track</dd>
+              <dt><kbd>alt</kbd> + <kbd>drag</kbd></dt><dd>Select a region (or <strong>Region</strong>, then drag): zoom to it, copy its sequence or code, or mutate it. <kbd>Esc</kbd> clears</dd>
               <dt><kbd>/</kbd></dt><dd>Search a gene symbol or <code>chr:start-end</code></dd>
               <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous / next region in the peak queue</dd>
               <dt>Ideogram</dt><dd>Click or drag to jump along the chromosome</dd>

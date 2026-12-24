@@ -125,7 +125,9 @@
     hoverY: null,
     hoverTrackId: null,
     hicHoverAnchors: null, // { bp1, bp2 } when hovering a Hi-C triangle pixel
-    selection: null, // { x0, x1 }
+    selection: null, // { x0, x1 }: a drag in progress, in canvas pixels
+    region: null, // { chrom, start, end }: the selected region (0-based, half-open)
+    regionArmed: false, // the next drag on the tracks selects a region
     theme: localStorage.getItem("mb_theme") || "dark",
     bookmarks: [],
     colorIdx: 0,
@@ -189,6 +191,10 @@
     btnOpenExpr: document.getElementById("btn-open-expr"),
     btnCopyMenu: document.getElementById("btn-copy-menu"),
     copyPopover: document.getElementById("copy-popover"),
+    btnRegion: document.getElementById("btn-region"),
+    regionPopover: document.getElementById("region-popover"),
+    regionInput: document.getElementById("region-input"),
+    regionSize: document.getElementById("region-size"),
     btnTheme: document.getElementById("btn-theme"),
     btnAddMenu: document.getElementById("btn-add-menu"),
     addPopover: document.getElementById("add-popover"),
@@ -350,9 +356,227 @@
     return `${n}bp`;
   }
 
+  /* ------------------------------------------------------------------
+   * Region selector: a sub-region of the view, kept in genomic coordinates
+   * (0-based, half-open) so it survives panning and zooming. It is the
+   * target for "zoom here", copy coordinates / sequence / code, and
+   * in-silico edits.
+   * ------------------------------------------------------------------ */
+
+  // A dragged pixel span on a canvas `widthPx` wide showing [viewStart, viewEnd), as whole bases (at least one).
+  function regionFromPixels(x0, x1, widthPx, viewStart, viewEnd, chromSize) {
+    const w = Math.max(1, widthPx);
+    const span = viewEnd - viewStart;
+    const size = Number.isFinite(chromSize) && chromSize > 0 ? chromSize : viewEnd;
+    const at = (x) => Math.round(viewStart + (Math.max(0, Math.min(w, x)) / w) * span);
+    const start = Math.max(0, Math.min(size - 1, at(Math.min(x0, x1))));
+    const end = Math.max(start + 1, Math.min(size, at(Math.max(x0, x1))));
+    return { start, end };
+  }
+
+  // The part of `region` that shows in the view, in canvas pixels (null when none of it does).
+  // A region narrower than `minPx` is widened about its centre so it stays visible when zoomed out.
+  function regionToPixels(region, chrom, viewStart, viewEnd, widthPx, minPx = 3) {
+    if (!region || region.chrom !== chrom || region.end <= viewStart || region.start >= viewEnd) return null;
+    const span = Math.max(1, viewEnd - viewStart);
+    let x0 = ((Math.max(region.start, viewStart) - viewStart) / span) * widthPx;
+    let x1 = ((Math.min(region.end, viewEnd) - viewStart) / span) * widthPx;
+    if (x1 - x0 < minPx) {
+      const mid = (x0 + x1) / 2;
+      x0 = mid - minPx / 2;
+      x1 = mid + minPx / 2;
+    }
+    return { x0, x1 };
+  }
+
+  // "chr1:1,000-2,000", "1000-2000" or "1000 2000" (then on `defaultChrom`) as a region; null if it is not one.
+  function parseRegionText(text, defaultChrom, chromSizes) {
+    const m = /^\s*(?:([^\s:]+)\s*:)?\s*([\d,]+)\s*(?:-|\.\.|\s)\s*([\d,]+)\s*$/.exec(String(text ?? ""));
+    if (!m) return null;
+    const chrom = m[1] || defaultChrom;
+    const size = chromSizes?.[chrom];
+    const start = parseInt(m[2].replace(/,/g, ""), 10);
+    const end = parseInt(m[3].replace(/,/g, ""), 10);
+    if (!size || !Number.isFinite(start) || !Number.isFinite(end) || start >= end || end > size) return null;
+    return { chrom, start, end };
+  }
+
+  function formatRegion(region) {
+    return `${region.chrom}:${region.start}-${region.end}`;
+  }
+
+  // What the canvases draw: a drag in progress, else the selected region where it crosses the view.
+  function currentSelectionPx() {
+    return state.selection || regionToPixels(state.region, state.chrom, state.start, state.end, getCanvasWidth());
+  }
+
+  function syncRegionUi() {
+    const r = state.region;
+    el.btnRegion.classList.toggle("active", !!r);
+    el.btnRegion.classList.toggle("armed", state.regionArmed);
+    document.body.classList.toggle("region-armed", state.regionArmed);
+    el.btnRegion.textContent = r ? `Region \u00b7 ${R.formatBp(r.end - r.start)}` : state.regionArmed ? "Drag to select\u2026" : "Region";
+    if (r) {
+      el.regionInput.value = formatRegion(r);
+      el.regionInput.classList.remove("invalid");
+      el.regionSize.textContent = `${(r.end - r.start).toLocaleString()} bp`;
+    } else {
+      el.regionPopover.classList.add("hidden");
+    }
+  }
+
+  let regionMenuShownAt = 0;
+  // Open the region menu beside `anchor` ({ x, y } in viewport pixels), or under the Region button.
+  function showRegionMenu(anchor = null) {
+    if (!state.region) return;
+    closeTopMenus(el.regionPopover);
+    closeTrackPopover();
+    const pop = el.regionPopover;
+    pop.classList.remove("hidden");
+    const btn = el.btnRegion.getBoundingClientRect();
+    const x = anchor ? anchor.x + 12 : btn.left;
+    const y = anchor ? anchor.y + 14 : btn.bottom + 5;
+    pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, x))}px`;
+    pop.style.top = `${Math.max(8, Math.min(window.innerHeight - pop.offsetHeight - 8, y))}px`;
+    regionMenuShownAt = performance.now();
+  }
+
+  function setRegion(region, { openMenu = false, anchor = null } = {}) {
+    state.region = region ? { chrom: region.chrom, start: region.start, end: region.end } : null;
+    state.regionArmed = false;
+    syncRegionUi();
+    redrawAll();
+    if (state.region && openMenu) showRegionMenu(anchor);
+  }
+
+  // Arm or disarm "the next drag on the tracks selects a region".
+  function armRegionSelect(on) {
+    state.regionArmed = !!on;
+    if (on) {
+      closeTopMenus();
+      setStatus("Drag across the ruler or any track to select a region (Esc cancels)");
+    }
+    syncRegionUi();
+  }
+
+  function zoomToRegion() {
+    const r = state.region;
+    if (!r) return;
+    setRegion(null);
+    navigateTo(r.chrom, r.start, r.end, { pushHistory: true, immediate: true });
+  }
+
+  // Run a code builder as if the selected region were the viewport. `signalData` is the server's answer
+  // for the region (it carries the bin sizes the browser would use there); view-wide data that does not
+  // apply to the region is set aside while the builder runs.
+  function buildCodeForRegion(build, region, signalData) {
+    const saved = { chrom: state.chrom, start: state.start, end: state.end, region: state.region, data: state.data };
+    state.chrom = region.chrom;
+    state.start = region.start;
+    state.end = region.end;
+    state.region = null;
+    const intervals = {};
+    for (const [name, iv] of Object.entries(saved.data.intervals || {})) {
+      intervals[name] = Array.isArray(iv?.items)
+        ? Object.assign({}, iv, { items: iv.items.filter((it) => it.end > region.start && it.start < region.end) })
+        : iv;
+    }
+    state.data = Object.assign({}, saved.data, { signals: signalData || {}, fragments: {}, pssmHits: {}, intervals });
+    try {
+      return build();
+    } finally {
+      state.chrom = saved.chrom;
+      state.start = saved.start;
+      state.end = saved.end;
+      state.region = saved.region;
+      state.data = saved.data;
+    }
+  }
+
+  // The bin size the server would use over `span` bp for a track that runs a model, worked out here
+  // (as engine_signals.py plans it) so that copying code never starts a model run.
+  function modelTrackRegionBin(t, span, widthPx) {
+    const int = (v) => (v === "" || v === null || v === undefined ? NaN : Math.trunc(Number(v)));
+    const w = Math.max(300, widthPx);
+    const fixed = int(t.binsize);
+    if (t.kind === "heatmap") {
+      const auto = Math.max(1, Math.ceil(span / Math.max(160, Math.min(1200, Math.trunc(w)))));
+      return Math.max(fixed >= 1 ? fixed : auto, Math.ceil(span / 2000));
+    }
+    const auto = Math.max(1, Math.ceil(span / Math.max(200, Math.min(2400, Math.trunc(w * 1.25)))));
+    const nativeOf = (alias) => Math.max(1, int(state.modelMap[alias]?.bin_size) || 1);
+    let native = 1;
+    if (t.kind === "model") {
+      native = nativeOf(t.modelAlias);
+    } else {
+      const toks = String(t.expr || "").match(/[A-Za-z_][A-Za-z0-9_.]*/g) || [];
+      const bins = (state.meta?.model_vtracks || []).filter((mv) => toks.includes(mv.name)).map((mv) => nativeOf(mv.model_alias));
+      if (bins.length > 0) native = Math.min(...bins);
+    }
+    const bin = t.binsize === "native" ? native : fixed >= 1 ? fixed : Math.max(native, auto);
+    return Math.max(bin, Math.ceil(span / 25000));
+  }
+
+  let regionQuerySeq = 0;
+  // The region's 1D signals as a zoom to it would fetch them, without touching the view. Only the bin
+  // sizes matter to the code builders, so tracks that would run a model are worked out here instead.
+  async function fetchRegionSignals(region) {
+    const tracks = state.tracks.filter((t) => ["track", "expr", "heatmap", "model", "pwm"].includes(t.kind));
+    const widthPx = getCanvasWidth();
+    const span = Math.max(10, region.end - region.start); // the server's minimum window
+    const out = {};
+    for (const t of tracks.filter(isModelSignalTrack)) {
+      out[t.id] = { id: t.id, effective_binsize: modelTrackRegionBin(t, span, widthPx) };
+    }
+    const direct = tracks.filter((t) => !isModelSignalTrack(t));
+    if (direct.length === 0) return out;
+    regionQuerySeq += 1;
+    const res = await apiJson("/api/signals", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        // Its own client id: this query must not supersede, or be superseded by, the view's own queries.
+        "X-View-Client": `${VIEW_CLIENT_ID}:region`,
+        "X-View-Seq": String(regionQuerySeq),
+      },
+      body: JSON.stringify({
+        chrom: region.chrom,
+        start: region.start,
+        end: region.end,
+        width_px: widthPx,
+        tracks: direct.map(buildSignalTrackReq),
+      }),
+    });
+    for (const tr of res.tracks || []) out[tr.id] = tr;
+    return out;
+  }
+
+  async function copyRegionCode(build, what) {
+    const region = state.region;
+    if (!region) return;
+    el.regionPopover.classList.add("hidden");
+    setStatus(`Preparing ${what} for ${formatRegion(region)}\u2026`);
+    let signalData = null;
+    try {
+      signalData = await fetchRegionSignals(region);
+    } catch (err) {
+      console.warn("Region signal query failed; using each track's configured bin size", err);
+    }
+    let code;
+    try {
+      code = buildCodeForRegion(build, region, signalData);
+    } catch (err) {
+      console.error(err);
+      setStatus(`Could not build the code: ${err.message}`);
+      return;
+    }
+    const note = signalData ? "" : " (bin sizes are the tracks' configured ones: the server query failed)";
+    await copyTextToClipboard(code, `Copied ${what} for ${formatRegion(region)}${note}`);
+  }
+
   /* Top-bar dropdown menus: only one is open at a time */
   function closeTopMenus(except = null) {
-    for (const pop of [el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover]) {
+    for (const pop of [el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover, el.regionPopover]) {
       if (pop && pop !== except) pop.classList.add("hidden");
     }
   }
@@ -1543,8 +1767,9 @@
   /* Redraw All Canvases */
   function redrawAll() {
     const editRanges = getActiveEditRanges();
+    const sel = currentSelectionPx();
     R.drawIdeogram(el.canvasIdeogram, state.data.cytobands, state.start, state.end, state.theme);
-    R.drawRuler(el.canvasRuler, state.start, state.end, state.theme, state.hoverX, state.selection, editRanges);
+    R.drawRuler(el.canvasRuler, state.start, state.end, state.theme, state.hoverX, sel, editRanges);
     R.drawSequence(
       el.canvasSequence,
       state.start,
@@ -1552,7 +1777,7 @@
       state.data.sequence,
       state.theme,
       state.hoverX,
-      state.selection,
+      sel,
       editRanges
     );
 
@@ -1572,7 +1797,7 @@
           yBoundsMap[t.id],
           state.theme,
           state.hoverX,
-          state.selection,
+          sel,
           { editRanges, isPending: !!state.modelPending[t.id] }
         );
       } else if (t.kind === "heatmap") {
@@ -1585,7 +1810,7 @@
           state.theme,
           state.hoverX,
           state.hoverTrackId === t.id ? state.hoverY : null,
-          state.selection,
+          sel,
           { editRanges, isPending: !!state.modelPending[t.id] }
         );
       } else if (t.kind === "fragments" || t.kind === "model_2d") {
@@ -1593,7 +1818,7 @@
           theme: state.theme,
           hoverX: state.hoverX,
           hoverY: state.hoverTrackId === t.id ? state.hoverY : null,
-          selection: state.selection,
+          selection: sel,
           editRanges,
           isPending: !!state.model2dPending[t.id],
         });
@@ -1607,7 +1832,7 @@
           state.theme,
           state.hoverX,
           state.hoverTrackId === t.id ? state.hoverY : null,
-          state.selection,
+          sel,
           { editRanges, isPending: !!state.hicPending[t.id] }
         );
       } else if (t.kind === "pssm_hits") {
@@ -1619,7 +1844,7 @@
           t,
           state.theme,
           state.hoverX,
-          state.selection
+          sel
         );
       } else if (t.kind === "genes") {
         state.hitBoxes[t.id] = R.drawGeneTrack(
@@ -1629,7 +1854,7 @@
           state.data.genes,
           state.theme,
           state.hoverX,
-          state.selection
+          sel
         );
       } else if (t.kind === "interval") {
         state.hitBoxes[t.id] = R.drawIntervalTrack(
@@ -1640,7 +1865,7 @@
           t,
           state.theme,
           state.hoverX,
-          state.selection
+          sel
         );
       }
     }
@@ -4903,7 +5128,8 @@
 
     wrap.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
-      if (trackId && !e.shiftKey && !e.altKey) {
+      const regionArmed = state.regionArmed;
+      if (trackId && !e.shiftKey && !e.altKey && !regionArmed) {
         const td = state.data.signals[trackId] || state.data.fragments[trackId];
         if (td && (td.mode === "zoom_in" || td.zoom_required) && td.max_span) {
           e.preventDefault();
@@ -4913,7 +5139,10 @@
           return;
         }
       }
-      if (e.altKey && trackId) {
+      // Alt + click on a motif hit or heatmap row acts on it; with a drag, Alt selects a region instead,
+      // so the click action waits for mouse-up.
+      let altClick = null;
+      if (e.altKey && trackId && !regionArmed) {
         const t = state.tracks.find((tr) => tr.id === trackId);
         if (t && t.kind === "pssm_hits") {
           const rect = wrap.getBoundingClientRect();
@@ -4922,14 +5151,14 @@
           const boxes = state.hitBoxes[t.id] || [];
           const box = boxes.find((b) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
           if (box && box.hit) {
-            e.preventDefault();
-            openModelModal("perturb", {
-              chrom: state.chrom,
-              start: box.hit.start,
-              end: box.hit.end,
-              name: `${sanitizeIdent(t.label.replace(/\s*hits$/i, ""))}_KO_${box.hit.start}`,
-            });
-            return;
+            const chrom = state.chrom;
+            altClick = () =>
+              openModelModal("perturb", {
+                chrom,
+                start: box.hit.start,
+                end: box.hit.end,
+                name: `${sanitizeIdent(t.label.replace(/\s*hits$/i, ""))}_KO_${box.hit.start}`,
+              });
           }
         }
         if (t && t.kind === "heatmap") {
@@ -4939,15 +5168,16 @@
           const coord = Math.floor(state.start + (x / Math.max(1, rect.width)) * (state.end - state.start));
           const hit = R.hitTestHeatmap(state.data.signals[t.id], coord, y, rect.height);
           if (hit && hit.trackName) {
-            e.preventDefault();
-            const idx = state.tracks.findIndex((tr) => tr.id === t.id);
-            if (state.trackMap[hit.trackName]) {
-              addSignalTrack(hit.trackName, { label: hit.rowName, insertAt: idx + 1 });
-            } else {
-              addExpressionTrack({ label: hit.rowName, expr: hit.trackName, insertAt: idx + 1 });
-            }
-            setStatus(`Opened "${hit.rowName}" as wiggle track`);
-            return;
+            altClick = () => {
+              const idx = state.tracks.findIndex((tr) => tr.id === t.id);
+              if (idx < 0) return;
+              if (state.trackMap[hit.trackName]) {
+                addSignalTrack(hit.trackName, { label: hit.rowName, insertAt: idx + 1 });
+              } else {
+                addExpressionTrack({ label: hit.rowName, expr: hit.trackName, insertAt: idx + 1 });
+              }
+              setStatus(`Opened "${hit.rowName}" as wiggle track`);
+            };
           }
         }
       }
@@ -4956,10 +5186,12 @@
       dragStartX = e.clientX - rect.left;
       panStartCoord = state.start;
       panEndCoord = state.end;
-      dragMode = e.shiftKey ? "select" : "pan";
-      wrap.classList.add(dragMode === "select" ? "selecting" : "dragging");
+      // 'region' keeps the dragged span as the selected region; 'select' (Shift) zooms to it.
+      dragMode = regionArmed || e.altKey ? "region" : e.shiftKey ? "select" : "pan";
+      if (dragMode === "region") e.preventDefault(); // no text selection while dragging
+      wrap.classList.add(dragMode === "pan" ? "dragging" : "selecting");
 
-      if (dragMode === "select") {
+      if (dragMode !== "pan") {
         state.selection = { x0: dragStartX, x1: dragStartX };
       }
 
@@ -4975,13 +5207,13 @@
           state.end = c.end;
           syncTopbar({ syncHash: false });
           redrawAll();
-        } else if (dragMode === "select") {
+        } else {
           state.selection = { x0: dragStartX, x1: Math.max(0, Math.min(w, x)) };
           redrawAll();
         }
       };
 
-      const onUp = () => {
+      const onUp = (ev) => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
         wrap.classList.remove("dragging", "selecting");
@@ -4991,12 +5223,24 @@
           } else {
             writeUrlHash();
           }
-        } else if (dragMode === "select" && state.selection) {
+        } else if (state.selection) {
           const w = Math.max(1, rect.width);
           const sx0 = Math.min(state.selection.x0, state.selection.x1);
           const sx1 = Math.max(state.selection.x0, state.selection.x1);
           state.selection = null;
-          if (sx1 - sx0 > 6) {
+          if (dragMode === "region") {
+            if (sx1 - sx0 > 3) {
+              const r = regionFromPixels(sx0, sx1, w, state.start, state.end, state.chromSizes[state.chrom]);
+              setRegion({ chrom: state.chrom, start: r.start, end: r.end }, { openMenu: true, anchor: { x: ev.clientX, y: ev.clientY } });
+              setStatus(
+                `Selected ${state.chrom}:${R.formatCoord(r.start)}-${R.formatCoord(r.end)} (${R.formatBp(r.end - r.start)}). Use the Region menu to zoom, copy or mutate it; Esc clears.`
+              );
+            } else {
+              // A click, not a drag: the selected region (if any) is kept, and an armed selector stays armed.
+              redrawAll();
+              if (altClick) altClick();
+            }
+          } else if (sx1 - sx0 > 6) {
             const span = state.end - state.start;
             const ns = state.start + (sx0 / w) * span;
             const ne = state.start + (sx1 / w) * span;
@@ -8914,24 +9158,32 @@
     }
   }
 
-  async function copyFasta() {
-    const span = state.end - state.start;
-    if (span > 50000) {
-      setStatus("Zoom in to \u2264 50 kb to copy DNA FASTA");
+  // FASTA of the view, or of `region` ({ chrom, start, end }) when one is given.
+  async function copyFasta(region = null) {
+    const r = region || { chrom: state.chrom, start: state.start, end: state.end };
+    if (r.end - r.start > 50000) {
+      setStatus(region ? "Select \u2264 50 kb to copy DNA FASTA" : "Zoom in to \u2264 50 kb to copy DNA FASTA");
       return;
     }
     setStatus("Extracting DNA FASTA...");
     try {
-      const res = await apiJson(
-        `/api/sequence?chrom=${encodeURIComponent(state.chrom)}&start=${state.start}&end=${state.end}`
-      );
+      const res = await apiJson(`/api/sequence?chrom=${encodeURIComponent(r.chrom)}&start=${r.start}&end=${r.end}`);
       if (!res.sequence) {
-        setStatus("No sequence returned for this window");
+        setStatus(region ? "No sequence returned for this region" : "No sequence returned for this window");
         return;
       }
-      const wrapped = res.sequence.match(/.{1,80}/g)?.join("\n") || res.sequence;
-      const fasta = `>${state.meta?.genome || "genome"}|${res.chrom}:${res.start}-${res.end}\n${wrapped}\n`;
-      await copyTextToClipboard(fasta, `Copied ${res.sequence.length} bp FASTA to clipboard`);
+      let seq = res.sequence;
+      let seqStart = res.start;
+      let seqEnd = res.end;
+      // The server widens windows under 10 bp; a selected region gets exactly its own bases.
+      if (region && res.start <= r.start && res.end >= r.end && (res.start !== r.start || res.end !== r.end)) {
+        seq = seq.slice(r.start - res.start, r.end - res.start);
+        seqStart = r.start;
+        seqEnd = r.end;
+      }
+      const wrapped = seq.match(/.{1,80}/g)?.join("\n") || seq;
+      const fasta = `>${state.meta?.genome || "genome"}|${res.chrom}:${seqStart}-${seqEnd}\n${wrapped}\n`;
+      await copyTextToClipboard(fasta, `Copied ${seq.length} bp FASTA to clipboard`);
     } catch (err) {
       setStatus(`FASTA error: ${err.message}`);
     }
@@ -9807,6 +10059,10 @@
       if (edits.length > 0) {
         out.push(`pygt.highlight(axes, [${edits.map((e) => `(${e.start}, ${e.end})`).join(", ")}], color="gold")  # in-silico edits`);
       }
+      const picked = state.region;
+      if (picked && picked.chrom === state.chrom && picked.end > state.start && picked.start < state.end) {
+        out.push(`pygt.highlight(axes, [(${picked.start}, ${picked.end})], color="#0284c7")  # selected region`);
+      }
       out.push(`fig.savefig(${q(`${sanitizeIdent(state.chrom)}_${state.start}_${state.end}.png`)}, dpi=200, bbox_inches="tight")`);
     }
     if (skipped.length > 0) {
@@ -10066,6 +10322,66 @@
     });
     document.getElementById("act-copy-pygt").addEventListener("click", () => {
       copyGeneratedCode(buildPygtSnippet, "Copied pygenomic_tracks plot code to clipboard");
+    });
+
+    // Region selector: the button arms a drag when nothing is selected, else opens the region's menu.
+    el.btnRegion.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!state.region) {
+        armRegionSelect(!state.regionArmed);
+      } else if (el.regionPopover.classList.contains("hidden")) {
+        showRegionMenu();
+      } else {
+        el.regionPopover.classList.add("hidden");
+      }
+    });
+    const applyRegionInput = () => {
+      const parsed = parseRegionText(el.regionInput.value, state.region?.chrom || state.chrom, state.chromSizes);
+      el.regionInput.classList.toggle("invalid", !parsed);
+      if (!parsed) {
+        setStatus("Region must be chrom:start-end (0-based, half-open) inside the chromosome");
+        return;
+      }
+      setRegion(parsed);
+      setStatus(`Selected ${formatRegion(parsed)} (${R.formatBp(parsed.end - parsed.start)})`);
+    };
+    el.regionInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyRegionInput();
+      }
+    });
+    el.regionInput.addEventListener("change", applyRegionInput);
+    document.getElementById("act-region-zoom").addEventListener("click", () => zoomToRegion());
+    document.getElementById("act-region-coords").addEventListener("click", () => {
+      if (!state.region) return;
+      el.regionPopover.classList.add("hidden");
+      copyTextToClipboard(formatRegion(state.region), "Copied region coordinates (0-based, half-open)");
+    });
+    document.getElementById("act-region-fasta").addEventListener("click", () => {
+      if (!state.region) return;
+      el.regionPopover.classList.add("hidden");
+      copyFasta(state.region);
+    });
+    document.getElementById("act-region-code").addEventListener("click", () => {
+      copyRegionCode(buildPymishaSnippet, "pymisha Python snippet");
+    });
+    document.getElementById("act-region-pygt").addEventListener("click", () => {
+      copyRegionCode(buildPygtSnippet, "pygenomic_tracks plot code");
+    });
+    document.getElementById("act-region-mutate").addEventListener("click", () => {
+      const r = state.region;
+      if (!r) return;
+      el.regionPopover.classList.add("hidden");
+      openModelModal("perturb", { chrom: r.chrom, start: r.start, end: r.end });
+    });
+    document.getElementById("act-region-reselect").addEventListener("click", () => {
+      el.regionPopover.classList.add("hidden");
+      armRegionSelect(true);
+    });
+    document.getElementById("act-region-clear").addEventListener("click", () => {
+      setRegion(null);
+      setStatus("Cleared the selected region");
     });
     document.getElementById("act-export-yaml").addEventListener("click", () => {
       el.copyPopover.classList.add("hidden");
@@ -11261,15 +11577,28 @@
       if (!el.addPopover.contains(e.target) && e.target !== el.btnAddMenu) {
         el.addPopover.classList.add("hidden");
       }
+      // The click that ends a region drag arrives just after the menu opened; it must not close it.
+      if (
+        !el.regionPopover.contains(e.target) &&
+        e.target !== el.btnRegion &&
+        performance.now() - regionMenuShownAt > 350
+      ) {
+        el.regionPopover.classList.add("hidden");
+      }
     });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (state.regionArmed) {
+          armRegionSelect(false);
+          setStatus("Region selection cancelled");
+          return;
+        }
         if (!el.helpModal.classList.contains("hidden")) {
           el.helpModal.classList.add("hidden");
           return;
         }
-        if ([el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover].some((pop) => !pop.classList.contains("hidden"))) {
+        if ([el.bookmarksPopover, el.sessionsPopover, el.copyPopover, el.addPopover, el.regionPopover].some((pop) => !pop.classList.contains("hidden"))) {
           closeTopMenus();
           return;
         }
@@ -11284,6 +11613,14 @@
         }
         if (!el.exprModal.classList.contains("hidden")) {
           closeModal();
+          return;
+        }
+        // Esc typed into a form field (the locus search, say) belongs to that field.
+        const escTag = document.activeElement?.tagName;
+        const escInField = escTag === "INPUT" || escTag === "TEXTAREA" || escTag === "SELECT";
+        if (state.region && (!escInField || document.activeElement === el.regionInput)) {
+          setRegion(null);
+          setStatus("Cleared the selected region");
           return;
         }
       }
@@ -11900,6 +12237,9 @@
     state.hoverTrackId = null;
     state.hicHoverAnchors = null;
     state.selection = null;
+    state.region = null;
+    state.regionArmed = false;
+    syncRegionUi();
     syncModelIndexes();
 
     state.tracks = [];
