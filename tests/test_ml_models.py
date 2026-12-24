@@ -664,8 +664,11 @@ def test_index_html_and_reload_preserve_models(tmp_path: Path):
         assert "btn-open-model" in html
         assert "panel-models" in html
         assert "model-modal" in html
-        assert "/static/app.js?v=" in html
-        assert "/static/renderer.js?v=" in html
+        static_dir = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
+        js_names = sorted(p.name for p in static_dir.glob("*.js"))
+        assert len(js_names) >= 13
+        for name in js_names:
+            assert f"/static/{name}?v=" in html, f"Missing cache-busted script tag for {name}"
         assert "/static/styles.css?v=" in html
 
         # Register a model vtrack, reload DB, and confirm model + vtrack still score cleanly

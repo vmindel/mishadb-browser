@@ -377,19 +377,22 @@ def test_hic_renderer_hit_test_and_ui_persistence() -> None:
     if not node:
         pytest.skip("node not installed")
 
-    renderer_js = STATIC_DIR / "renderer.js"
-    app_js = STATIC_DIR / "app.js"
-    for f in (renderer_js, app_js):
+    js_files = sorted(STATIC_DIR.glob("*.js"))
+    assert len(js_files) >= 13
+    for f in js_files:
         chk = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
         assert chk.returncode == 0, f"node --check failed on {f.name}: {chk.stderr}"
 
     harness = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const rendererSrc = fs.readFileSync(process.argv[1], "utf8");
-const appSrc = fs.readFileSync(process.argv[2], "utf8");
+const staticDir = process.argv[1];
+const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf8");
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaSessions = require(path.join(staticDir, "sessions.js"));
 
 function makeCanvas(w, h) {
   const ops = [];
@@ -536,36 +539,8 @@ assert.equal(Math.round(guideMoves[0].x), 151);
 assert.equal(Math.round(guideMoves[1].x), 351);
 
 // 4. Share URL encode/decode roundtrip preserves hic and model_hic tracks
-function extractFn(src, name) {
-  const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`);
-  const m = re.exec(src);
-  if (!m) throw new Error(`Function not found: ${name}`);
-  const parenStart = src.indexOf("(", m.index);
-  let pDepth = 0, parenEnd = -1;
-  for (let i = parenStart; i < src.length; i++) {
-    if (src[i] === "(") pDepth++;
-    else if (src[i] === ")") { pDepth--; if (pDepth === 0) { parenEnd = i; break; } }
-  }
-  const braceStart = src.indexOf("{", parenEnd);
-  let depth = 0;
-  for (let i = braceStart; i < src.length; i++) {
-    if (src[i] === "{") depth++;
-    else if (src[i] === "}") { depth--; if (depth === 0) return src.slice(m.index, i + 1); }
-  }
-  throw new Error(`Unclosed function: ${name}`);
-}
-
-const shareCode = [
-  "const MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024;",
-  extractFn(appSrc, "bytesToBase64Url"),
-  extractFn(appSrc, "base64UrlToBytes"),
-  extractFn(appSrc, "compactTrackForUrl"),
-  extractFn(appSrc, "encodeShareState"),
-  extractFn(appSrc, "decodeShareState"),
-].join("\n\n");
-
 (async () => {
-  const ctx = {
+  const sessions = MishaSessions.create({
     state: {
       meta: { genome: "hg38", vtracks: [], seq_edits: [], pssms: [] },
       trackGroups: { g1: { id: "g1", label: "3D Panel", color: "#f97316", collapsed: false, sharedScale: false } },
@@ -583,15 +558,14 @@ const shareCode = [
         },
       ],
     },
+    el: {},
+    bytesToBase64Url: MishaUtils.bytesToBase64Url,
+    base64UrlToBytes: MishaUtils.base64UrlToBytes,
     collectActiveModelVtracks: () => [],
-    CompressionStream, DecompressionStream, TextEncoder, TextDecoder, Uint8Array,
-    JSON, Array, Object, Set, Number, Math, String, Boolean, Promise, atob, btoa,
-  };
-  vm.createContext(ctx);
-  vm.runInContext(shareCode, ctx);
+  });
 
-  const tok = await ctx.encodeShareState();
-  const dec = await ctx.decodeShareState(tok);
+  const tok = await sessions.encodeShareState();
+  const dec = await sessions.decodeShareState(tok);
   assert.ok(dec && dec.tracks.length === 2);
   assert.equal(dec.tracks[0].kind, "hic");
   assert.equal(dec.tracks[0].norm, "oe");
@@ -610,6 +584,6 @@ const shareCode = [
   process.exit(1);
 });
 """
-    res = subprocess.run([node, "-e", harness, str(renderer_js), str(app_js)], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([node, "-e", harness, str(STATIC_DIR)], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, f"Hi-C frontend tests failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "HIC_FRONTEND_TESTS_OK" in res.stdout

@@ -1199,21 +1199,26 @@ def test_h24_frontend_node_syntax_and_unit_tests():
         pytest.skip("node not installed")
 
     static_dir = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
-    app_js = static_dir / "app.js"
-    renderer_js = static_dir / "renderer.js"
+    js_files = sorted(static_dir.glob("*.js"))
+    assert len(js_files) >= 13
 
-    # Syntax check both JS files
-    for p in (app_js, renderer_js):
+    # Syntax check all static JS files
+    for p in js_files:
         chk = subprocess.run([node, "--check", str(p)], capture_output=True, text=True, check=False)
         assert chk.returncode == 0, f"node --check failed on {p.name}:\n{chk.stderr}"
 
     js_harness = r"""
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 
-const rendererSrc = fs.readFileSync(process.argv[1], "utf8");
-const appSrc = fs.readFileSync(process.argv[2], "utf8");
+const staticDir = process.argv[1];
+const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf8");
+const appSrc = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaSessions = require(path.join(staticDir, "sessions.js"));
 
 // --- Recording Canvas Context ---
 function makeCtx(ops, w, h) {
@@ -1424,7 +1429,7 @@ assert.equal(R.hitTestHeatmap(0, 10, 100, 60, 1000, 2000, { tracks: ["t1"], star
   assert.equal(hlMoves.length, 1, "log2-transformed static hline y=3 (2.0 in [0,4]) must be drawn");
 }
 
-// --- Extract and test real app.js helper functions ---
+// --- Extract clampRegion from app.js and load moved helpers via require() ---
 function extractFn(src, name) {
   const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`);
   const m = re.exec(src);
@@ -1441,111 +1446,119 @@ function extractFn(src, name) {
   throw new Error(`Unclosed function: ${name}`);
 }
 
-const helpersCode = [
-  "const MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024;",
-  extractFn(appSrc, "base64UrlToBytes"),
-  extractFn(appSrc, "bytesToBase64Url"),
-  extractFn(appSrc, "clampRegion"),
-  extractFn(appSrc, "buildTrackTree"),
-  extractFn(appSrc, "parseBedOrLociText"),
-  extractFn(appSrc, "decodeShareState"),
-  extractFn(appSrc, "syncUrlStateNow"),
-].join("\n\n");
+const clampCtx = {
+  state: { chromSizes: { chr1: 100000 } },
+  Number,
+  Math,
+};
+vm.createContext(clampCtx);
+vm.runInContext(extractFn(appSrc, "clampRegion"), clampCtx);
 
 (async () => {
   let lastHashWritten = null;
-  const ctxObj = {
-    state: {
+  const origWindow = globalThis.window;
+  const origHistory = globalThis.history;
+  globalThis.window = { location: { hash: "#chr1:0-1000&v=old" } };
+  globalThis.history = {
+    replaceState(_s, _t, url) {
+      lastHashWritten = url;
+    },
+  };
+  try {
+    const resolveChrom = (c) => (c === "chr1" ? "chr1" : null);
+    const sessionState = {
+      chrom: "chr1",
+      start: 0,
+      end: 1000,
       chromSizes: { chr1: 100000 },
+      meta: { genome: "hg38", vtracks: [], seq_edits: [], pssms: [] },
+      trackGroups: {},
+      tracks: Array.from({ length: 600 }, (_, i) => ({
+        id: `t${i}`,
+        kind: "track",
+        track: `track_${i}_${crypto.randomBytes(60).toString("base64url")}`,
+      })),
       sessionReady: true,
       urlSyncSeq: 0,
       dbSwitchGen: 0,
       urlStateToken: "old",
-    },
-    resolveChromName: (c) => (c === "chr1" ? "chr1" : null),
-    encodeShareState: async () => "z." + "a".repeat(33000),
-    writeUrlHash: () => { lastHashWritten = ctxObj.state.urlStateToken; },
-    DecompressionStream,
-    CompressionStream,
-    TextEncoder,
-    TextDecoder,
-    Uint8Array,
-    JSON,
-    Array,
-    Object,
-    Number,
-    Math,
-    RegExp,
-    String,
-    Promise,
-    parseInt,
-    atob,
-    btoa,
-    setTimeout,
-    clearTimeout,
-  };
-  vm.createContext(ctxObj);
-  vm.runInContext(helpersCode, ctxObj);
+    };
+    const sessions = MishaSessions.create({
+      state: sessionState,
+      el: {},
+      resolveChromName: resolveChrom,
+      bytesToBase64Url: MishaUtils.bytesToBase64Url,
+      base64UrlToBytes: MishaUtils.base64UrlToBytes,
+      collectActiveModelVtracks: () => [],
+      clampRegion: clampCtx.clampRegion,
+    });
 
-  // parseBedOrLociText handles thousands commas in whitespace-delimited, chr:start-end, and CSV inputs
-  const parsedBed = ctxObj.parseBedOrLociText(
-    "chr1 1,000,000 1,001,000\nchr1:2,000-3,000\nchr1,4000,5000\nchr1,1,000,000,1,001,000\n"
-  );
-  assert.equal(parsedBed.length, 4);
-  assert.equal(parsedBed[0].start, 1000000);
-  assert.equal(parsedBed[0].end, 1001000);
-  assert.equal(parsedBed[1].start, 2000);
-  assert.equal(parsedBed[1].end, 3000);
-  assert.equal(parsedBed[2].start, 4000);
-  assert.equal(parsedBed[2].end, 5000);
-  assert.equal(parsedBed[3].start, 1000000);
-  assert.equal(parsedBed[3].end, 1001000);
+    // parseBedOrLociText handles thousands commas in whitespace-delimited, chr:start-end, and CSV inputs
+    const parsedBed = MishaUtils.parseBedOrLociText(
+      "chr1 1,000,000 1,001,000\nchr1:2,000-3,000\nchr1,4000,5000\nchr1,1,000,000,1,001,000\n",
+      sessionState.chromSizes,
+      resolveChrom
+    );
+    assert.equal(parsedBed.length, 4);
+    assert.equal(parsedBed[0].start, 1000000);
+    assert.equal(parsedBed[0].end, 1001000);
+    assert.equal(parsedBed[1].start, 2000);
+    assert.equal(parsedBed[1].end, 3000);
+    assert.equal(parsedBed[2].start, 4000);
+    assert.equal(parsedBed[2].end, 5000);
+    assert.equal(parsedBed[3].start, 1000000);
+    assert.equal(parsedBed[3].end, 1001000);
 
-  // clampRegion swaps reversed bounds and guards NaN
-  const swapped = ctxObj.clampRegion("chr1", 5000, 1000);
-  assert.equal(swapped.start, 1000);
-  assert.equal(swapped.end, 5000);
-  const nanReg = ctxObj.clampRegion("chr1", NaN, 100);
-  assert.equal(Number.isFinite(nanReg.start) && Number.isFinite(nanReg.end), true);
+    // clampRegion swaps reversed bounds and guards NaN
+    const swapped = clampCtx.clampRegion("chr1", 5000, 1000);
+    assert.equal(swapped.start, 1000);
+    assert.equal(swapped.end, 5000);
+    const nanReg = clampCtx.clampRegion("chr1", NaN, 100);
+    assert.equal(Number.isFinite(nanReg.start) && Number.isFinite(nanReg.end), true);
 
-  // buildTrackTree uses null-prototype children (safe against Object.prototype keys)
-  const tree = ctxObj.buildTrackTree([{ name: "constructor.toString.leaf" }]);
-  assert.equal(Object.getPrototypeOf(tree.children), null);
-  assert.equal(tree.total, 1);
-  assert.equal(tree.children.constructor.children.toString.leaves[0].shortName, "leaf");
+    // buildTrackTree uses null-prototype children (safe against Object.prototype keys)
+    const tree = MishaUtils.buildTrackTree([{ name: "constructor.toString.leaf" }]);
+    assert.equal(Object.getPrototypeOf(tree.children), null);
+    assert.equal(tree.total, 1);
+    assert.equal(tree.children.constructor.children.toString.leaves[0].shortName, "leaf");
 
-  // syncUrlStateNow truncates >32 KB token and reports truncated: true
-  const syncRes = await ctxObj.syncUrlStateNow();
-  assert.equal(syncRes.ok, true);
-  assert.equal(syncRes.truncated, true);
-  assert.equal(lastHashWritten, "");
+    // syncUrlStateNow truncates >32 KB token and reports truncated: true
+    const syncRes = await sessions.syncUrlStateNow();
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.truncated, true);
+    assert.equal(sessionState.urlStateToken, "");
+    assert.equal(lastHashWritten, "#chr1:0-1000");
 
-  // decodeShareState rejects >4 MB zip bomb cleanly and handles invalid tokens
-  const big = new Uint8Array(4 * 1024 * 1024 + 64 * 1024);
-  big.fill(65);
-  const cs = new CompressionStream("deflate-raw");
-  const w = cs.writable.getWriter();
-  const r = cs.readable.getReader();
-  const chunks = [];
-  const readAll = (async () => {
-    while (true) {
-      const { value, done } = await r.read();
-      if (done) break;
-      chunks.push(value);
-    }
-  })();
-  await w.write(big);
-  await w.close();
-  await readAll;
-  const totalLen = chunks.reduce((a, c) => a + c.byteLength, 0);
-  const comp = new Uint8Array(totalLen);
-  let off = 0;
-  for (const ch of chunks) { comp.set(ch, off); off += ch.byteLength; }
-  const bombTok = "z." + ctxObj.bytesToBase64Url(comp);
-  assert.equal(await ctxObj.decodeShareState(bombTok), null);
-  assert.equal(await ctxObj.decodeShareState("z.!!!notbase64!!!"), null);
+    // decodeShareState rejects >4 MB zip bomb cleanly and handles invalid tokens
+    const big = new Uint8Array(4 * 1024 * 1024 + 64 * 1024);
+    big.fill(65);
+    const cs = new CompressionStream("deflate-raw");
+    const w = cs.writable.getWriter();
+    const r = cs.readable.getReader();
+    const chunks = [];
+    const readAll = (async () => {
+      while (true) {
+        const { value, done } = await r.read();
+        if (done) break;
+        chunks.push(value);
+      }
+    })();
+    await w.write(big);
+    await w.close();
+    await readAll;
+    const totalLen = chunks.reduce((a, c) => a + c.byteLength, 0);
+    const comp = new Uint8Array(totalLen);
+    let off = 0;
+    for (const ch of chunks) { comp.set(ch, off); off += ch.byteLength; }
+    const bombTok = "z." + MishaUtils.bytesToBase64Url(comp);
+    assert.equal(await sessions.decodeShareState(bombTok), null);
+    assert.equal(await sessions.decodeShareState("z.!!!notbase64!!!"), null);
 
-  console.log("NODE_JS_TESTS_OK");
+    console.log("NODE_JS_TESTS_OK");
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.history = origHistory;
+  }
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -1553,7 +1566,7 @@ const helpersCode = [
 """
 
     res = subprocess.run(
-        [node, "-e", js_harness, str(renderer_js), str(app_js)],
+        [node, "-e", js_harness, str(static_dir)],
         capture_output=True,
         text=True,
         check=False,

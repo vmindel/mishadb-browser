@@ -156,13 +156,13 @@ def test_hic_diverging_scale_follows_the_selected_percentile():
 
 # A JSON-expressible object on which Number() throws.
 POISON = """const poison = () => JSON.parse('{"toString":null,"valueOf":null}');\n"""
-LOCUS_FNS = '"resolveChromName", "sessionLocusOrNull"'
 
 
 def test_session_locus_accepts_only_known_chromosomes_and_numbers():
     _run_node(POISON + r"""
   const state = makeState();
-  const ctx = load(sessionCtx(state), ["safeNum", "clampRegion", """ + LOCUS_FNS + r"""]);
+  const ctx = sessionCtx(state);
+  loadAppFns(ctx, ["resolveChromName"]);
   assert.deepEqual(plain(ctx.sessionLocusOrNull({ chrom: "chr1", start: "10", end: 200 })),
                    { chrom: "chr1", start: 10, end: 200 });
   assert.equal(ctx.sessionLocusOrNull({ chrom: "1", start: 0, end: 5 }).chrom, "chr1");
@@ -181,7 +181,8 @@ def test_session_locus_accepts_only_known_chromosomes_and_numbers():
 def test_apply_session_keeps_the_view_on_an_unusable_locus():
     _run_node(POISON + r"""
   const state = makeState({ start: 1000, end: 2000 });
-  const ctx = load(sessionCtx(state), [...SESSION_FNS, """ + LOCUS_FNS + r"""]);
+  const ctx = sessionCtx(state);
+  loadAppFns(ctx, ["resolveChromName"]);
   assert.equal(await ctx.applySession({ tracks: [], locus: { chrom: "chr1", start: poison(), end: 9 } }), true);
   assert.deepEqual([state.chrom, state.start, state.end], ["chr1", 1000, 2000]);
   assert.match(state.statusNotice, /unusable session locus/);
@@ -207,12 +208,12 @@ def test_init_falls_back_to_the_default_locus():
     applyTheme: () => {}, bindEvents: () => {}, bindDbModalEvents: () => {}, loadBookmarks: () => {},
     escapeHtml: String,
     apiJson: async () => meta,
-    parseHashState: async () => ({ locus: null, session: null }),
-    localStorage: { getItem: () => saved },
-    sessionStorageKey: () => "k",
-    applySessionOrStarters: async (s) => applied.push(s),
+    localStorage: { getItem: () => saved, setItem() {}, removeItem() {} },
   });
-  load(ctx, ["init", "safeNum", "clampRegion", """ + LOCUS_FNS + r"""]);
+  ctx.parseHashState = async () => ({ locus: null, session: null });
+  ctx.sessionStorageKey = () => "k";
+  ctx.applySessionOrStarters = async (s) => applied.push(s);
+  loadAppFns(ctx, ["init", "resolveChromName"]);
   await ctx.init();
   assert.deepEqual(ctx.log.status.filter((m) => /Failed/.test(m)), []);
   assert.deepEqual([state.chrom, state.start, state.end], ["chr1", 2000, 3000]);
@@ -222,11 +223,11 @@ def test_init_falls_back_to_the_default_locus():
 
 def test_hash_locus_without_digits_is_ignored():
     _run_node(r"""
-  const window = { location: { hash: "#chr1:,-," } };
-  const ctx = load(sessionCtx(makeState(), { window }),
-    ["safeNum", "safeDecodeURIComponent", "parseHashState", """ + LOCUS_FNS + r"""]);
+  globalThis.window.location.hash = "#chr1:,-,";
+  const ctx = sessionCtx(makeState());
+  loadAppFns(ctx, ["resolveChromName"]);
   assert.equal((await ctx.parseHashState()).locus, null);
-  window.location.hash = "#chr1:1,000-2,000";
+  globalThis.window.location.hash = "#chr1:1,000-2,000";
   assert.deepEqual(plain((await ctx.parseHashState()).locus), { chrom: "chr1", start: 1000, end: 2000 });
 """)
 
@@ -248,17 +249,14 @@ def test_failed_apply_over_a_view_restores_it_and_autosave():
       });
       const writes = [];
       const ctx = sessionCtx(state, {
-        localStorage: { setItem: (k, v) => writes.push(v) },
-        sessionStorageKey: () => "k",
-        serializeSession: () => ({ ids: state.tracks.map((t) => t.id) }),
+        localStorage: { setItem: (k, v) => writes.push(v), getItem: () => null, removeItem() {} },
       });
+      loadAppFns(ctx, ["resolveChromName"]);
       let renders = 0;
       ctx.renderTrackList = () => {
         ctx.scheduleAutoSave();
         if (++renders === 1 && when === "after") throw new TypeError("late failure");
       };
-      load(ctx, [...SESSION_FNS, "resolveChromName", "sessionLocusOrNull", "scheduleAutoSave",
-                 "cancelPendingSaves", "applySessionKeepingView"]);
       const sess = when === "before"
         ? JSON.parse('{"tracks":[{"kind":{"toString":1}}]}')
         : { tracks: [{ kind: "track", track: "d" }], locus: { chrom: "chr1", start: 5000, end: 6000 } };
@@ -269,7 +267,8 @@ def test_failed_apply_over_a_view_restores_it_and_autosave():
       assert.equal(state.sessionReady, true);
       assert.equal(state.suppressAutoSaveUntilEdit, suppressed);
       assert.match(ctx.log.status.at(-1), /Could not apply preset "p" .*kept the previous view/);
-      assert.deepEqual(writes, suppressed ? [] : ['{"ids":["old"]}'], `${when}/${suppressed}`);
+      const savedTrackIds = writes.map((w) => JSON.parse(w).tracks.map((t) => t.id));
+      assert.deepEqual(savedTrackIds, suppressed ? [] : [["old"]], `${when}/${suppressed}`);
     }
   }
 """)
@@ -277,39 +276,59 @@ def test_failed_apply_over_a_view_restores_it_and_autosave():
 
 def test_failed_apply_during_a_db_switch_leaves_the_new_view_alone():
     _run_node(r"""
-  const state = makeState({ tracks: [{ id: "old" }], dbSwitchGen: 1 });
+  const state = makeState({ tracks: [{ id: "old" }], dbSwitchGen: 1, sessionReady: true });
   const fresh = [{ id: "new-db" }];
-  const ctx = sessionCtx(state, {
-    applySession: async () => { state.dbSwitchGen += 1; state.tracks = fresh; throw new Error("boom"); },
-  });
-  load(ctx, ["applySessionKeepingView"]);
-  assert.equal(await ctx.applySessionKeepingView({}, {}, "x"), null);
+  const ctx = sessionCtx(state);
+  ctx.renderTrackList = () => {
+    state.dbSwitchGen += 1;
+    state.sessionReady = false;
+    state.tracks = fresh;
+    throw new Error("boom");
+  };
+  assert.equal(await ctx.applySessionKeepingView({ tracks: [] }, {}, "x"), null);
   assert.equal(state.tracks, fresh);
   assert.equal(state.sessionReady, false, "the DB switch owns the ready flag");
   assert.deepEqual(ctx.log.status, []);
-  ctx.applySession = async () => false;
-  assert.equal(await ctx.applySessionKeepingView({}, {}, "x"), false);
+
+  // An unusable session object returns false cleanly.
+  assert.equal(await ctx.applySessionKeepingView(null, {}, "x"), false);
 """)
 
 
 def test_failed_yaml_import_does_not_claim_success():
     _run_node(r"""
-  let outcome;
-  const state = makeState();
-  const ctx = load(sessionCtx(state, {
-    apiJson: async () => ({ session: { tracks: [] }, warnings: [] }),
-    applySessionKeepingView: async () => outcome,
-  }), ["importMishaBrowserYamlText"]);
-  for (const [result, last] of [[null, /Importing/], [false, /YAML import failed/], [true, /Imported 0 track/]]) {
-    outcome = result;
+  // Case 1: applySession throws -> applySessionKeepingView returns null -> status keeps error/kept-view note
+  {
+    const state = makeState();
+    const ctx = sessionCtx(state, {
+      apiJson: async () => ({ session: JSON.parse('{"tracks":[{"kind":{"toString":1}}]}'), warnings: [] }),
+    });
     await ctx.importMishaBrowserYamlText("x", "f.yaml");
-    assert.match(ctx.log.status.at(-1), last);
+    assert.match(ctx.log.status.at(-1), /Could not apply f\.yaml/);
+  }
+  // Case 2: server returns no usable session -> applySession returns false -> "YAML import failed"
+  {
+    const state = makeState();
+    const ctx = sessionCtx(state, {
+      apiJson: async () => ({ session: null, warnings: [] }),
+    });
+    await ctx.importMishaBrowserYamlText("x", "f.yaml");
+    assert.match(ctx.log.status.at(-1), /YAML import failed/);
+  }
+  // Case 3: clean YAML import -> "Imported 0 track(s)"
+  {
+    const state = makeState();
+    const ctx = sessionCtx(state, {
+      apiJson: async () => ({ session: { tracks: [] }, warnings: [] }),
+    });
+    await ctx.importMishaBrowserYamlText("x", "f.yaml");
+    assert.match(ctx.log.status.at(-1), /Imported 0 track/);
   }
 """)
 
 
 def test_every_session_apply_goes_through_a_safe_path():
-    src = APP_JS.read_text(encoding="utf-8")
+    all_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(STATIC_DIR.glob("*.js")))
     # The only direct calls are inside applySessionKeepingView and applySessionOrStarters.
-    assert src.count("await applySession(") == 2
-    assert src.count("await applySessionKeepingView(") == 4
+    assert all_js.count("await applySession(") == 2
+    assert all_js.count("await applySessionKeepingView(") == 4

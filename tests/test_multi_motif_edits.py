@@ -767,7 +767,7 @@ def test_anchor_none_overwrite_and_widened_overlap_rejection(tmp_path: Path, mon
 def test_multi_motif_ui_elements_present():
     static_dir = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
     html = (static_dir / "index.html").read_text(encoding="utf-8")
-    js = (static_dir / "app.js").read_text(encoding="utf-8")
+    js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(static_dir.glob("*.js")))
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
 
     # index.html controls
@@ -776,7 +776,7 @@ def test_multi_motif_ui_elements_present():
     assert "Create new edit set" in html
     assert 'id="btn-submit-ed"' in html
 
-    # app.js handlers & sidebar controls
+    # JS handlers & sidebar controls (app.js, models_ui.js, utils.js, codegen.js, etc.)
     for needle in (
         "ed-target-set",
         "ed-existing-preview",
@@ -793,7 +793,7 @@ def test_multi_motif_ui_elements_present():
         "sites",
         '"multi"',
     ):
-        assert needle in js, f"Missing {needle!r} in app.js"
+        assert needle in js, f"Missing {needle!r} in static JS"
 
     # styles.css classes
     for cls in (".ed-existing-preview", ".ml-edit-sites", ".ml-edit-site-row", ".ml-pill.edit-count"):

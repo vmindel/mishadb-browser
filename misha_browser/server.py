@@ -1300,13 +1300,21 @@ def create_app(
         data = (STATIC_DIR / filename).read_bytes()
         return hashlib.sha256(data).hexdigest()[:10]
 
+    _static_asset_re = re.compile(r"/static/([A-Za-z0-9_.-]+\.(?:js|css))(?![A-Za-z0-9_.-])")
+
     @app.get("/")
     def index() -> HTMLResponse:
-        # Inject content-hash cache busters so browser refreshes never pair a new
-        # index.html with a stale cached app.js / renderer.js / styles.css.
+        # Inject content-hash cache busters on every local JS/CSS asset so browser
+        # refreshes never pair a new index.html with stale cached modules or styles.
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        for asset in ("styles.css", "renderer.js", "app.js"):
-            html = html.replace(f"/static/{asset}", f"/static/{asset}?v={_asset_version(asset)}")
+
+        def _stamp_asset(match: re.Match[str]) -> str:
+            asset = match.group(1)
+            if not (STATIC_DIR / asset).is_file():
+                return match.group(0)
+            return f"/static/{asset}?v={_asset_version(asset)}"
+
+        html = _static_asset_re.sub(_stamp_asset, html)
         return HTMLResponse(
             content=html,
             headers={"Cache-Control": "no-store"},

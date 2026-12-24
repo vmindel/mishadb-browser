@@ -1,6 +1,6 @@
-"""Tests for the "Copy pygenomic_tracks plot code" export (buildPygtSnippet in app.js).
+"""Tests for the "Copy pygenomic_tracks plot code" export (buildPygtSnippet in codegen.js).
 
-The builder is extracted from app.js and run under node against a hand-built browser state;
+The modular static JS helpers are loaded directly under node against a hand-built browser state;
 every generated script must also compile as Python.
 """
 
@@ -13,38 +13,33 @@ import pytest
 
 STATIC = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
 APP_JS = STATIC / "app.js"
+CODEGEN_JS = STATIC / "codegen.js"
 RENDERER_JS = STATIC / "renderer.js"
 INDEX_HTML = STATIC / "index.html"
 
 HARNESS = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const appSrc = fs.readFileSync(process.argv[1], "utf8");
 const rendererSrc = fs.readFileSync(process.argv[2], "utf8");
+const staticDir = path.dirname(path.resolve(process.argv[2]));
 
-function matchClose(src, open, openCh, closeCh) {
-  let depth = 0;
-  for (let i = open; i < src.length; i++) {
-    if (src[i] === openCh) depth++;
-    else if (src[i] === closeCh) { depth--; if (depth === 0) return i; }
-  }
-  throw new Error("unclosed " + openCh);
+function loadRenderer() {
+  const sandbox = {
+    window: { devicePixelRatio: 1 },
+    Math, Number, String, Array, Object, Set, Map, Float64Array, Int32Array, Uint8Array, Uint8ClampedArray,
+    parseInt, parseFloat, isNaN, isFinite,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(rendererSrc, sandbox);
+  return sandbox.window.MishaRenderer;
 }
-function extractFn(src, name) {
-  const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
-  if (!m) throw new Error(`Function not found: ${name}`);
-  const parenEnd = matchClose(src, src.indexOf("(", m.index), "(", ")");
-  const braceStart = src.indexOf("{", parenEnd);
-  return src.slice(m.index, matchClose(src, braceStart, "{", "}") + 1);
-}
-function extractConst(src, name) {
-  const m = new RegExp(`const\\s+${name}\\s*=\\s*`).exec(src);
-  if (!m) throw new Error(`Const not found: ${name}`);
-  const open = m.index + m[0].length;
-  const ch = src[open];
-  const end = matchClose(src, open, ch, ch === "{" ? "}" : "]");
-  return `var ${name} = ${src.slice(open, end + 1)};`;
-}
+
+const R = loadRenderer();
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaGroups = require(path.join(staticDir, "groups.js"));
+const MishaCodegen = require(path.join(staticDir, "codegen.js"));
 
 function makeState(extra = {}) {
   return Object.assign({
@@ -56,24 +51,16 @@ function makeState(extra = {}) {
 }
 
 function build(state, which = "buildPygtSnippet") {
-  const ctx = { state, console };
-  vm.createContext(ctx);
-  vm.runInContext(
-    [
-      ...["CCRE_COLORS", "IV_CAT_PALETTE", "IV_AUTO_COLUMNS", "STAIN_COLORS_DARK", "STAIN_COLORS_LIGHT"]
-        .map((n) => extractConst(rendererSrc, n)),
-      ...["resolveIntervalColorBy", "intervalCategoryColor", "getThemePalette"].map((n) => extractFn(rendererSrc, n)),
-      "var R = { resolveIntervalColorBy, intervalCategoryColor, getThemePalette };",
-      extractConst(appSrc, "PYGT_HELPERS"),
-      extractConst(appSrc, "PYGT_HELPER_ORDER"),
-      extractConst(appSrc, "PYGT_CMAPS"),
-      extractConst(appSrc, "PYGT_HIT_COLORS"),
-      ...["sanitizeIdent", "pyCommentText", "isTrackInCollapsedGroup", "getActiveEditRanges", "collectActiveModelVtracks",
-          "buildPymishaSnippet", "buildPygtSnippet"].map((n) => extractFn(appSrc, n)),
-    ].join("\n\n"),
-    ctx
-  );
-  return vm.runInContext(`${which}()`, ctx);
+  if (typeof MishaCodegen[which] !== "function") {
+    throw new Error(`Unknown codegen builder: ${which}`);
+  }
+  return MishaCodegen[which]({
+    state,
+    R,
+    sanitizeIdent: MishaUtils.sanitizeIdent,
+    pyCommentText: MishaUtils.pyCommentText,
+    isTrackInCollapsedGroup: (t) => MishaGroups.isTrackInCollapsedGroup(state, t),
+  });
 }
 
 const CTCF = { id: "CTCF", name: "CTCF (MA0139)", prior: 0.01, length: 3,
@@ -659,6 +646,6 @@ def test_pygt_used_vars_seeded_from_pymisha_snippet():
       return state;
     """))
     assert 'hic_ctcf = pm.gextract("a.ctcf"' in code
-    app = APP_JS.read_text(encoding="utf-8")
-    assert "const m = /^([A-Za-z_][A-Za-z0-9_]*)\\s*=/.exec(line);" in app
-    assert "if (m) usedVars.add(m[1]);" in app
+    codegen = CODEGEN_JS.read_text(encoding="utf-8")
+    assert "const m = /^([A-Za-z_][A-Za-z0-9_]*)\\s*=/.exec(line);" in codegen
+    assert "if (m) usedVars.add(m[1]);" in codegen

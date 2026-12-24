@@ -94,7 +94,10 @@ def _signals(client, tracks, chrom="chr1", start=3_670_000, end=3_680_000, width
 
 
 def test_static_assets(client):
-    for path in ["/", "/static/styles.css", "/static/renderer.js", "/static/app.js"]:
+    static_dir = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
+    js_names = sorted(p.name for p in static_dir.glob("*.js"))
+    assert len(js_names) >= 13
+    for path in ["/", "/static/styles.css", *(f"/static/{name}" for name in js_names)]:
         r = client.get(path)
         assert r.status_code == 200, f"GET {path} failed: {r.status_code}"
         assert len(r.text) > 100

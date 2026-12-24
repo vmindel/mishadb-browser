@@ -54,9 +54,10 @@ def test_js_syntax_and_ruler_formatting_and_collision_guard():
         pytest.skip("node not installed")
 
     renderer_js = STATIC_DIR / "renderer.js"
-    app_js = STATIC_DIR / "app.js"
+    js_files = sorted(STATIC_DIR.glob("*.js"))
+    assert js_files, f"No JS files found in {STATIC_DIR}"
 
-    for js_file in (renderer_js, app_js):
+    for js_file in js_files:
         chk = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert chk.returncode == 0, f"node --check failed on {js_file.name}: {chk.stderr}"
 
@@ -195,10 +196,16 @@ def test_track_group_js_logic_and_persistence():
 
     harness = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
 const appSrc = fs.readFileSync(process.argv[1], "utf8");
+const staticDir = path.dirname(path.resolve(process.argv[1]));
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaFetch = require(path.join(staticDir, "fetch.js"));
+const MishaGroups = require(path.join(staticDir, "groups.js"));
+const MishaSessions = require(path.join(staticDir, "sessions.js"));
 
 function extractFn(src, name) {
   const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`);
@@ -230,38 +237,15 @@ function extractFn(src, name) {
   throw new Error(`Unclosed function: ${name}`);
 }
 
-const fns = [
-  "isTrackInCollapsedGroup",
-  "isScalableSignalTrack",
-  "normalizeTrackGroupContiguity",
-  "getTopLevelTrackUnits",
+const appFns = [
   "createTrackFromSourceName",
-  "addTrackGroup",
-  "updateTrackGroup",
-  "toggleGroupCollapse",
-  "toggleGroupSharedScale",
-  "ungroupTrackGroup",
-  "removeTrackGroup",
-  "moveTrackGroup",
-  "assignTrackToGroup",
-  "cancelKindFetch",
   "dropTrackData",
   "removeTrack",
   "moveTrack",
   "pruneTracksReferencingVtracks",
-  "bytesToBase64Url",
-  "base64UrlToBytes",
-  "compactTrackForUrl",
-  "encodeShareState",
-  "decodeShareState",
-  "serializeSession",
 ];
 
-const code = [
-  "const MAX_GROUP_TRACKS = 60;",
-  "const MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024;",
-  ...fns.map((n) => extractFn(appSrc, n)),
-].join("\n\n");
+const code = appFns.map((n) => extractFn(appSrc, n)).join("\n\n");
 
 (async () => {
   let idSeq = 0;
@@ -269,6 +253,7 @@ const code = [
   let redrawCalls = 0;
   let renderCalls = 0;
   const ctx = {
+    el: {},
     state: {
       chrom: "chr1",
       start: 1000,
@@ -305,7 +290,6 @@ const code = [
     },
     genId: (p) => `${p}_${++idSeq}`,
     nextColor: () => "#38bdf8",
-    safeColor: (c) => c || "#38bdf8",
     markUserEdited: () => {},
     renderTrackList: () => { renderCalls++; },
     syncSidebarActiveStates: () => {},
@@ -323,6 +307,10 @@ const code = [
     JSON, Array, Object, Set, Map, Number, Math, RegExp, String, Boolean, Promise,
     parseInt, atob, btoa,
   };
+  Object.assign(ctx, MishaUtils);
+  ctx.cancelKindFetch = MishaFetch.create(ctx).cancelKindFetch;
+  Object.assign(ctx, MishaGroups.create(ctx));
+  Object.assign(ctx, MishaSessions.create(ctx));
   vm.createContext(ctx);
   vm.runInContext(code, ctx);
 
@@ -490,9 +478,15 @@ def test_group_title_dblclick_fetch_cancel_and_url_roundtrip():
 
     harness = r"""
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 const appSrc = fs.readFileSync(process.argv[1], "utf8");
+const staticDir = path.dirname(path.resolve(process.argv[1]));
+const MishaUtils = require(path.join(staticDir, "utils.js"));
+const MishaFetch = require(path.join(staticDir, "fetch.js"));
+const MishaGroups = require(path.join(staticDir, "groups.js"));
+const MishaSessions = require(path.join(staticDir, "sessions.js"));
 
 function extractFn(src, name) {
   const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`);
@@ -513,14 +507,10 @@ function extractFn(src, name) {
   throw new Error(`Unclosed function: ${name}`);
 }
 
-const fns = [
-  "isTrackInCollapsedGroup", "isScalableSignalTrack", "normalizeTrackGroupContiguity",
-  "cancelKindFetch", "dropTrackData", "updateTrackGroup", "toggleGroupCollapse",
-  "removeTrackGroup", "pruneTracksReferencingVtracks", "compactTrackForUrl",
-];
+const appFns = ["dropTrackData", "pruneTracksReferencingVtracks"];
 const cancelled = [];
 const ctx = {
-  MAX_GROUP_TRACKS: 60,
+  el: {},
   state: {
     tracks: [],
     trackGroups: {},
@@ -539,13 +529,15 @@ const ctx = {
   closeTrackPopover: () => {},
   createTrackFromSourceName: () => null,
   setStatus: () => {},
-  safeColor: (c) => c,
   JSON, Array, Object, Set, Map, Number, Math, String, Boolean, RegExp,
 };
-vm.createContext(ctx);
-vm.runInContext(fns.map((n) => extractFn(appSrc, n)).join("\n\n"), ctx);
+Object.assign(ctx, MishaUtils);
+ctx.cancelKindFetch = MishaFetch.create(ctx).cancelKindFetch;
+Object.assign(ctx, MishaGroups.create(ctx));
 const origCancel = ctx.cancelKindFetch;
 ctx.cancelKindFetch = (k) => { cancelled.push(k); return origCancel(k); };
+vm.createContext(ctx);
+vm.runInContext(appFns.map((n) => extractFn(appSrc, n)).join("\n\n"), ctx);
 
 // 1. Collapsing the only Hi-C + model + model_2d group cancels all 3 fetches and clears anchors
 ctx.state.trackGroups = { g1: { id: "g1", label: "G1", collapsed: false, sharedScale: false } };
@@ -585,11 +577,11 @@ assert.ok(cancelled.includes("hic"));
 assert.equal(ctx.state.hicHoverAnchors, null);
 
 // 5. compactTrackForUrl preserves hic fall on oe, interval custom label, and model stride
-const hicOeFall = ctx.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "fall" });
-const hicOeBwr = ctx.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "bwr" });
-const ivCustom = ctx.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "My Peaks" });
-const ivDefault = ctx.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "peaks" });
-const modelStride = ctx.compactTrackForUrl({ kind: "model", modelAlias: "m", head: "h", stride: 256 });
+const hicOeFall = MishaSessions.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "fall" });
+const hicOeBwr = MishaSessions.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "bwr" });
+const ivCustom = MishaSessions.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "My Peaks" });
+const ivDefault = MishaSessions.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "peaks" });
+const modelStride = MishaSessions.compactTrackForUrl({ kind: "model", modelAlias: "m", head: "h", stride: 256 });
 assert.equal(hicOeFall.colormap, "fall");
 assert.equal(hicOeBwr.colormap, undefined);
 assert.equal(ivCustom.label, "My Peaks");

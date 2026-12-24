@@ -247,7 +247,18 @@ misha_browser/
     ├── index.html         # Browser layout & modals
     ├── styles.css         # Dark & light themes
     ├── renderer.js        # High-DPI HTML5 Canvas renderers (ideogram, DNA, signals, heatmaps, Hi-C, genes, motifs, logos)
-    └── app.js             # State, pan/zoom, region selector, track groups, shareable URLs, sessions, export/copy
+    ├── utils.js           # Pure constants, formatting, sanitizers, track-tree builder, BED parser & session defaults
+    ├── fetch.js           # Viewport fetch controller, API JSON client, decoupled ML/2D/Hi-C schedulers & resize refetch
+    ├── groups.js          # Track group management, contiguity normalization & drag-and-drop reordering
+    ├── region.js          # Region selection math, interactive overlay menu & region-scoped code/FASTA actions
+    ├── codegen.js         # pymisha and pygenomic_tracks Python snippet generators
+    ├── sessions.js        # Sessions, presets, shareable URL hash codec, autosave & misha.browser YAML import/export
+    ├── popover.js         # Per-track settings popover for signal, heatmap, fragment, Hi-C, motif & interval tracks
+    ├── sidebar.js         # Lazy track-tree, Hi-C, fragment store, PSSM logo & virtual track sidebar views
+    ├── modals.js          # Expression, virtual track, PSSM, heatmap & track group modal editors
+    ├── models_ui.js       # ML model cards, checkpoint loader, run discovery & in-silico perturbation UI
+    ├── db_modal.js        # Runtime dataset mounting, discovery & live root DB switcher modal
+    └── app.js             # Module wiring, core state, track list, pan/zoom, tooltips, search, peaks, events & bootstrap
 tests/
 ├── conftest.py                     # pymisha state isolation, synthetic DB, optional-dependency skips
 ├── test_api.py                     # End-to-end API tests (synthetic DB by default)

@@ -1,6 +1,6 @@
-"""Tests for the region selector (app.js): pixel/genome mapping, text parsing, region-scoped code, wiring.
+"""Tests for the region selector (region.js + app.js): pixel/genome mapping, text parsing, region-scoped code, wiring.
 
-The functions are extracted from app.js and run under node, as in test_pygt_snippet.
+The extracted static JS modules are loaded directly under node, as in test_pygt_snippet.
 """
 
 import json
@@ -11,39 +11,32 @@ import pytest
 
 from test_pygt_snippet import APP_JS, HARNESS, INDEX_HTML, RENDERER_JS, STATIC
 
+DB_MODAL_JS = STATIC / "db_modal.js"
+REGION_JS = STATIC / "region.js"
 STYLES_CSS = STATIC / "styles.css"
 
 REGION_FNS = r"""
-const regionCtx = {};
-vm.createContext(regionCtx);
-vm.runInContext(
-  ["regionFromPixels", "regionToPixels", "parseRegionText", "formatRegion"].map((n) => extractFn(appSrc, n)).join("\n\n"),
-  regionCtx
-);
-const call = (expr) => vm.runInContext(expr, regionCtx);
+const MishaRegion = require(path.join(staticDir, "region.js"));
+
+function extractAppFn(src, name) {
+  const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
+  if (!m) throw new Error(`Function not found: ${name}`);
+  const matchClose = (open, openCh, closeCh) => {
+    let depth = 0;
+    for (let i = open; i < src.length; i++) {
+      if (src[i] === openCh) depth++;
+      else if (src[i] === closeCh) { depth--; if (depth === 0) return i; }
+    }
+    throw new Error("unclosed " + openCh);
+  };
+  const parenEnd = matchClose(src.indexOf("(", m.index), "(", ")");
+  const braceStart = src.indexOf("{", parenEnd);
+  return src.slice(m.index, matchClose(braceStart, "{", "}") + 1);
+}
 
 // buildCodeForRegion runs against the same hand-built state as the snippet builders.
 function buildForRegion(state, region, signalData, which = "buildPygtSnippet") {
-  const ctx = { state, console };
-  vm.createContext(ctx);
-  vm.runInContext(
-    [
-      ...["CCRE_COLORS", "IV_CAT_PALETTE", "IV_AUTO_COLUMNS", "STAIN_COLORS_DARK", "STAIN_COLORS_LIGHT"]
-        .map((n) => extractConst(rendererSrc, n)),
-      ...["resolveIntervalColorBy", "intervalCategoryColor", "getThemePalette"].map((n) => extractFn(rendererSrc, n)),
-      "var R = { resolveIntervalColorBy, intervalCategoryColor, getThemePalette };",
-      extractConst(appSrc, "PYGT_HELPERS"),
-      extractConst(appSrc, "PYGT_HELPER_ORDER"),
-      extractConst(appSrc, "PYGT_CMAPS"),
-      extractConst(appSrc, "PYGT_HIT_COLORS"),
-      ...["sanitizeIdent", "pyCommentText", "isTrackInCollapsedGroup", "getActiveEditRanges", "collectActiveModelVtracks",
-          "buildPymishaSnippet", "buildPygtSnippet", "buildCodeForRegion"].map((n) => extractFn(appSrc, n)),
-    ].join("\n\n"),
-    ctx
-  );
-  ctx.region = region;
-  ctx.signalData = signalData;
-  return vm.runInContext(`buildCodeForRegion(${which}, region, signalData)`, ctx);
+  return MishaRegion.buildCodeForRegion(() => build(state, which), region, signalData, state);
 }
 """
 
@@ -70,15 +63,15 @@ def test_dragged_pixels_become_whole_bases():
     out = _node(r"""
       return {
         // 1000 px showing 10 kb: 10 bp per pixel.
-        plain: call("regionFromPixels(100, 250, 1000, 20000, 30000, 1e6)"),
-        reversed: call("regionFromPixels(250, 100, 1000, 20000, 30000, 1e6)"),
+        plain: MishaRegion.regionFromPixels(100, 250, 1000, 20000, 30000, 1e6),
+        reversed: MishaRegion.regionFromPixels(250, 100, 1000, 20000, 30000, 1e6),
         // Dragging past either canvas edge stops at the view edge.
-        pastEdges: call("regionFromPixels(-40, 5000, 1000, 20000, 30000, 1e6)"),
+        pastEdges: MishaRegion.regionFromPixels(-40, 5000, 1000, 20000, 30000, 1e6),
         // Zoomed in to 20 bp, a 30 px drag inside one base still selects that base.
-        oneBase: call("regionFromPixels(500, 530, 1000, 100, 120, 1e6)"),
+        oneBase: MishaRegion.regionFromPixels(500, 530, 1000, 100, 120, 1e6),
         // The last base of the chromosome can be selected, and nothing beyond it.
-        chromEnd: call("regionFromPixels(990, 1000, 1000, 900, 1000, 1000)"),
-        zeroWidthAtEnd: call("regionFromPixels(1000, 1000, 1000, 900, 1000, 1000)"),
+        chromEnd: MishaRegion.regionFromPixels(990, 1000, 1000, 900, 1000, 1000),
+        zeroWidthAtEnd: MishaRegion.regionFromPixels(1000, 1000, 1000, 900, 1000, 1000),
       };
     """)
     assert out["plain"] == {"start": 21000, "end": 22500}
@@ -93,15 +86,15 @@ def test_region_follows_the_view():
     out = _node(r"""
       const r = { chrom: "chr1", start: 21000, end: 22500 };
       return {
-        inView: call(`regionToPixels(${JSON.stringify(r)}, "chr1", 20000, 30000, 1000)`),
+        inView: MishaRegion.regionToPixels(r, "chr1", 20000, 30000, 1000),
         // Panned so only the right half of the region is still on screen.
-        clipped: call(`regionToPixels(${JSON.stringify(r)}, "chr1", 21750, 31750, 1000)`),
-        offLeft: call(`regionToPixels(${JSON.stringify(r)}, "chr1", 22500, 32500, 1000)`),
-        offRight: call(`regionToPixels(${JSON.stringify(r)}, "chr1", 11000, 21000, 1000)`),
-        otherChrom: call(`regionToPixels(${JSON.stringify(r)}, "chr2", 20000, 30000, 1000)`),
-        none: call(`regionToPixels(null, "chr1", 20000, 30000, 1000)`),
+        clipped: MishaRegion.regionToPixels(r, "chr1", 21750, 31750, 1000),
+        offLeft: MishaRegion.regionToPixels(r, "chr1", 22500, 32500, 1000),
+        offRight: MishaRegion.regionToPixels(r, "chr1", 11000, 21000, 1000),
+        otherChrom: MishaRegion.regionToPixels(r, "chr2", 20000, 30000, 1000),
+        none: MishaRegion.regionToPixels(null, "chr1", 20000, 30000, 1000),
         // Zoomed far out the region is under a pixel wide; it is still drawn, 3 px wide, where it is.
-        tiny: call(`regionToPixels(${JSON.stringify(r)}, "chr1", 0, 10000000, 1000)`),
+        tiny: MishaRegion.regionToPixels(r, "chr1", 0, 10000000, 1000),
       };
     """)
     assert out["inView"] == {"x0": 100, "x1": 250}
@@ -115,8 +108,8 @@ def test_region_follows_the_view():
 def test_pixel_round_trip_is_exact_at_base_resolution():
     # At 10 px per base the band must sit exactly on the bases that were selected.
     out = _node(r"""
-      const r = call("regionFromPixels(203, 478, 1000, 5000, 5100, 1e6)");
-      const px = call(`regionToPixels(${JSON.stringify({ chrom: "c", ...r })}, "c", 5000, 5100, 1000)`);
+      const r = MishaRegion.regionFromPixels(203, 478, 1000, 5000, 5100, 1e6);
+      const px = MishaRegion.regionToPixels({ chrom: "c", ...r }, "c", 5000, 5100, 1000);
       return { r, px };
     """)
     assert out["r"] == {"start": 5020, "end": 5048}
@@ -125,15 +118,15 @@ def test_pixel_round_trip_is_exact_at_base_resolution():
 
 def test_region_text_parsing():
     out = _node(r"""
-      const sizes = JSON.stringify({ chr1: 1000000, chrX: 5000 });
-      const p = (t, d = "chr1") => call(`parseRegionText(${JSON.stringify(t)}, ${JSON.stringify(d)}, ${sizes})`);
+      const sizes = { chr1: 1000000, chrX: 5000 };
+      const p = (t, d = "chr1") => MishaRegion.parseRegionText(t, d, sizes);
       return {
         full: p("chr1:1,000-2,000"),
         spaces: p("  chrX : 10 - 20 "),
         bare: p("1000-2000", "chrX"),
         spaceSep: p("1000 2000"),
         dots: p("chr1:5..9"),
-        formatted: call(`formatRegion({ chrom: "chr1", start: 1000, end: 2000 })`),
+        formatted: MishaRegion.formatRegion({ chrom: "chr1", start: 1000, end: 2000 }),
         bad: [
           p("chr1:2000-1000"),   // reversed
           p("chr1:1000-1000"),   // empty
@@ -206,12 +199,10 @@ def test_code_for_region_uses_the_region_and_its_bin_size():
 def test_code_for_region_restores_the_view_when_the_builder_throws():
     out = _node(REGION_STATE + r"""
       const before = JSON.stringify(state);
-      const ctx = { state, console, region: { chrom: "chr1", start: 21000, end: 21500 } };
-      vm.createContext(ctx);
-      vm.runInContext(extractFn(appSrc, "buildCodeForRegion"), ctx);
+      const region = { chrom: "chr1", start: 21000, end: 21500 };
       let message = null;
       try {
-        vm.runInContext(`buildCodeForRegion(() => { throw new Error("boom " + state.start); }, region, null)`, ctx);
+        MishaRegion.buildCodeForRegion(() => { throw new Error("boom " + state.start); }, region, null, state);
       } catch (err) {
         message = err.message;
       }
@@ -246,6 +237,8 @@ def test_view_code_highlights_the_selected_region():
 def test_region_selector_is_wired():
     html = INDEX_HTML.read_text()
     app = APP_JS.read_text()
+    region_src = REGION_JS.read_text()
+    db_modal_src = DB_MODAL_JS.read_text()
     css = STYLES_CSS.read_text()
     ids = [
         "btn-region", "region-popover", "region-input", "region-size", "act-region-zoom", "act-region-coords",
@@ -268,9 +261,9 @@ def test_region_selector_is_wired():
     assert 'copyRegionCode(buildPygtSnippet, "pygenomic_tracks plot code")' in app
     assert 'copyRegionCode(buildPymishaSnippet, "pymisha Python snippet")' in app
     # The region query has its own client id, so it cannot cancel the view's queries (or be cancelled by them).
-    assert '"X-View-Client": `${VIEW_CLIENT_ID}:region`' in app
+    assert '"X-View-Client": `${VIEW_CLIENT_ID}:region`' in region_src
     # A database switch drops the region; the menu closes with the other top menus.
-    assert "state.region = null;\n    state.regionArmed = false;\n    syncRegionUi();" in app
+    assert "state.region = null;\n      state.regionArmed = false;\n      ctx.syncRegionUi();" in db_modal_src
     assert "el.addPopover, el.regionPopover]" in app
     assert ".region-popover {" in css and "body.region-armed .track-canvas-wrap" in css
 
@@ -283,10 +276,7 @@ def test_model_track_bin_sizes_match_the_server_plan_without_running_a_model():
         modelMap: { ag: { bin_size: 128 }, ch: { bin_size: 1 } },
         meta: { model_vtracks: [{ name: "ag_dnase", model_alias: "ag" }, { name: "ch_cuts", model_alias: "ch" }] },
       };
-      const ctx = { state };
-      vm.createContext(ctx);
-      vm.runInContext(extractFn(appSrc, "modelTrackRegionBin"), ctx);
-      const bin = (t, span, w = 1400) => { ctx.t = t; return vm.runInContext(`modelTrackRegionBin(t, ${span}, ${w})`, ctx); };
+      const bin = (t, span, w = 1400) => MishaRegion.modelTrackRegionBin(t, span, w, state);
       return {
         chAuto20kb: bin({ kind: "model", modelAlias: "ch", binsize: "auto" }, 20000),       // ceil(20000 / 1750) = 12
         chAuto1kb: bin({ kind: "model", modelAlias: "ch", binsize: "auto" }, 1000),         // native 1
@@ -330,7 +320,7 @@ def test_region_fasta_is_exactly_the_region():
         encodeURIComponent, Number,
       };
       vm.createContext(ctx);
-      vm.runInContext(extractFn(appSrc, "copyFasta").replace(/^function/, "async function"), ctx);
+      vm.runInContext(extractAppFn(appSrc, "copyFasta"), ctx);
       const all = "ACGTACGTACGGTTAACCGGACGTACGTACGGTTAACCGG".repeat(10);
       return (async () => {
         await vm.runInContext(`copyFasta({ chrom: "chr1", start: 12, end: 16 })`, ctx);   // 4 bp region
@@ -353,14 +343,14 @@ def test_region_fasta_is_exactly_the_region():
 
 def test_parse_region_text_resolves_chrom_aliases():
     out = _node(r"""
-      const sChr = JSON.stringify({ chr1: 1000, chrX: 1000 });
-      const sBare = JSON.stringify({ "1": 1000 });
+      const sChr = { chr1: 1000, chrX: 1000 };
+      const sBare = { "1": 1000 };
       return {
-        addChr: call(`parseRegionText("1:100-200", "chr1", ${sChr})`),
-        stripChr: call(`parseRegionText("chr1:100-200", "1", ${sBare})`),
-        caseChr: call(`parseRegionText("chrx:10-20", "chr1", ${sChr})`),
-        caseAlias: call(`parseRegionText("x:10-20", "chr1", ${sChr})`),
-        proto: call(`parseRegionText("toString:10-20", "chr1", ${sChr})`),
+        addChr: MishaRegion.parseRegionText("1:100-200", "chr1", sChr),
+        stripChr: MishaRegion.parseRegionText("chr1:100-200", "1", sBare),
+        caseChr: MishaRegion.parseRegionText("chrx:10-20", "chr1", sChr),
+        caseAlias: MishaRegion.parseRegionText("x:10-20", "chr1", sChr),
+        proto: MishaRegion.parseRegionText("toString:10-20", "chr1", sChr),
       };
     """)
     assert out["addChr"] == {"chrom": "chr1", "start": 100, "end": 200}
@@ -410,9 +400,8 @@ def test_fetch_region_signals_skips_collapsed_and_preserves_model_hints():
       const ctx = {
         state,
         VIEW_CLIENT_ID: "vc",
-        regionQuerySeq: 0,
         getCanvasWidth: () => 1000,
-        isTrackInCollapsedGroup: (t) => Boolean(t && t.groupId && state.trackGroups[t.groupId]?.collapsed),
+        isTrackInCollapsedGroup: (t) => MishaGroups.isTrackInCollapsedGroup(state, t),
         isModelSignalTrack: (t) => t.id === "m1" || t.id === "m_hm",
         buildSignalTrackReq: (t) => ({ id: t.id, kind: t.kind }),
         apiJson: async (_url, opts) => {
@@ -420,12 +409,8 @@ def test_fetch_region_signals_skips_collapsed_and_preserves_model_hints():
           return { tracks: [{ id: "d1", effective_binsize: 10 }] };
         },
       };
-      vm.createContext(ctx);
-      vm.runInContext(
-        ["modelTrackRegionBin", "fetchRegionSignals"].map((n) => extractFn(appSrc, n)).join("\n\n"),
-        ctx
-      );
-      return ctx.fetchRegionSignals({ chrom: "chr1", start: 1000, end: 2000 }).then((res) => ({ res, sentBody }));
+      const regionApi = MishaRegion.create(ctx);
+      return regionApi.fetchRegionSignals({ chrom: "chr1", start: 1000, end: 2000 }).then((res) => ({ res, sentBody }));
     """)
     assert [t["id"] for t in out["sentBody"]["tracks"]] == ["d1"]
     assert "d_hid" not in out["res"]
@@ -435,7 +420,11 @@ def test_fetch_region_signals_skips_collapsed_and_preserves_model_hints():
 
 def test_region_ui_guards_wiring():
     app = APP_JS.read_text(encoding="utf-8")
-    assert "function showRegionMenu(anchor = null) {\n    if (!state.region) return;\n    syncRegionUi();" in app
+    region_src = REGION_JS.read_text(encoding="utf-8")
+    assert (
+        "function showRegionMenu(anchor = null) {\n      const state = ctx.state;\n      if (!state.region) return;\n      syncRegionUi();"
+        in region_src
+    )
     assert "if (state.activePopoverTrackId || (el.trackPopover && !el.trackPopover.classList.contains(\"hidden\"))) {" in app
     pop_close_idx = app.index("closeTrackPopover();\n          return;\n        }\n        // Esc typed into a form field")
     esc_clear_idx = app.index("setRegion(null);", pop_close_idx)
