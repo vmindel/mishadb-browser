@@ -72,8 +72,34 @@ Open the **Peaks** sidebar tab to browse candidate regions rapidly:
   - **Copy locus coordinates**
   - **Copy DNA sequence (FASTA)** (up to `50 kb`)
   - **Copy `pymisha` Python snippet** reproducing the current locus, virtual tracks, and unified `gextract` call(s)
+  - **Copy `pygenomic_tracks` plot code**: a script that redraws the current view as a matplotlib figure (see below)
   - **Export / Copy `misha.browser` YAML**
   - **Download viewport PNG** (high-DPI composite image)
+
+### Plot code for scripts and notebooks
+
+**Copy `pygenomic_tracks` plot code** puts a self-contained Python script on the clipboard. It
+extracts the data with `pymisha` exactly as the `pymisha` snippet does, then draws one
+[`pygenomic_tracks`](https://github.com/vmindel/pygenomic_tracks) axis per visible track, top to bottom:
+
+| Browser track | Generated code |
+|---|---|
+| Signal, expression, model prediction | `pygt.signal(...)` with the track's colour (and the browser's negative colour for values below zero), label, fixed y-range and reference lines, including mean, median and quantile lines; smoothing, log and z-score are applied with a small `browser_transform` helper; tracks sharing a group scale get `pygt.shared_ylim(...)` |
+| PWM score | the motif matrix as a DataFrame, a `pwm` / `pwm.max` / `pwm.count` virtual track, then `pygt.signal(...)` |
+| Motif hits | a `motif_hits(...)` helper (same threshold and strand rules as the browser), then `pygt.intervals(..., strand="strand")` in the browser's two strand colours |
+| Interval set | `pm.gintervals_load(...)` and `pygt.intervals(...)`; when the track is coloured by a column, `color_by=` with the browser's colour for each category in view; `label_by=` when the browser prints feature names; a colour scale beside the track for a numeric column |
+| Genes | `pygt.genes("<genome>", ...)` from the UCSC annotation that `pygt download <genome>` caches |
+| Heatmap | a `heatmap_rows(...)` helper drawn with matplotlib on the shared axis, with a colour scale beside it |
+| Fragment V-plot | `pyvplot`: the store is loaded for the viewed chromosome only, `store.locus_vplot(...)` extracts the window, and a `vplot_track(...)` helper draws it on the shared axis, as points or as a binned heatmap (with a colour scale), whichever the browser is showing |
+| Sequence (≤ 400 bp views) | `pygt.sequence(...)` |
+| In-silico edits | `pygt.highlight(...)` over all axes |
+
+Loaded models are rebuilt with `pymisha_nn` (`CutHeadV4Runner`, `CherimoyaRunner`, `AlphaGenomeRunner`).
+Model-predicted V-plots and Hi-C maps are not drawn: the Hi-C data is still extracted, predicted V-plots get commented lines, and both are
+listed under `# Not drawn` at the end of the script. Tracks inside a collapsed group are left out.
+The gene track comes from the UCSC annotation, not from the database's own gene intervals, so
+transcript models can differ from what the browser shows. An interval set with no category column is
+drawn in its track colour; the browser tints such a set by strand.
 
 ---
 

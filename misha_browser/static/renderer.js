@@ -3095,6 +3095,7 @@ window.MishaRenderer = (function () {
     drawGeneTrack,
     drawIntervalTrack,
     resolveIntervalColorBy,
+    intervalCategoryColor,
     drawPssmHitsTrack,
     drawSequenceLogo,
     getThemePalette,

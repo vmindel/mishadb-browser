@@ -22,7 +22,7 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
   - Real `cytoband` chromosome ideogram (click/drag to jump), coordinate ruler (compact `kb` / `Mb` tick labels when zoomed out), and base-colored reference DNA sequence (`≤ 400 bp`, with soft-mask dimming).
   - Composite gene models (`exons` supporting both RefSeq `name`/`geneName` and UCSC knownGene `kgID`/`geneSymbol` columns + introns + directional chevrons + isoform toggle) and O(log N) cached interval sets (with a per-track **colour-by** column picker — categories such as cCRE class get distinct colours and a legend, numeric columns a gradient — and zoomed-out density mode).
   - **Group Autoscale** (`A` / `B` / `C`), Fixed Y-scale, 99th-percentile Y-max helper, rolling **smooth**, `log2(|x|+1)`, viewport **z-score**, horizontal **reference lines**, and in-expression `NaN → 0`.
-  - Auto-saved sessions (`localStorage`), named presets, portable **Session JSON** & **`misha.browser` YAML** export/import, **Copy DNA FASTA** (`≤ 50 kb`), **Copy `pymisha` Python snippet**, dark/light themes, bookmarks, and **PNG export**.
+  - Auto-saved sessions (`localStorage`), named presets, portable **Session JSON** & **`misha.browser` YAML** export/import, **Copy DNA FASTA** (`≤ 50 kb`), **Copy `pymisha` Python snippet**, **Copy `pygenomic_tracks` plot code**, dark/light themes, bookmarks, and **PNG export**.
 
 ---
 
