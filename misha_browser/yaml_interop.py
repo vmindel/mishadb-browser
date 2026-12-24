@@ -349,6 +349,18 @@ def _sanitize_vtrack_name(raw: str, used: set[str]) -> str:
 _YAML11_BOOL_KEYS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false"})
 
 
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """SafeLoader that rejects YAML anchors and aliases (blocks billion-laughs DoS)."""
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases/anchors are not supported.")
+        event = self.peek_event()
+        if getattr(event, "anchor", None) is not None:
+            raise yaml.YAMLError("YAML aliases/anchors are not supported.")
+        return super().compose_node(parent, index)
+
+
 class _RCompatSafeDumper(yaml.SafeDumper):
     """SafeDumper that quotes YAML 1.1 bool-like mapping keys for R's yaml::read_yaml()."""
 
@@ -432,23 +444,27 @@ def _export_dict_list(session: dict[str, Any], key: str) -> list[dict[str, Any]]
 def resolve_yaml_misha_root(yaml_path: str | Path, profile: str | None = None) -> str | None:
     """Resolve misha_root from a misha.browser YAML file's profiles section."""
     p = Path(yaml_path).expanduser().resolve()
-    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    data = yaml.load(p.read_text(encoding="utf-8"), Loader=_NoAliasSafeLoader) or {}
     if not isinstance(data, dict):
+        if profile is not None and str(profile).strip() != "":
+            raise ValueError(f"Profile '{profile}' not found in {p}. Available profiles: (none).")
         return None
     env_root = os.environ.get("MISHA_BROWSER_SERVER_ROOT", "").strip()
-    if env_root:
-        return env_root
     profiles = data.get("profiles")
     if profile is not None and str(profile).strip() != "":
         if not (isinstance(profiles, dict) and profile in profiles):
             avail = ", ".join(sorted(str(k) for k in profiles)) if isinstance(profiles, dict) else "(none)"
             raise ValueError(f"Profile '{profile}' not found in {p}. Available profiles: {avail}.")
+        if env_root:
+            return env_root
         chosen = profiles[profile]
         if isinstance(chosen, dict) and chosen.get("misha_root"):
             root = str(chosen["misha_root"]).strip()
             if root and not root.startswith("<"):
                 return root
-    elif isinstance(profiles, dict) and profiles:
+    if env_root:
+        return env_root
+    if isinstance(profiles, dict) and profiles:
         chosen = None
         if (
             "server" in profiles
@@ -496,6 +512,23 @@ def export_misha_browser_yaml(
 
     tracks = _export_dict_list(session, "tracks")
     user_vtracks = _export_dict_list(session, "vtracks")
+    raw_track_groups = _export_dict_list(session, "trackGroups")
+    yaml_track_groups: list[dict[str, Any]] = []
+    known_group_ids: set[str] = set()
+    for g in raw_track_groups:
+        gid = str(g.get("id") or "").strip()
+        if not gid or gid in known_group_ids:
+            continue
+        known_group_ids.add(gid)
+        yaml_track_groups.append(
+            {
+                "id": gid,
+                "label": str(g.get("label") or "Group"),
+                "color": str(g.get("color") or "#38bdf8"),
+                "collapsed": bool(g.get("collapsed", False)),
+                "sharedScale": bool(g.get("sharedScale", False)),
+            }
+        )
 
     # Collect numeric binsizes & smoothing to choose plot.iterator & extraction_mode
     numeric_bins: list[int] = []
@@ -613,6 +646,8 @@ def export_misha_browser_yaml(
 
     omitted_models = 0
     omitted_frags = 0
+    omitted_hic = 0
+    omitted_motifs = 0
     for idx, t in enumerate(tracks):
         kind = t.get("kind")
         if kind in ("model", "model_2d"):
@@ -621,11 +656,19 @@ def export_misha_browser_yaml(
         if kind == "fragments":
             omitted_frags += 1
             continue
+        if kind in ("hic", "model_hic"):
+            omitted_hic += 1
+            continue
+        if kind in ("pwm", "pssm_hits"):
+            omitted_motifs += 1
+            continue
         try:
             height_px = min(_to_float(t.get("height") or 86), 10_000.0)
         except ValueError:
             height_px = 86.0
         panel_h = round(max(0.5, min(10.0, height_px / 45.0)), 2)
+        track_gid = str(t.get("groupId") or "").strip()
+        panel_gid = track_gid if track_gid and track_gid in known_group_ids else None
 
         if kind == "genes":
             panel: dict[str, Any] = {
@@ -638,22 +681,32 @@ def export_misha_browser_yaml(
                 "show_strand_arrows": True,
                 "height": round(max(0.6, height_px / 65.0), 2),
             }
+            if t.get("collapseIsoforms") is False:
+                panel["x_mishadb_collapse_isoforms"] = False
+            if panel_gid:
+                panel["x_mishadb_group_id"] = panel_gid
             panels.append(panel)
 
         elif kind == "interval":
             iv_name = str(t.get("intervalName") or "")
             if not iv_name:
                 continue
-            panels.append(
-                {
-                    "name": unique_panel_name(t.get("label") or iv_name),
-                    "type": "intervals",
-                    "intervals": iv_name,
-                    "color": str(t.get("color") or "#14b8a6"),
-                    "show_labels": True,
-                    "height": round(max(0.5, height_px / 55.0), 2),
-                }
-            )
+            iv_panel: dict[str, Any] = {
+                "name": unique_panel_name(t.get("label") or iv_name),
+                "type": "intervals",
+                "intervals": iv_name,
+                "color": str(t.get("color") or "#14b8a6"),
+                "show_labels": True,
+                "height": round(max(0.5, height_px / 55.0), 2),
+            }
+            raw_color_by = t.get("colorBy")
+            if isinstance(raw_color_by, str):
+                cb = raw_color_by.strip()
+                if cb and cb != "auto":
+                    iv_panel["x_mishadb_color_by"] = cb
+            if panel_gid:
+                iv_panel["x_mishadb_group_id"] = panel_gid
+            panels.append(iv_panel)
 
         elif kind == "track":
             tname = str(t.get("track") or "").strip()
@@ -718,6 +771,8 @@ def export_misha_browser_yaml(
             hlines = build_hlines(t)
             if hlines:
                 panel["hlines"] = hlines
+            if panel_gid:
+                panel["x_mishadb_group_id"] = panel_gid
             panels.append(panel)
 
         elif kind == "expr":
@@ -770,6 +825,8 @@ def export_misha_browser_yaml(
             hlines = build_hlines(t)
             if hlines:
                 panel["hlines"] = hlines
+            if panel_gid:
+                panel["x_mishadb_group_id"] = panel_gid
             panels.append(panel)
 
         elif kind == "heatmap":
@@ -853,6 +910,8 @@ def export_misha_browser_yaml(
             transforms = build_transforms(t)
             if transforms:
                 panel["transforms"] = transforms
+            if panel_gid:
+                panel["x_mishadb_group_id"] = panel_gid
             panels.append(panel)
 
     cfg: dict[str, Any] = {
@@ -893,6 +952,8 @@ def export_misha_browser_yaml(
         cfg["colors"] = colors
     if yaml_vtracks:
         cfg["vtracks"] = yaml_vtracks
+    if yaml_track_groups:
+        cfg["x_mishadb_track_groups"] = yaml_track_groups
     cfg["panels"] = panels
 
     dumped = yaml.dump(cfg, Dumper=_RCompatSafeDumper, sort_keys=False, default_flow_style=False, allow_unicode=True)
@@ -907,13 +968,23 @@ def export_misha_browser_yaml(
             f"# Note: {omitted_frags} 2D pyvplot fragment track(s) were omitted "
             "(not stored in Misha DB; plot directly with pyvplot.FragmentStore.locus_vplot()).\n"
         )
+    if omitted_hic:
+        header += (
+            f"# Note: {omitted_hic} 2D Hi-C / contact-map track(s) (hic / model_hic) were omitted "
+            "(not supported in R misha.browser YAML panels).\n"
+        )
+    if omitted_motifs:
+        header += (
+            f"# Note: {omitted_motifs} motif / PSSM track(s) (pwm / pssm_hits) were omitted "
+            "(not supported in R misha.browser YAML panels).\n"
+        )
     return header + dumped
 
 
 def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     """Parse a tanaylab/misha.browser YAML config into a mishadb-browser session + warnings."""
     try:
-        raw = yaml.safe_load(yaml_text)
+        raw = yaml.load(yaml_text, Loader=_NoAliasSafeLoader)
     except (AttributeError, RecursionError) as exc:  # malformed tags / absurd nesting
         raise ValueError(f"Could not parse YAML ({type(exc).__name__}).") from exc
     if not isinstance(raw, dict):
@@ -926,6 +997,17 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
     with lock if lock is not None else contextlib.nullcontext():
         db_tracks = set(engine._track_names)
         db_intervals = set(engine._interval_names)
+        track_info_cache = getattr(engine, "_track_info_cache", None) or {}
+        track_header_cache = getattr(engine, "_track_header_cache", None) or {}
+        db_tracks_2d: set[str] = set()
+        for t in db_tracks:
+            info = track_info_cache.get(t) or track_header_cache.get(t)
+            if isinstance(info, dict):
+                try:
+                    if int(info.get("dimensions", 1)) == 2:
+                        db_tracks_2d.add(t)
+                except (TypeError, ValueError):
+                    pass
         exons_set = getattr(engine, "exons_set", None)
         chrom_sizes = dict(getattr(engine, "chrom_sizes", None) or {})
         genome_name = engine.genome_name
@@ -1247,7 +1329,37 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 out.append(item)
         return out
 
-    # 5. Convert panels to mishadb-browser tracks
+    # 5. Restore optional track group definitions
+    session_track_groups: list[dict[str, Any]] = []
+    valid_group_ids: set[str] = set()
+    for raw_g in _as_list(raw.get("x_mishadb_track_groups"), "'x_mishadb_track_groups'"):
+        if not isinstance(raw_g, dict):
+            warnings.append("Skipped a track group entry that is not a mapping.")
+            continue
+        gid_raw = raw_g.get("id")
+        if not isinstance(gid_raw, (str, int)) or isinstance(gid_raw, bool):
+            warnings.append("Skipped a track group entry missing a valid 'id'.")
+            continue
+        gid = str(gid_raw).strip()[:128]
+        if not gid:
+            warnings.append("Skipped a track group entry missing a valid 'id'.")
+            continue
+        if gid in valid_group_ids:
+            continue
+        valid_group_ids.add(gid)
+        g_label_raw = raw_g.get("label")
+        g_label = (str(g_label_raw).strip()[:120] if g_label_raw is not None else "") or "Group"
+        session_track_groups.append(
+            {
+                "id": gid,
+                "label": g_label,
+                "color": r_color_to_hex(raw_g.get("color"), "#38bdf8", warnings=warnings),
+                "collapsed": raw_g.get("collapsed") is True,
+                "sharedScale": raw_g.get("sharedScale") is True,
+            }
+        )
+
+    # 6. Convert panels to mishadb-browser tracks
     out_tracks: list[dict[str, Any]] = []
     hm_generated_vts: set[str] = set()
     used_non_hm_vts: set[str] = set()
@@ -1262,20 +1374,41 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         ptype = str(panel.get("type") or "data").lower()
         pname = str(panel.get("name") or "panel")
 
+        raw_panel_gid = panel.get("x_mishadb_group_id")
+        panel_group_id: str | None = None
+        if raw_panel_gid is not None:
+            if isinstance(raw_panel_gid, (str, int)) and not isinstance(raw_panel_gid, bool):
+                cand_gid = str(raw_panel_gid).strip()[:128]
+                if cand_gid in valid_group_ids:
+                    panel_group_id = cand_gid
+                elif cand_gid:
+                    warnings.append(
+                        f"Panel '{pname}': unknown x_mishadb_group_id '{cand_gid}' — ignored."
+                    )
+            else:
+                warnings.append(f"Panel '{pname}': invalid x_mishadb_group_id — ignored.")
+
         if ptype == "ideogram":
             continue  # always displayed in fixed top stack
 
         if ptype == "annotation":
             if exons_set:
-                out_tracks.append(
-                    {
-                        "kind": "genes",
-                        "label": "Gene Models",
-                        "height": max(64, min(140, round(_parse_height(panel.get("height"), 1.0, pname) * 76))),
-                        "collapseIsoforms": True,
-                        "color": r_color_to_hex(panel.get("color"), "#60a5fa", warnings=warnings),
-                    }
-                )
+                raw_collapse = panel.get("x_mishadb_collapse_isoforms")
+                collapse_isoforms = False if raw_collapse is False else True
+                if raw_collapse is not None and not isinstance(raw_collapse, bool):
+                    warnings.append(
+                        f"Panel '{pname}': invalid x_mishadb_collapse_isoforms — using True."
+                    )
+                genes_obj: dict[str, Any] = {
+                    "kind": "genes",
+                    "label": "Gene Models",
+                    "height": max(64, min(140, round(_parse_height(panel.get("height"), 1.0, pname) * 76))),
+                    "collapseIsoforms": collapse_isoforms,
+                    "color": r_color_to_hex(panel.get("color"), "#60a5fa", warnings=warnings),
+                }
+                if panel_group_id:
+                    genes_obj["groupId"] = panel_group_id
+                out_tracks.append(genes_obj)
             else:
                 warnings.append("Skipped annotation panel: DB has no exons interval set.")
             continue
@@ -1283,17 +1416,23 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         if ptype == "intervals":
             iv_name = panel.get("intervals") or (panel.get("source") if panel.get("source") != "file" else None)
             if isinstance(iv_name, str) and iv_name in db_intervals:
-                out_tracks.append(
-                    {
-                        "kind": "interval",
-                        "intervalName": iv_name,
-                        "label": pname or iv_name,
-                        "height": max(44, min(120, round(_parse_height(panel.get("height"), 1.0, pname) * 54))),
-                        "color": r_color_to_hex(
-                            panel.get("color"), _DEFAULT_PALETTE[color_idx % len(_DEFAULT_PALETTE)], warnings=warnings
-                        ),
-                    }
-                )
+                iv_obj: dict[str, Any] = {
+                    "kind": "interval",
+                    "intervalName": iv_name,
+                    "label": pname or iv_name,
+                    "height": max(44, min(120, round(_parse_height(panel.get("height"), 1.0, pname) * 54))),
+                    "color": r_color_to_hex(
+                        panel.get("color"), _DEFAULT_PALETTE[color_idx % len(_DEFAULT_PALETTE)], warnings=warnings
+                    ),
+                }
+                raw_cb = panel.get("x_mishadb_color_by")
+                if isinstance(raw_cb, str) and raw_cb.strip():
+                    iv_obj["colorBy"] = raw_cb.strip()[:128]
+                elif raw_cb is not None:
+                    warnings.append(f"Panel '{pname}': invalid x_mishadb_color_by — ignored.")
+                if panel_group_id:
+                    iv_obj["groupId"] = panel_group_id
+                out_tracks.append(iv_obj)
                 color_idx += 1
             else:
                 warnings.append(f"Skipped intervals panel '{pname}': interval set '{iv_name}' not found in DB.")
@@ -1353,10 +1492,17 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         if is_explicit_hm:
             has_src_tracks = isinstance(panel.get("x_mishadb_source_tracks"), list) and len(panel["x_mishadb_source_tracks"]) > 0
             src_list = panel["x_mishadb_source_tracks"] if has_src_tracks else raw_panel_tracks
-            valid_hm = [
-                str(x) for x in src_list
-                if isinstance(x, str) and (x in db_tracks or x in vt_defs)
-            ]
+            valid_hm = []
+            for x in src_list:
+                if not isinstance(x, str):
+                    continue
+                if x in db_tracks_2d:
+                    warnings.append(
+                        f"Panel '{pname}': track '{x}' is a 2D track and cannot be plotted in a 1D heatmap — skipped."
+                    )
+                    continue
+                if x in db_tracks or x in vt_defs:
+                    valid_hm.append(x)
             if valid_hm:
                 hm_func = str(panel.get("x_mishadb_hm_func") or "auto")
                 hm_sshift = _coerce_int(panel.get("x_mishadb_hm_sshift"), 0, f"Panel '{pname}' heatmap sshift")
@@ -1382,26 +1528,27 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                             if ref_vts[0] in vt_expressions and "np.isnan(" in vt_expressions[ref_vts[0]]:
                                 hm_nan_zero = True
                 hm_transform = str(panel.get("x_mishadb_transform") or ("zscore" if panel_z else ("log2" if panel_log else "none")))
-                out_tracks.append(
-                    {
-                        "kind": "heatmap",
-                        "label": str(panel.get("y_title") or pname),
-                        "tracks": valid_hm,
-                        "binsize": hm_binsize,
-                        "func": hm_func,
-                        "colormap": str(panel.get("x_mishadb_colormap") or "viridis"),
-                        "scaleMode": "fixed" if has_ylim else str(panel.get("x_mishadb_scale") or "p98"),
-                        "yMin": y_min,
-                        "yMax": y_max,
-                        "transform": hm_transform,
-                        "nanAsZero": hm_nan_zero,
-                        "sshift": hm_sshift,
-                        "eshift": hm_eshift,
-                        "showLabels": len(valid_hm) <= 24,
-                        "height": max(80, min(360, round(raw_h * 42))),
-                        "color": "#38bdf8",
-                    }
-                )
+                hm_obj: dict[str, Any] = {
+                    "kind": "heatmap",
+                    "label": str(panel.get("y_title") or pname),
+                    "tracks": valid_hm,
+                    "binsize": hm_binsize,
+                    "func": hm_func,
+                    "colormap": str(panel.get("x_mishadb_colormap") or "viridis"),
+                    "scaleMode": "fixed" if has_ylim else str(panel.get("x_mishadb_scale") or "p98"),
+                    "yMin": y_min,
+                    "yMax": y_max,
+                    "transform": hm_transform,
+                    "nanAsZero": hm_nan_zero,
+                    "sshift": hm_sshift,
+                    "eshift": hm_eshift,
+                    "showLabels": len(valid_hm) <= 24,
+                    "height": max(80, min(360, round(raw_h * 42))),
+                    "color": "#38bdf8",
+                }
+                if panel_group_id:
+                    hm_obj["groupId"] = panel_group_id
+                out_tracks.append(hm_obj)
             else:
                 warnings.append(f"Skipped heatmap panel '{pname}': no tracks found in DB.")
             continue
@@ -1422,7 +1569,11 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     )
                 elif entry.get("src"):
                     src_s = str(entry["src"])
-                    if src_s in db_tracks:
+                    if src_s in db_tracks_2d:
+                        warnings.append(
+                            f"Panel '{pname}': inline track '{src_s}' is a 2D track and cannot be plotted as a 1D data panel — skipped."
+                        )
+                    elif src_s in db_tracks:
                         resolved_items.append(
                             {
                                 "mode": "track",
@@ -1448,6 +1599,10 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                 # If a vtrack wraps a plain DB track without extra params, we can either plot as expr (vtrack name)
                 # or as a native track row; using expr keeps the exact vtrack name & sshift/eshift!
                 resolved_items.append({"mode": "expr", "name": tname, "expr": tname})
+            elif tname in db_tracks_2d:
+                warnings.append(
+                    f"Panel '{pname}': track '{tname}' is a 2D track and cannot be plotted as a 1D data panel — skipped."
+                )
             elif tname in db_tracks:
                 resolved_items.append({"mode": "track", "name": tname, "label": tname})
             else:
@@ -1462,30 +1617,40 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
             for it in resolved_items
         ):
             hm_names = [it["name"] for it in resolved_items]
-            out_tracks.append(
-                {
-                    "kind": "heatmap",
-                    "label": str(panel.get("y_title") or pname),
-                    "tracks": hm_names,
-                    "binsize": panel_binsize,
-                    "func": "auto",
-                    "colormap": "viridis",
-                    "scaleMode": "fixed" if has_ylim else "p98",
-                    "yMin": y_min,
-                    "yMax": y_max,
-                    "transform": "zscore" if panel_z else ("log2" if panel_log else "none"),
-                    "nanAsZero": False,
-                    "sshift": 0,
-                    "eshift": 0,
-                    "showLabels": len(hm_names) <= 24,
-                    "height": max(100, min(320, len(hm_names) * 8)),
-                    "color": "#38bdf8",
-                }
-            )
+            auto_hm_obj: dict[str, Any] = {
+                "kind": "heatmap",
+                "label": str(panel.get("y_title") or pname),
+                "tracks": hm_names,
+                "binsize": panel_binsize,
+                "func": "auto",
+                "colormap": "viridis",
+                "scaleMode": "fixed" if has_ylim else "p98",
+                "yMin": y_min,
+                "yMax": y_max,
+                "transform": "zscore" if panel_z else ("log2" if panel_log else "none"),
+                "nanAsZero": False,
+                "sshift": 0,
+                "eshift": 0,
+                "showLabels": len(hm_names) <= 24,
+                "height": max(100, min(320, len(hm_names) * 8)),
+                "color": "#38bdf8",
+            }
+            if panel_group_id:
+                auto_hm_obj["groupId"] = panel_group_id
+            out_tracks.append(auto_hm_obj)
             continue
 
         # Share a group autoscale when a panel has multiple tracks and no fixed ylim
-        scale_mode = "fixed" if has_ylim else str(panel.get("x_mishadb_scale_group") or "auto")
+        raw_scale_group = panel.get("x_mishadb_scale_group")
+        scale_mode = (
+            "fixed"
+            if has_ylim
+            else (
+                raw_scale_group.strip()
+                if isinstance(raw_scale_group, str) and raw_scale_group.strip()
+                else "auto"
+            )
+        )
         if not has_ylim and len(resolved_items) > 1 and scale_mode == "auto":
             scale_mode = f"group:{group_letters[group_cursor % len(group_letters)]}"
             group_cursor += 1
@@ -1542,6 +1707,8 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
                     "sshift": 0,
                     "eshift": 0,
                 }
+            if panel_group_id:
+                tr_obj["groupId"] = panel_group_id
             out_tracks.append(tr_obj)
 
     if hm_generated_vts:
@@ -1573,6 +1740,7 @@ def import_misha_browser_yaml(yaml_text: str, engine: Any) -> dict[str, Any]:
         "db_path": db_path,
         "locus": locus,
         "tracks": out_tracks,
+        "trackGroups": session_track_groups,
         "vtracks": session_vtracks,
         "customPssms": [],
     }

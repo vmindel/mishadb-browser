@@ -237,7 +237,6 @@ class VPlotMixin:
             chrom, start, end = self.clamp_region(chrom, start, end)
             catalog_version = self._catalog_version  # self._lock is released during inference
             span = max(1, end - start)
-            cap_2d = max(1, min(self.max_model_windows, max(DEFAULT_MAX_2D_WINDOWS, self.max_model_windows // 4)))
             eff_pos_bins = max(80, min(MAX_2D_POS_BINS, min(span, max(240, int(width_px or 1000)))))
             if span <= MAX_2D_POS_BINS:
                 eff_pos_bins = span
@@ -278,6 +277,8 @@ class VPlotMixin:
                     continue
                 len_bins = max(16, min(120, int(round((hi_len - lo_len) / float(max(1, model_lstep))))))
 
+                eff_max = self._effective_model_window_cap_locked(rec)
+                cap_2d = max(1, min(eff_max, max(DEFAULT_MAX_2D_WINDOWS, eff_max // 4)))
                 n_win = estimate_model_windows(span, int(rec["out_span"]), int(rec["stride"]))
                 needed = n_win * (2 if diff_mode else 1)
                 if needed > cap_2d:
@@ -357,6 +358,7 @@ class VPlotMixin:
 
                     if diff_mode:
                         self.check_view(view_token)
+                        self._check_inference_current_locked(spec_token, rec, edit_id)
                         L_wt, R_wt, M_wt = self._tile_predict_2d_locked(
                             rec,
                             chrom,

@@ -475,3 +475,129 @@ const code = [
     )
     assert res.returncode == 0, f"Track group JS tests failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "TRACK_GROUP_TESTS_OK" in res.stdout
+
+
+def test_group_title_dblclick_fetch_cancel_and_url_roundtrip():
+    app_js = STATIC_DIR / "app.js"
+    app_src = app_js.read_text(encoding="utf-8")
+    assert "groupTitleClickTimer = setTimeout(" in app_src
+    assert 'titleEl.addEventListener("dblclick"' in app_src
+    assert "clearTimeout(groupTitleClickTimer);" in app_src
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const appSrc = fs.readFileSync(process.argv[1], "utf8");
+
+function extractFn(src, name) {
+  const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`);
+  const m = re.exec(src);
+  if (!m) throw new Error(`Function not found: ${name}`);
+  const parenStart = src.indexOf("(", m.index);
+  let pDepth = 0, parenEnd = -1;
+  for (let i = parenStart; i < src.length; i++) {
+    if (src[i] === "(") pDepth++;
+    else if (src[i] === ")") { pDepth--; if (pDepth === 0) { parenEnd = i; break; } }
+  }
+  const braceStart = src.indexOf("{", parenEnd);
+  let depth = 0;
+  for (let i = braceStart; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (depth === 0) return src.slice(m.index, i + 1); }
+  }
+  throw new Error(`Unclosed function: ${name}`);
+}
+
+const fns = [
+  "isTrackInCollapsedGroup", "isScalableSignalTrack", "normalizeTrackGroupContiguity",
+  "cancelKindFetch", "dropTrackData", "updateTrackGroup", "toggleGroupCollapse",
+  "removeTrackGroup", "pruneTracksReferencingVtracks", "compactTrackForUrl",
+];
+const cancelled = [];
+const ctx = {
+  MAX_GROUP_TRACKS: 60,
+  state: {
+    tracks: [],
+    trackGroups: {},
+    trackMap: {},
+    data: { signals: {}, fragments: {}, hic: {}, pssmHits: {} },
+    modelPending: {}, model2dPending: {}, hicPending: {},
+    hitBoxes: {}, activePopoverTrackId: null,
+    hicHoverAnchors: { bp1: 10, bp2: 20 },
+  },
+  isModelSignalTrack: (t) => t.kind === "model",
+  markUserEdited: () => {},
+  renderTrackList: () => {},
+  syncSidebarActiveStates: () => {},
+  scheduleFetch: () => {},
+  redrawAll: () => {},
+  closeTrackPopover: () => {},
+  createTrackFromSourceName: () => null,
+  setStatus: () => {},
+  safeColor: (c) => c,
+  JSON, Array, Object, Set, Map, Number, Math, String, Boolean, RegExp,
+};
+vm.createContext(ctx);
+vm.runInContext(fns.map((n) => extractFn(appSrc, n)).join("\n\n"), ctx);
+const origCancel = ctx.cancelKindFetch;
+ctx.cancelKindFetch = (k) => { cancelled.push(k); return origCancel(k); };
+
+// 1. Collapsing the only Hi-C + model + model_2d group cancels all 3 fetches and clears anchors
+ctx.state.trackGroups = { g1: { id: "g1", label: "G1", collapsed: false, sharedScale: false } };
+ctx.state.tracks = [
+  { id: "m1", kind: "model", groupId: "g1", vtrackName: "mv1" },
+  { id: "m2d", kind: "model_2d", groupId: "g1" },
+  { id: "h1", kind: "hic", groupId: "g1", track: "hic.t" },
+];
+ctx.toggleGroupCollapse("g1");
+assert.deepEqual(cancelled.sort(), ["hic", "model", "model2d"]);
+assert.equal(ctx.state.hicHoverAnchors, null);
+
+// 2. Removing a group cancels fetches and clears anchors
+cancelled.length = 0;
+ctx.state.trackGroups = { g2: { id: "g2", label: "G2", collapsed: false, sharedScale: false } };
+ctx.state.tracks = [{ id: "h2", kind: "hic", groupId: "g2", track: "hic.t" }];
+ctx.state.hicHoverAnchors = { bp1: 1, bp2: 2 };
+ctx.removeTrackGroup("g2");
+assert.deepEqual(cancelled, ["model", "model2d", "hic"]);
+assert.equal(ctx.state.hicHoverAnchors, null);
+
+// 3. updateTrackGroup dropping the last Hi-C member clears anchors and cancels hic fetch
+cancelled.length = 0;
+ctx.state.trackGroups = { g3: { id: "g3", label: "G3", collapsed: false, sharedScale: false } };
+ctx.state.tracks = [{ id: "h3", kind: "hic", groupId: "g3", track: "hic.t" }];
+ctx.state.hicHoverAnchors = { bp1: 5, bp2: 9 };
+ctx.updateTrackGroup("g3", { selectedItems: [] });
+assert.ok(cancelled.includes("hic"));
+assert.equal(ctx.state.hicHoverAnchors, null);
+
+// 4. pruneTracksReferencingVtracks clearing the last Hi-C track cancels hic fetch & clears anchors
+cancelled.length = 0;
+ctx.state.tracks = [{ id: "h4", kind: "model_hic", modelAlias: "ag" }];
+ctx.state.hicHoverAnchors = { bp1: 3, bp2: 7 };
+ctx.pruneTracksReferencingVtracks([], (t) => t.kind === "model_hic");
+assert.ok(cancelled.includes("hic"));
+assert.equal(ctx.state.hicHoverAnchors, null);
+
+// 5. compactTrackForUrl preserves hic fall on oe, interval custom label, and model stride
+const hicOeFall = ctx.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "fall" });
+const hicOeBwr = ctx.compactTrackForUrl({ kind: "hic", track: "h", norm: "oe", colormap: "bwr" });
+const ivCustom = ctx.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "My Peaks" });
+const ivDefault = ctx.compactTrackForUrl({ kind: "interval", intervalName: "peaks", label: "peaks" });
+const modelStride = ctx.compactTrackForUrl({ kind: "model", modelAlias: "m", head: "h", stride: 256 });
+assert.equal(hicOeFall.colormap, "fall");
+assert.equal(hicOeBwr.colormap, undefined);
+assert.equal(ivCustom.label, "My Peaks");
+assert.equal(ivDefault.label, undefined);
+assert.equal(modelStride.stride, 256);
+
+console.log("GROUP_EXTRA_TESTS_OK");
+"""
+    res = subprocess.run([node, "-e", harness, str(app_js)], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"Extra group tests failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "GROUP_EXTRA_TESTS_OK" in res.stdout

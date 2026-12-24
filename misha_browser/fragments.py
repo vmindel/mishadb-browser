@@ -253,6 +253,8 @@ def discover_fragment_files(
     if d.is_file():
         if not _within_root(d):
             return []
+        if d.name.startswith(".") or not any(d.name.endswith(suf) for suf in _DISCOVER_SUFFIXES):
+            return []
         return [{
             "name": d.name,
             "alias": infer_fragment_alias(d),

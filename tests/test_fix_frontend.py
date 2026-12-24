@@ -496,3 +496,90 @@ def test_untrusted_scale_mode_and_chrom_are_neutralised():
   assert.equal(ctx.resolveChromName(JSON.parse('{"toString":1}')), null);
   assert.equal(ctx.resolveChromName("chr1"), "chr1");
 """)
+
+
+def test_apply_session_preserves_vtrack_params_heights_and_shared_scale():
+    _run_node(r"""
+  const state = makeState({
+    trackMap: { d: { type: "dense" }, s: { type: "sparse" } },
+    track2dMap: { h: {} },
+    pssmMap: { P1: { id: "P1", name: "Motif" } },
+  });
+  state.meta.has_genes = true;
+  state.meta.intervals = ["iv1"];
+  const calls = [];
+  const ctx = load(sessionCtx(state, {
+    apiJson: async (url, opts) => {
+      calls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+      if (url === "/api/vtracks") return { vtracks: [{ name: "vt_q", src: "d", func: "quantile", params: 0.9 }] };
+      return {};
+    },
+  }), SESSION_FNS);
+  await ctx.applySession({
+    vtracks: [{ name: "vt_q", src: "d", func: "quantile", params: 0.9 }],
+    trackGroups: [{ id: "g1", label: "Synced", sharedScale: true }],
+    tracks: [
+      { kind: "interval", intervalName: "iv1" },
+      { kind: "genes" },
+      { kind: "track", track: "d", groupId: "g1" },
+      { kind: "track", track: "s", groupId: "g1", scaleMode: "fixed", yMin: 0, yMax: 5 },
+      { kind: "expr", expr: "d+1", groupId: "g1" },
+      { kind: "pwm", pssmId: "P1", groupId: "g1" },
+      { kind: "model", modelAlias: "m", head: "h", groupId: "g1" },
+      { kind: "pssm_hits", pssmId: "P1" },
+      { kind: "heatmap", tracks: ["d"] },
+      { kind: "fragments", fragAlias: "f" },
+      { kind: "model_2d", modelAlias: "m" },
+      { kind: "hic", track: "h" },
+      { kind: "model_hic", modelAlias: "m", head: "c" },
+    ],
+  });
+  const vtCall = calls.find((c) => c.url === "/api/vtracks");
+  assert.ok(vtCall, "vtrack creation must be posted");
+  assert.equal(vtCall.body.params, 0.9);
+  const heights = state.tracks.map((t) => t.height);
+  assert.deepEqual(heights, [54, 78, 86, 86, 92, 80, 86, 52, 156, 156, 156, 170, 170]);
+  const newGid = Object.keys(state.trackGroups)[0];
+  assert.equal(state.tracks[2].scaleMode, `group:${newGid}`);
+  assert.equal(state.tracks[3].scaleMode, "fixed");
+  assert.equal(state.tracks[4].scaleMode, `group:${newGid}`);
+  assert.equal(state.tracks[5].scaleMode, `group:${newGid}`);
+  assert.equal(state.tracks[6].scaleMode, `group:${newGid}`);
+""")
+
+
+def test_model_2d_feature_dropdown_uses_model_alias():
+    src = APP_JS.read_text(encoding="utf-8")
+    frag_start = src.index('} else if (t.kind === "fragments") {')
+    m2d_start = src.index('} else if (t.kind === "model_2d") {')
+    hic_start = src.index('} else if (t.kind === "hic") {')
+    frag_block = src[frag_start:m2d_start]
+    m2d_block = src[m2d_start:hic_start]
+    assert "t.fragAlias" in frag_block
+    assert "t.modelAlias" in m2d_block
+    assert "t.fragAlias" not in m2d_block
+
+
+def test_copy_clipboard_fallback_reports_failure():
+    _run_node(r"""
+  const statuses = [];
+  let mode = "false";
+  const ctx = load({
+    navigator: { clipboard: { writeText: async () => { throw new Error("denied"); } } },
+    document: {
+      body: { appendChild: () => {}, removeChild: () => {} },
+      createElement: () => ({ value: "", select: () => {} }),
+      execCommand: () => {
+        if (mode === "throw") throw new Error("blocked");
+        return mode === "true";
+      },
+    },
+    setStatus: (m) => statuses.push(m),
+  }, ["copyTextToClipboard"]);
+  await ctx.copyTextToClipboard("abc", "Copied!");
+  mode = "throw";
+  await ctx.copyTextToClipboard("abc", "Copied!");
+  mode = "true";
+  await ctx.copyTextToClipboard("abc", "Copied!");
+  assert.deepEqual(statuses, ["Could not copy to clipboard", "Could not copy to clipboard", "Copied!"]);
+""")

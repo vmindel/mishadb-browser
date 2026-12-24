@@ -48,15 +48,19 @@ class ModelsMixin:
     # ------------------------------------------------------------------
 
     def get_ml_capabilities(self) -> dict[str, Any]:
+        with self._lock:
+            max_model_windows = self.max_model_windows
+            genome_name = self.genome_name
+            chrom_sizes = dict(self.chrom_sizes)
         return get_ml_capabilities(
             pymisha_nn_dir=self.pymisha_nn_dir,
             cuthead_pkg_dir=self.cuthead_pkg_dir,
             allow_runtime_load=self.allow_runtime_model_load,
             models_root=str(self.models_root) if self.models_root is not None else None,
-            max_model_windows=self.max_model_windows,
+            max_model_windows=max_model_windows,
             default_batch_size=self.default_model_batch_size,
-            genome_name=self.genome_name,
-            chrom_sizes=self.chrom_sizes,
+            genome_name=genome_name,
+            chrom_sizes=chrom_sizes,
         )
 
     def set_max_model_windows(self, max_windows: int) -> int:
@@ -189,14 +193,16 @@ class ModelsMixin:
                         cherimoya_files[f.stem] = str(f)
 
         alphagenome_files: dict[str, str] = {}
-        for f in sorted(p.glob("*.safetensors")):
-            if f.is_file() and _within_root(f):
-                alphagenome_files[f.stem] = str(f)
+        for pattern in ("*.safetensors", "*.pth"):
+            for f in sorted(p.glob(pattern)):
+                if f.is_file() and _within_root(f) and f.stem not in alphagenome_files:
+                    alphagenome_files[f.stem] = str(f)
         for sub in sorted(p.iterdir()):
             if sub.is_dir() and not sub.name.startswith(".") and _within_root(sub):
-                for f in sorted(sub.glob("*.safetensors")):
-                    if f.is_file() and _within_root(f) and f.stem not in alphagenome_files:
-                        alphagenome_files[f.stem] = str(f)
+                for pattern in ("*.safetensors", "*.pth"):
+                    for f in sorted(sub.glob(pattern)):
+                        if f.is_file() and _within_root(f) and f.stem not in alphagenome_files:
+                            alphagenome_files[f.stem] = str(f)
 
         return {
             "path": str(p),
@@ -262,6 +268,10 @@ class ModelsMixin:
         adapter_l = str(adapter or "cuthead").strip().lower()
         eff_rc = (False if adapter_l == "alphagenome" else True) if rc_average is None else bool(rc_average)
         loaded_records: list[dict[str, Any]] = []
+        with self._lock:
+            start_db_path = self.db_path
+            start_genome_name = self.genome_name
+            start_chrom_sizes = dict(self.chrom_sizes)
 
         if adapter_l == "cuthead_runs" or (
             adapter_l == "cuthead"
@@ -347,7 +357,7 @@ class ModelsMixin:
         elif adapter_l == "alphagenome":
             req_org = str(organism or "auto").strip().lower()
             eff_org = (
-                infer_organism_from_genome(self.genome_name, self.chrom_sizes)
+                infer_organism_from_genome(start_genome_name, start_chrom_sizes)
                 if req_org in ("", "auto")
                 else req_org
             )
@@ -380,6 +390,9 @@ class ModelsMixin:
 
         out: list[dict[str, Any]] = []
         with self._lock:
+            if self.db_path != start_db_path:
+                loaded_records.clear()
+                raise RuntimeError("Database switched while loading model; loaded model was discarded.")
             for rec in loaded_records:
                 replaced = rec["alias"] in self._models
                 self._clear_alias_vtracks_locked(rec["alias"])
@@ -635,7 +648,9 @@ class ModelsMixin:
             if new_max_win is not None:
                 rec["max_windows"] = new_max_win
 
+            stride_changed = False
             if new_stride is not None:
+                stride_changed = int(new_stride) != int(rec["stride"])
                 if hasattr(runner, "stride"):
                     runner.stride = new_stride
                 rec["stride"] = new_stride
@@ -663,7 +678,7 @@ class ModelsMixin:
                     pass
                 raise
 
-            if rc_changed or runner_changed:
+            if rc_changed or runner_changed or stride_changed:
                 _clear_gvtrack_cache_safe()
             # Settings changed: inference already planned with the old ones must be discarded.
             rec["_runner_uid"] = self._next_runner_uid_locked()
@@ -807,6 +822,7 @@ class ModelsMixin:
                 if eff_anchor is None:
                     eff_anchor = ed["anchor"]
 
+            overwriting = vt_name in self._model_vtracks
             self._bind_model_vtrack_locked(
                 vt_name=vt_name,
                 rec=rec,
@@ -818,6 +834,8 @@ class ModelsMixin:
                 sshift=int(sshift or 0),
                 eshift=int(eshift or 0),
             )
+            if overwriting:
+                _clear_gvtrack_cache_safe()
             spec = {
                 "name": vt_name,
                 "kind": "model",
@@ -887,6 +905,11 @@ class ModelsMixin:
                 rebound: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
                 try:
                     for vt_name, spec, prev_spec in ref_vts:
+                        next_anchor = (
+                            rec["anchor"]
+                            if prev_spec.get("anchor") == prev_rec["anchor"]
+                            else prev_spec.get("anchor")
+                        )
                         self._bind_model_vtrack_locked(
                             vt_name=vt_name,
                             rec=self._models[spec["model_alias"]],
@@ -894,11 +917,11 @@ class ModelsMixin:
                             func=spec["func"],
                             stride=spec.get("stride"),
                             edit_id=eid,
-                            anchor=rec["anchor"],
+                            anchor=next_anchor,
                             sshift=int(spec.get("sshift", 0)),
                             eshift=int(spec.get("eshift", 0)),
                         )
-                        spec["anchor"] = rec["anchor"]
+                        spec["anchor"] = next_anchor
                         rebound.append((vt_name, spec, prev_spec))
                 except Exception:
                     self._seq_edits[eid] = prev_rec
@@ -921,6 +944,7 @@ class ModelsMixin:
                     raise
                 self._evict_vplot_2d_cache_edit_locked(eid)
                 self._evict_hic_cache_edit_locked(eid)
+                _clear_gvtrack_cache_safe()
             return serialize_sequence_edit(rec)
 
     def delete_seq_edit(self, edit_id: str) -> bool:
@@ -934,6 +958,7 @@ class ModelsMixin:
                     pass
                 del self._model_vtracks[vt_name]
             del self._seq_edits[edit_id]
-            self._clear_vplot_2d_cache_locked(None)
-            self._clear_hic_cache_locked(None)
+            self._evict_vplot_2d_cache_edit_locked(edit_id)
+            self._evict_hic_cache_edit_locked(edit_id)
+            _clear_gvtrack_cache_safe()
             return True

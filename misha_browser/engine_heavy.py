@@ -31,6 +31,28 @@ def _screen_payload(expr: str, chrom: str | None, iterator: int, res: dict[str, 
     }
 
 
+def _terminate_pool_procs(procs: list[Any]) -> None:
+    """Terminate live worker processes quickly, escalating to SIGKILL if needed."""
+    alive: list[Any] = []
+    for proc in procs:
+        if proc is None:
+            continue
+        try:
+            if proc.is_alive():
+                proc.terminate()
+                alive.append(proc)
+        except Exception:
+            log.warning("Could not terminate heavy-query worker", exc_info=True)
+    for proc in alive:
+        try:
+            proc.join(timeout=0.2)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2)
+        except Exception:
+            log.warning("Could not kill heavy-query worker", exc_info=True)
+
+
 class HeavyQueryMixin:
     """Worker process management and genome-wide queries. Mixed into MishaEngine."""
 
@@ -50,13 +72,28 @@ class HeavyQueryMixin:
         with self._lock:
             return self._worker_ctx_locked()
 
+    def _get_pool_locked(self) -> ProcessPoolExecutor:
+        """Caller holds self._pool_lock."""
+        if self._closing:
+            raise RuntimeError("Engine is shutting down")
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+        return self._pool
+
     def _get_pool(self) -> ProcessPoolExecutor:
         with self._pool_lock:
+            return self._get_pool_locked()
+
+    def _get_pool_for_gate(self, gate: threading.Lock, catalog_version: int) -> ProcessPoolExecutor | None:
+        """Atomically verify gate and catalog_version while fetching/creating the pool."""
+        with self._lock, self._pool_lock:
             if self._closing:
                 raise RuntimeError("Engine is shutting down")
-            if self._pool is None:
-                self._pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-            return self._pool
+            if catalog_version != self._catalog_version:
+                raise StaleRequestError("Heavy query superseded by DB/dataset reload")
+            if gate is not self._heavy_gate:
+                return None
+            return self._get_pool_locked()
 
     def warm_worker(self) -> None:
         """Start the worker process and connect it to the DB in the background."""
@@ -66,7 +103,7 @@ class HeavyQueryMixin:
                 datasets = list(self.datasets)
                 catalog_version = self._catalog_version
                 with self._pool_lock:
-                    if self._closing:
+                    if self._closing or self._heavy_gate.locked():
                         return
                     if self._pool is None:
                         self._pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
@@ -89,27 +126,47 @@ class HeavyQueryMixin:
         failures = 0  # a crashed worker gets replaced once
         unavailable: Exception | None = None
         while failures < 2:
-            with self._lock:
+            with self._lock, self._pool_lock:
+                if self._closing:
+                    raise RuntimeError("Engine is shutting down")
                 if ctx["catalog_version"] != self._catalog_version:
                     raise StaleRequestError("Heavy query superseded by DB/dataset reload")
-            gate = self._heavy_gate
+                gate = self._heavy_gate
             if not gate.acquire(timeout=-1 if timeout is None else timeout):
                 raise HeavyQueryTimeout(
                     f"The heavy-query worker was still busy after {timeout:g} s; try again later."
                 )
             try:
-                if gate is not self._heavy_gate:
-                    continue  # the pool was replaced while we waited
                 pool: ProcessPoolExecutor | None = None
                 # Starting / submitting to the pool: any failure here means the worker is
                 # unusable (e.g. PermissionError where semaphores are disabled, or
                 # "cannot schedule new futures after shutdown").
                 try:
-                    pool = self._get_pool()
+                    get_pool_overridden = (
+                        "_get_pool" in self.__dict__
+                        or type(self)._get_pool is not HeavyQueryMixin._get_pool
+                    )
+                    if get_pool_overridden:
+                        with self._lock, self._pool_lock:
+                            if self._closing:
+                                raise RuntimeError("Engine is shutting down")
+                            if ctx["catalog_version"] != self._catalog_version:
+                                raise StaleRequestError("Heavy query superseded by DB/dataset reload")
+                            if gate is not self._heavy_gate:
+                                continue
+                        pool = self._get_pool()
+                    else:
+                        pool = self._get_pool_for_gate(gate, ctx["catalog_version"])
+                        if pool is None:
+                            continue  # the pool was replaced while we waited
                     future = pool.submit(fn, ctx, *args)
                     # Taken now because shutdown() drops the pool's process table.
                     procs = list((getattr(pool, "_processes", None) or {}).values())
                 except (OSError, RuntimeError) as exc:
+                    with self._lock:
+                        stale = ctx["catalog_version"] != self._catalog_version
+                    if stale:
+                        raise StaleRequestError("Heavy query superseded by DB/dataset reload") from exc
                     unavailable = exc
                     failures += 1
                     if pool is not None:
@@ -134,8 +191,20 @@ class HeavyQueryMixin:
                             ) from exc
                         res = future.result()  # finished just now, or the job raised TimeoutError
                 except CancelledError as exc:
+                    with self._pool_lock:
+                        closing = self._closing
+                    if closing:
+                        raise RuntimeError("Engine is shutting down") from exc
                     raise StaleRequestError("Heavy query cancelled by DB/dataset reload") from exc
                 except BrokenProcessPool as exc:
+                    with self._lock:
+                        stale = ctx["catalog_version"] != self._catalog_version
+                    if stale:
+                        raise StaleRequestError("Heavy query superseded by DB/dataset reload") from exc
+                    with self._pool_lock:
+                        closing = self._closing
+                    if closing:
+                        raise RuntimeError("Engine is shutting down") from exc
                     broken_crashes += 1
                     failures += 1
                     self._discard_pool(expected=pool)
@@ -187,15 +256,19 @@ class HeavyQueryMixin:
                 return
             pool, self._pool = self._pool, None
             self._heavy_gate = threading.Lock()
+            procs = list((getattr(pool, "_processes", None) or {}).values()) if pool is not None else []
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+            _terminate_pool_procs(procs)
 
     def shutdown(self) -> None:
         with self._pool_lock:
             self._closing = True
             pool, self._pool = self._pool, None
+            procs = list((getattr(pool, "_processes", None) or {}).values()) if pool is not None else []
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+            _terminate_pool_procs(procs)
 
     def _reset_worker_pool_locked(self) -> None:
         """Drop the current worker process so the next job spawns against updated DB/datasets."""

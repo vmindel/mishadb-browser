@@ -349,3 +349,97 @@ def test_region_fasta_is_exactly_the_region():
     # The over-wide region is refused before any request is made.
     assert len(copied) == 3 and len(out["urls"]) == 3
     assert out["status"][-1] == "Select \u2264 50 kb to copy DNA FASTA"
+
+
+def test_parse_region_text_resolves_chrom_aliases():
+    out = _node(r"""
+      const sChr = JSON.stringify({ chr1: 1000, chrX: 1000 });
+      const sBare = JSON.stringify({ "1": 1000 });
+      return {
+        addChr: call(`parseRegionText("1:100-200", "chr1", ${sChr})`),
+        stripChr: call(`parseRegionText("chr1:100-200", "1", ${sBare})`),
+        caseChr: call(`parseRegionText("chrx:10-20", "chr1", ${sChr})`),
+        caseAlias: call(`parseRegionText("x:10-20", "chr1", ${sChr})`),
+        proto: call(`parseRegionText("toString:10-20", "chr1", ${sChr})`),
+      };
+    """)
+    assert out["addChr"] == {"chrom": "chr1", "start": 100, "end": 200}
+    assert out["stripChr"] == {"chrom": "1", "start": 100, "end": 200}
+    assert out["caseChr"] == {"chrom": "chrX", "start": 10, "end": 20}
+    assert out["caseAlias"] == {"chrom": "chrX", "start": 10, "end": 20}
+    assert out["proto"] is None
+
+
+def test_code_for_region_clears_cross_chrom_intervals_and_hic():
+    out = _node(REGION_STATE + r"""
+      state.tracks.push({ id: "h1", kind: "hic", track: "hic.mat", label: "Hi-C", binsize: 10000 });
+      state.data.hic = { h1: { effective_binsize: 50000 } };
+      const cross = buildForRegion(state, { chrom: "chr2", start: 100, end: 500 }, null);
+      const outside = buildForRegion(state, { chrom: "chr1", start: 40000, end: 41000 }, null);
+      const inside = buildForRegion(state, { chrom: "chr1", start: 21000, end: 21500 }, null);
+      return { cross, outside, inside };
+    """)
+    for key in ("cross", "outside"):
+        code = out[key]
+        compile(code, f"<{key}>", "exec")
+        assert '"PLS"' not in code and '"dELS"' not in code
+        assert "iterator=[10000, 10000]" in code
+        assert "50000" not in code
+    compile(out["inside"], "<inside>", "exec")
+    assert '"dELS"' in out["inside"] and '"PLS"' not in out["inside"]
+    assert "iterator=[10000, 10000]" in out["inside"] and "50000" not in out["inside"]
+
+
+def test_fetch_region_signals_skips_collapsed_and_preserves_model_hints():
+    out = _node(r"""
+      let sentBody = null;
+      const state = makeState({
+        trackGroups: { g: { id: "g", collapsed: true } },
+        modelMap: { ch: { bin_size: 1 } },
+        tracks: [
+          { id: "d1", kind: "track", track: "chip.a", label: "A", binsize: "auto" },
+          { id: "d_hid", kind: "track", track: "chip.hid", label: "H", binsize: "auto", groupId: "g" },
+          { id: "m1", kind: "model", modelAlias: "ch", head: "delta", binsize: "auto" },
+          { id: "m_hm", kind: "heatmap", tracks: ["ch_a", "ch_b"], binsize: "auto" },
+        ],
+      });
+      state.data.signals = {
+        m1: { values: [0.1, -0.5, 0.2] },
+        m_hm: { row_names: ["Alpha", "Beta"] },
+      };
+      const ctx = {
+        state,
+        VIEW_CLIENT_ID: "vc",
+        regionQuerySeq: 0,
+        getCanvasWidth: () => 1000,
+        isTrackInCollapsedGroup: (t) => Boolean(t && t.groupId && state.trackGroups[t.groupId]?.collapsed),
+        isModelSignalTrack: (t) => t.id === "m1" || t.id === "m_hm",
+        buildSignalTrackReq: (t) => ({ id: t.id, kind: t.kind }),
+        apiJson: async (_url, opts) => {
+          sentBody = JSON.parse(opts.body);
+          return { tracks: [{ id: "d1", effective_binsize: 10 }] };
+        },
+      };
+      vm.createContext(ctx);
+      vm.runInContext(
+        ["modelTrackRegionBin", "fetchRegionSignals"].map((n) => extractFn(appSrc, n)).join("\n\n"),
+        ctx
+      );
+      return ctx.fetchRegionSignals({ chrom: "chr1", start: 1000, end: 2000 }).then((res) => ({ res, sentBody }));
+    """)
+    assert [t["id"] for t in out["sentBody"]["tracks"]] == ["d1"]
+    assert "d_hid" not in out["res"]
+    assert out["res"]["m_hm"]["row_names"] == ["Alpha", "Beta"]
+    assert any(v < 0 for v in out["res"]["m1"]["values"])
+
+
+def test_region_ui_guards_wiring():
+    app = APP_JS.read_text(encoding="utf-8")
+    assert "function showRegionMenu(anchor = null) {\n    if (!state.region) return;\n    syncRegionUi();" in app
+    assert "if (state.activePopoverTrackId || (el.trackPopover && !el.trackPopover.classList.contains(\"hidden\"))) {" in app
+    pop_close_idx = app.index("closeTrackPopover();\n          return;\n        }\n        // Esc typed into a form field")
+    esc_clear_idx = app.index("setRegion(null);", pop_close_idx)
+    assert pop_close_idx < esc_clear_idx
+    assert 'wrap.addEventListener("dblclick", (e) => {\n      if (state.regionArmed) return;' in app
+    assert 'window.addEventListener("blur", onBlur);' in app
+    assert 'ok = document.execCommand("copy");' in app

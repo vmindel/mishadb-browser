@@ -28,12 +28,20 @@ class DBRuntimeMixin:
     def reload_db(self) -> dict[str, Any]:
         """Refresh the whole catalog after tracks / interval sets changed on disk."""
         with self._lock:
+            snap = self._snapshot_catalog_locked()
             try:
                 pm.gdb_reload()
-                self._load_catalog_locked()
+                try:
+                    self._load_catalog_locked()
+                except Exception:
+                    self._restore_catalog_snapshot_locked(snap)
+                    raise
+                db_pssms = load_db_pssms(Path(self.db_path))
                 self._pssms = {k: v for k, v in self._pssms.items() if v["source"] != "db"}
-                self._pssms.update(load_db_pssms(Path(self.db_path)))
+                self._pssms.update(db_pssms)
             finally:
+                self._clear_vplot_2d_cache_locked(None)
+                self._clear_hic_cache_locked(None)
                 self._invalidate_after_mount_change_locked(prune_vtracks=True)
         # Gene index is invalidated instantaneously by _catalog_version mismatch.
         self._start_gene_index_build()
@@ -167,14 +175,6 @@ class DBRuntimeMixin:
         self.utr3_set = snap["utr3_set"]
         self.cytoband_set = snap["cytoband_set"]
         self.gene_label_col = snap["gene_label_col"]
-
-    def _clear_catalog_caches(self) -> None:
-        with self._cache_lock:
-            self._iv_cache.clear()
-            self._iv_columns_cache.clear()
-            self._gene_chrom_cache.clear()
-            self._cytoband_cache.clear()
-            self._clear_interval_sets()
 
     def _bump_catalog_version_and_clear_caches_locked(self) -> None:
         """Atomically advance _catalog_version and clear catalog caches. Caller holds self._lock."""
@@ -491,6 +491,30 @@ class DBRuntimeMixin:
         meta["unloaded_dataset"] = resolved_str
         return meta
 
+    def _clear_session_state_locked(self, *, clear_frags: bool) -> bool:
+        """Clear session vtracks, models, edits, 2D/Hi-C caches (and optionally frag stores)."""
+        for vt_name in list(self._user_vtracks):
+            try:
+                pm.gvtrack_rm(vt_name)
+            except Exception:
+                pass
+        for vt_name in list(self._model_vtracks):
+            try:
+                pm.gvtrack_rm(vt_name)
+            except Exception:
+                pass
+        had_models = bool(self._models)
+        self._user_vtracks.clear()
+        self._models.clear()
+        self._model_vtracks.clear()
+        self._seq_edits.clear()
+        self._clear_vplot_2d_cache_locked(None)
+        self._clear_hic_cache_locked(None)
+        if clear_frags:
+            with self._frag_lock:
+                self._frag_stores.clear()
+        return had_models
+
     def switch_db(
         self,
         raw_db_path: str | Path,
@@ -527,36 +551,15 @@ class DBRuntimeMixin:
 
                 # Rollback gsetroot(prev.db_path) failed: do not restore its catalog
                 # snapshot while pymisha's active root may still point at new_db.
+                self._clear_session_state_locked(clear_frags=True)
                 self._invalidate_after_mount_change_locked()
                 raise ValueError(
                     f"Failed to switch DB to '{new_db}': {exc}. "
                     f"Rollback to '{prev.db_path}' also failed ({root_err}); database state may be degraded."
                 ) from exc
 
-            # Remove old vtracks in pymisha (safe if gsetroot already cleared them).
-            for vt_name in list(self._user_vtracks):
-                try:
-                    pm.gvtrack_rm(vt_name)
-                except Exception:
-                    pass
-            for vt_name in list(self._model_vtracks):
-                try:
-                    pm.gvtrack_rm(vt_name)
-                except Exception:
-                    pass
-
-            had_models = bool(self._models)
-            self._user_vtracks.clear()
-            self._models.clear()
-            self._model_vtracks.clear()
-            self._seq_edits.clear()
-            self._clear_vplot_2d_cache_locked(None)
-            self._clear_hic_cache_locked(None)
+            had_models = self._clear_session_state_locked(clear_frags=(new_db != prev.db_path))
             self._bump_catalog_version_and_clear_caches_locked()
-
-            if new_db != prev.db_path:
-                with self._frag_lock:
-                    self._frag_stores.clear()
 
             self._pssms = {k: v for k, v in self._pssms.items() if v["source"] != "db"}
             self._pssms.update(load_db_pssms(Path(self.db_path)))

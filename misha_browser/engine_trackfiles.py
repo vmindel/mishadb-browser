@@ -70,6 +70,14 @@ _TRACK_HEADER_SIGNATURES: dict[int, tuple[str, int]] = {
     -9: ("rectangles", 2),
     -10: ("points", 2),
 }
+_MAX_DENSE_BIN_SIZE = 100_000_000
+_NON_TRACK_EXTS = (".txt", ".md", ".yaml", ".yml", ".json", ".tsv", ".csv", ".log")
+_NON_TRACK_NAMES = ("readme", "license", "notes")
+
+
+def _is_non_track_filename(name: str) -> bool:
+    lower = name.lower()
+    return lower in _NON_TRACK_NAMES or lower.endswith(_NON_TRACK_EXTS)
 
 
 def _sniff_track_dir(path: str) -> tuple[str, int, int | None] | None:
@@ -83,11 +91,13 @@ def _sniff_track_dir(path: str) -> tuple[str, int, int | None] | None:
         with open(os.path.join(path, name), "rb") as fh:
             return fh.read(size)
 
-    def from_signature(data: bytes) -> tuple[str, int, int | None] | None:
+    def from_signature(data: bytes, *, max_dense_bin_size: int | None = None) -> tuple[str, int, int | None] | None:
         if len(data) < 4:
             return None
         sig = int.from_bytes(data[:4], "little", signed=True)
         if sig > 0:
+            if max_dense_bin_size is not None and sig > max_dense_bin_size:
+                return None
             return ("dense", 1, sig)
         known = _TRACK_HEADER_SIGNATURES.get(sig)
         return (*known, None) if known else None
@@ -97,11 +107,16 @@ def _sniff_track_dir(path: str) -> tuple[str, int, int | None] | None:
     except FileNotFoundError:
         with os.scandir(path) as entries:
             for entry in entries:
-                if entry.name.startswith(".") or not entry.is_file():
+                if entry.name.startswith(".") or _is_non_track_filename(entry.name) or not entry.is_file():
                     continue
-                data = read(entry.name, 4)
+                try:
+                    data = read(entry.name, 4)
+                except OSError:
+                    continue
                 if len(data) == 4:
-                    return from_signature(data)
+                    found = from_signature(data, max_dense_bin_size=_MAX_DENSE_BIN_SIZE)
+                    if found is not None:
+                        return found
         return None
     if len(idx) < 16:
         return None
@@ -124,8 +139,13 @@ def _read_track_attributes_file(path: str) -> dict[str, str]:
     """Track attributes straight from the track directory (same files pymisha reads)."""
     try:
         with open(os.path.join(path, ".attributes"), "rb") as fh:
-            parts = [p.decode("utf-8", errors="replace") for p in fh.read().split(b"\x00") if p]
-        return dict(zip(parts[::2], parts[1::2]))
+            raw = fh.read()
+        if not raw:
+            return {}
+        if raw.endswith(b"\x00"):
+            raw = raw[:-1]
+        parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00")]
+        return {k: v for k, v in zip(parts[::2], parts[1::2]) if k}
     except FileNotFoundError:
         pass
     try:

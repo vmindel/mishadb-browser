@@ -438,7 +438,7 @@ def estimate_model_windows(
     eff_span = max(1, int(span_bp) + max(0, int(eshift)) + max(0, -int(sshift)))
     st = max(1, int(stride))
     os_bp = max(1, int(out_span))
-    return max(1, math.ceil((eff_span + os_bp) / st))
+    return max(1, math.ceil((eff_span + os_bp - 1) / st))
 
 
 def max_span_for_windows(max_windows: int, out_span: int, stride: int) -> int:
@@ -446,7 +446,7 @@ def max_span_for_windows(max_windows: int, out_span: int, stride: int) -> int:
     st = max(1, int(stride))
     os_bp = max(1, int(out_span))
     mw = max(1, int(max_windows))
-    return max(1, mw * st - os_bp)
+    return max(1, mw * st - os_bp + 1)
 
 
 def inspect_cuthead_heads(runner: Any) -> list[dict[str, Any]]:
@@ -1268,7 +1268,7 @@ def build_sequence_edit(
 
         try:
             start = int(raw["start"])
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Edit #{i + 1} requires an integer 'start' coordinate.") from exc
         if start < 0 or start > chrom_len:
             raise ValueError(f"Edit #{i + 1} start ({start}) is outside {chrom} [0, {chrom_len}].")
@@ -1309,7 +1309,7 @@ def build_sequence_edit(
             else:
                 try:
                     end = int(raw_end)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise ValueError(f"Edit #{i + 1} requires an integer 'end' coordinate.") from exc
 
             if end <= start or end > chrom_len:
@@ -1350,8 +1350,13 @@ def build_sequence_edit(
                     "length_delta": 0,
                 }
             elif op == "shuffle":
-                k = max(1, min(6, int(raw.get("k") if raw.get("k") is not None else 2)))
-                seed = int(raw.get("seed") if raw.get("seed") is not None else 60427)
+                try:
+                    raw_k = raw.get("k")
+                    k = max(1, min(6, int(raw_k) if raw_k is not None else 2))
+                    raw_seed = raw.get("seed")
+                    seed = int(raw_seed) if raw_seed is not None else 60427
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"Edit #{i + 1} shuffle requires integer 'k' and 'seed'.") from exc
                 # Compute deterministic k-mer-preserving shuffle in pure pymisha (no torch required)
                 # and materialize as an exact implant edit so WT vs shuffled bases are visible.
                 alt_seq = str(pm.gseq_shuffle(ref_seq, k=k, seed=seed)).upper()

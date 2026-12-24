@@ -13,73 +13,75 @@ import numpy as np
 import pandas as pd
 import pymisha as pm
 import pytest
-import torch
-import torch.nn as nn
 
 from misha_browser.server import create_app
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "misha_browser" / "static"
 
 
-class _Mini1DHead(nn.Module):
-    def __init__(self, num_tracks: int, resolutions: tuple[int, ...], offset: float = 0.0):
-        super().__init__()
-        self.num_tracks = num_tracks
-        self.resolutions = sorted(resolutions)
-        self.offset = offset
+def _make_mini_ag_with_hic() -> Any:
+    import torch
+    import torch.nn as nn
 
-    def forward(self, emb_dict, organism_index, return_scaled=False, channels_last=True):
-        out = {}
-        for res in self.resolutions:
-            if res not in emb_dict:
-                continue
-            emb = emb_dict[res]
-            B, _, S = emb.shape
-            y = emb[:, 0:1, :].float().expand(B, self.num_tracks, S) + self.offset
-            out[res] = y.transpose(1, 2) if channels_last else y
-        return out
+    class _Mini1DHead(nn.Module):
+        def __init__(self, num_tracks: int, resolutions: tuple[int, ...], offset: float = 0.0):
+            super().__init__()
+            self.num_tracks = num_tracks
+            self.resolutions = sorted(resolutions)
+            self.offset = offset
 
+        def forward(self, emb_dict, organism_index, return_scaled=False, channels_last=True):
+            out = {}
+            for res in self.resolutions:
+                if res not in emb_dict:
+                    continue
+                emb = emb_dict[res]
+                B, _, S = emb.shape
+                y = emb[:, 0:1, :].float().expand(B, self.num_tracks, S) + self.offset
+                out[res] = y.transpose(1, 2) if channels_last else y
+            return out
 
-class _MiniContactHead(nn.Module):
-    def __init__(self, num_tracks: int = 4) -> None:
-        super().__init__()
-        self.num_tracks = num_tracks
+    class _MiniContactHead(nn.Module):
+        def __init__(self, num_tracks: int = 4) -> None:
+            super().__init__()
+            self.num_tracks = num_tracks
 
-    def forward(self, pair_embeddings, organism_index, channels_last=True):
-        B, S1, S2, _ = pair_embeddings.shape
-        base = pair_embeddings[..., 0].float()
-        ch = torch.arange(self.num_tracks, device=pair_embeddings.device, dtype=torch.float32).view(1, 1, 1, -1) * 0.2
-        out = base.unsqueeze(-1).expand(B, S1, S2, self.num_tracks) + ch
-        return out.permute(0, 3, 1, 2).contiguous() if not channels_last else out
+        def forward(self, pair_embeddings, organism_index, channels_last=True):
+            B, S1, S2, _ = pair_embeddings.shape
+            base = pair_embeddings[..., 0].float()
+            ch = torch.arange(self.num_tracks, device=pair_embeddings.device, dtype=torch.float32).view(1, 1, 1, -1) * 0.2
+            out = base.unsqueeze(-1).expand(B, S1, S2, self.num_tracks) + ch
+            return out.permute(0, 3, 1, 2).contiguous() if not channels_last else out
 
+    class _MiniAGWithHic(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.heads = nn.ModuleDict({"dnase": _Mini1DHead(2, (1, 128), 1.0)})
+            self.splice_sites_classification_head = None
+            self.splice_sites_usage_head = None
+            self.contact_maps_head = _MiniContactHead(num_tracks=4)
 
-class _MiniAGWithHic(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.p = nn.Parameter(torch.zeros(1))
-        self.heads = nn.ModuleDict({"dnase": _Mini1DHead(2, (1, 128), 1.0)})
-        self.splice_sites_classification_head = None
-        self.splice_sites_usage_head = None
-        self.contact_maps_head = _MiniContactHead(num_tracks=4)
+        def encode(self, dna_sequence, organism_index, *, resolutions=None, channels_last=True):
+            B, S, _ = dna_sequence.shape
+            need_1bp = resolutions is None or 1 in resolutions
+            a = dna_sequence[:, :, 0]
+            t = dna_sequence[:, :, 3]
+            e1 = torch.stack([a, t], dim=1)
+            e128 = e1.view(B, 2, S // 128, 128).mean(dim=-1)
+            s_pair = S // 2048
+            a_2k = a.view(B, s_pair, 2048).mean(dim=-1)
+            pair_mat = 0.5 * (a_2k.unsqueeze(2) + a_2k.unsqueeze(1)) + 2.0 * (a_2k.unsqueeze(2) * a_2k.unsqueeze(1))
+            epair = pair_mat.unsqueeze(-1).expand(B, s_pair, s_pair, 8).contiguous()
+            out = {
+                "embeddings_128bp": e128.transpose(1, 2) if channels_last else e128,
+                "embeddings_pair": epair,
+            }
+            if need_1bp:
+                out["embeddings_1bp"] = e1.transpose(1, 2) if channels_last else e1
+            return out
 
-    def encode(self, dna_sequence, organism_index, *, resolutions=None, channels_last=True):
-        B, S, _ = dna_sequence.shape
-        need_1bp = resolutions is None or 1 in resolutions
-        a = dna_sequence[:, :, 0]
-        t = dna_sequence[:, :, 3]
-        e1 = torch.stack([a, t], dim=1)
-        e128 = e1.view(B, 2, S // 128, 128).mean(dim=-1)
-        s_pair = S // 2048
-        a_2k = a.view(B, s_pair, 2048).mean(dim=-1)
-        pair_mat = 0.5 * (a_2k.unsqueeze(2) + a_2k.unsqueeze(1)) + 2.0 * (a_2k.unsqueeze(2) * a_2k.unsqueeze(1))
-        epair = pair_mat.unsqueeze(-1).expand(B, s_pair, s_pair, 8).contiguous()
-        out = {
-            "embeddings_128bp": e128.transpose(1, 2) if channels_last else e128,
-            "embeddings_pair": epair,
-        }
-        if need_1bp:
-            out["embeddings_1bp"] = e1.transpose(1, 2) if channels_last else e1
-        return out
+    return _MiniAGWithHic()
 
 
 def _build_2d_db(db_dir: Path) -> Path:
@@ -182,37 +184,19 @@ def _tri_get(tri: list[float | None], n: int, i: int, j: int) -> float | None:
     return tri[idx]
 
 
-def test_misha_2d_and_alphagenome_hic_api(tmp_path: Path) -> None:
-    from pymisha_nn.alphagenome import AlphaGenomeRunner
-
+def test_misha_2d_hic_api(tmp_path: Path) -> None:
     db_dir = _build_2d_db(tmp_path / "db")
-    meta_p = _write_meta(tmp_path / "meta_mouse.tsv")
-    runner = AlphaGenomeRunner(
-        _MiniAGWithHic(),
-        organism="mouse",
-        in_window=8192,
-        out_span=4096,
-        resolution=1,
-        metadata_path=meta_p,
-        device="cpu",
-        amp_dtype=None,
-    )
-    app = create_app(db_path=db_dir, initial_models={"ag_m": runner})
+    app = create_app(db_path=db_dir)
 
     async def run() -> None:
-        # 1. /api/meta exposes native Misha 2D tracks in tracks_2d and AlphaGenome hic_heads
+        # 1. /api/meta exposes native Misha 2D tracks in tracks_2d (and not in 1D tracks)
         st, meta = await _req(app, "GET", "/api/meta")
         assert st == 200
         names_2d = {t["name"] for t in meta["tracks_2d"]}
         assert {"hic.sym", "hic.onesided"}.issubset(names_2d)
         assert all(t["name"] not in names_2d for t in meta["tracks"])
-        m0 = meta["models"][0]
-        assert m0["supports_hic"] is True
-        assert m0["hic_bin_size"] == 2048
-        hic_head_names = [h["name"] for h in m0["hic_heads"]]
-        assert hic_head_names == ["contact_maps:mean", "contact_maps:0", "contact_maps:1"]
 
-        # 2. Query Misha 2D symmetric track (raw avg + O/E normalization)
+        # 2. Query Misha 2D symmetric track (raw avg + O/E normalization) and one-sided points track
         st, res = await _req(
             app,
             "POST",
@@ -245,7 +229,45 @@ def test_misha_2d_and_alphagenome_hic_api(tmp_path: Path) -> None:
         assert _tri_get(pts_t["tri_values"], 5, 0, 2) == pytest.approx(7.0)
         assert _tri_get(pts_t["tri_values"], 5, 0, 3) == pytest.approx(11.0)
 
-        # 3. Query AlphaGenome predicted Hi-C + covering-window cache reuse
+        # Temporary Hi-C vtrack must be cleaned up after the query
+        assert "_mb_hic_tmp" not in (pm.gvtrack_ls() or [])
+        assert "__mb_hic_tmp__" not in (pm.gvtrack_ls() or [])
+
+    try:
+        asyncio.run(run())
+    finally:
+        app.state.engine.shutdown()
+
+
+def test_alphagenome_hic_api(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    AlphaGenomeRunner = pytest.importorskip("pymisha_nn.alphagenome").AlphaGenomeRunner
+
+    db_dir = _build_2d_db(tmp_path / "db")
+    meta_p = _write_meta(tmp_path / "meta_mouse.tsv")
+    runner = AlphaGenomeRunner(
+        _make_mini_ag_with_hic(),
+        organism="mouse",
+        in_window=8192,
+        out_span=4096,
+        resolution=1,
+        metadata_path=meta_p,
+        device="cpu",
+        amp_dtype=None,
+    )
+    app = create_app(db_path=db_dir, initial_models={"ag_m": runner})
+
+    async def run() -> None:
+        # 1. /api/meta exposes AlphaGenome hic_heads
+        st, meta = await _req(app, "GET", "/api/meta")
+        assert st == 200
+        m0 = meta["models"][0]
+        assert m0["supports_hic"] is True
+        assert m0["hic_bin_size"] == 2048
+        hic_head_names = [h["name"] for h in m0["hic_heads"]]
+        assert hic_head_names == ["contact_maps:mean", "contact_maps:0", "contact_maps:1"]
+
+        # 2. Query AlphaGenome predicted Hi-C + covering-window cache reuse
         st, ag1 = await _req(
             app,
             "POST",
@@ -286,7 +308,7 @@ def test_misha_2d_and_alphagenome_hic_api(tmp_path: Path) -> None:
         assert st == 200
         assert ag2["model_stats"]["ag_m"]["n_forward_passes"] == fwd_after
 
-        # 4. In-silico edit + Δ Hi-C (Edited - WT)
+        # 3. In-silico edit + Δ Hi-C (Edited - WT)
         st, ed_res = await _req(
             app,
             "POST",
@@ -326,11 +348,14 @@ def test_misha_2d_and_alphagenome_hic_api(tmp_path: Path) -> None:
         assert _tri_get(dt["tri_values"], 4, 0, 0) > 1.0
         assert _tri_get(dt["tri_values"], 4, 3, 3) == pytest.approx(0.0, abs=1e-4)
 
-        # 5. Cache clear succeeds cleanly
+        # 4. Cache clear succeeds cleanly
         st, clr = await _req(app, "POST", "/api/models/cache/clear", body_json={"reset_stats": True})
         assert st == 200 and clr["cleared"] is True
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        app.state.engine.shutdown()
 
 
 def test_hic_renderer_hit_test_and_ui_persistence() -> None:

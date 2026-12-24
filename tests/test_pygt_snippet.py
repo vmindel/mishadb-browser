@@ -31,7 +31,7 @@ function matchClose(src, open, openCh, closeCh) {
   throw new Error("unclosed " + openCh);
 }
 function extractFn(src, name) {
-  const m = new RegExp(`function\\s+${name}\\s*\\(`).exec(src);
+  const m = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(src);
   if (!m) throw new Error(`Function not found: ${name}`);
   const parenEnd = matchClose(src, src.indexOf("(", m.index), "(", ")");
   const braceStart = src.indexOf("{", parenEnd);
@@ -431,7 +431,10 @@ def test_reference_lines_follow_the_transforms():
     assert 'z_stats = (df["z"].mean(), df["z"].std(ddof=0))' in code
     assert 'df["z"] = browser_transform(df["z"], zscore=True)' in code
     assert code.index("z_stats = ") < code.index('browser_transform(df["z"], zscore=True)')
-    assert 'axes[0].axhline((3 - z_stats[0]) / z_stats[1], color="0.5", linewidth=0.6, linestyle="--")' in code
+    assert (
+        'axes[0].axhline(((3 - z_stats[0]) / z_stats[1] if z_stats[1] > 1e-12 else 0.0), color="0.5", linewidth=0.6, linestyle="--")'
+        in code
+    )
     assert 'axes[1].axhline(df["s"].mean(), color="0.5", linewidth=0.6, linestyle="--")' in code
     assert 'axes[1].axhline(df["s"].quantile(0.5, interpolation="higher"), color="0.5", linewidth=0.6, linestyle="-")' in code
     assert (
@@ -547,3 +550,115 @@ def test_plain_pymisha_snippet_keeps_imports_in_one_block():
     ]
     assert code.count("import ") == 5
     assert 'store_chec = pv.FragmentStore.load("/f/chec.frags.npz", chroms=["chr1"])' in code
+
+
+def test_interval_categorical_cast_and_none_guard():
+    code = _compiles(_snippet(r"""
+      const state = makeState();
+      state.tracks = [
+        { id: "i1", kind: "interval", intervalName: "states", label: "States", color: "#888888", height: 54, colorBy: "state_id" },
+        { id: "i2", kind: "interval", intervalName: "states", label: "States 2", color: "#888888", height: 54, colorBy: "state_id" },
+        { id: "i3", kind: "interval", intervalName: "scores", label: "Scores", color: "#ff8800", height: 54, colorBy: "score" },
+      ];
+      state.data.intervals = {
+        states: { columns: [{ name: "state_id", kind: "cat", values: [1, 2, 3] }],
+                  items: [{ start: 10100, end: 10200, state_id: 1 }, { start: 10300, end: 10400, state_id: 2 }] },
+        scores: { columns: [{ name: "score", kind: "num", lo: 0, hi: 10 }], items: [] },
+      };
+      return state;
+    """))
+    assert code.count('iv_states = pm.gintervals_load("states", chrom=region.chrom)') == 1
+    assert 'if iv_states is None: iv_states = pd.DataFrame(columns=["chrom", "start", "end"])' in code
+    cast_line = 'if "state_id" in iv_states.columns: iv_states = iv_states.assign(**{"state_id": iv_states["state_id"].astype(str)})'
+    assert code.count(cast_line) == 1
+    assert 'if iv_scores is None: iv_scores = pd.DataFrame(columns=["chrom", "start", "end"])' in code
+    assert 'iv_scores["score"].astype(str)' not in code
+
+
+def test_heatmap_empty_vtrack_sparse_and_all_nan_safety():
+    code = _compiles(_snippet(r"""
+      const state = makeState({
+        trackMap: {
+          "sp.track": { type: "sparse" },
+          "dn.track": { type: "dense" },
+        },
+      });
+      state.meta.vtracks = [{ name: "u_vt", src: "dn.track", func: "avg" }];
+      state.meta.model_vtracks = [{ name: "m_vt", model_alias: "m", head: "h", func: "avg", stride: 1 }];
+      state.modelMap = { m: { adapter: "cuthead", path: "/m.pt", stride: 100 } };
+      state.tracks = [
+        { id: "hm_empty", kind: "heatmap", label: "Empty", tracks: [], func: "auto" },
+        { id: "hm_mix", kind: "heatmap", label: "Mix", tracks: ["sp.track", "u_vt", "m_vt"], func: "auto",
+          sshift: -10, scaleMode: "p98" },
+        { id: "hm_mm", kind: "heatmap", label: "MM", tracks: ["dn.track"], func: "auto", scaleMode: "minmax" },
+      ];
+      return state;
+    """))
+    assert "pm.gextract([]" not in code
+    assert 'src="u_vt"' not in code
+    assert 'src="m_vt"' not in code
+    assert 'pm.gvtrack_create("vt_track_0", src="sp.track", func="sum", sshift=-10)' in code
+    assert "if table is None or len(table) == 0 or mat.size == 0:" in code
+    assert "if vmin is None or vmax is None or not np.isfinite(vmin) or not np.isfinite(vmax) or vmax <= vmin:" in code
+    assert "np.isfinite(hm).any()" in code
+    assert "np.isfinite(hm_2).any()" in code
+    assert "Empty: no extracted columns" in code
+
+
+def test_runner_edit_hic_collapsed_and_track_overrides_parity():
+    code = _compiles(_snippet(r"""
+      const state = makeState({ pssmMap: { CTCF } });
+      state.trackGroups = { gcol: { id: "gcol", collapsed: true } };
+      state.modelMap = {
+        ch: { adapter: "cuthead", path: "/m/cut.pt", cond: true, rc_average: true, stride: null, bias_center: 0.42 },
+        cm: { adapter: "cherimoya", path: "/m/cher.pt", track_idx: 1, rc_average: false },
+        ag: { adapter: "alphagenome", path: "/m/ag.safetensors", organism: "mouse", seq_len: 131072, resolution: 1 },
+        hid: { adapter: "cuthead", path: "/m/hid.pt", stride: 200 },
+      };
+      state.meta.seq_edits = [{ id: "e1", name: "shuf", ops: [{ op: "shuffle", chrom: "chr1", start: 10100, end: 10200, k: 2, seed: 7 }] }];
+      state.meta.model_vtracks = [
+        { name: "ch_cuts", model_alias: "ch", head: "cuts", func: "avg", stride: null },
+        { name: "cm_prof", model_alias: "cm", head: "prof", func: "avg", stride: 100 },
+        { name: "hid_h", model_alias: "hid", head: "h", func: "avg", stride: 200 },
+      ];
+      state.tracks = [
+        { id: "mh", kind: "model_hic", modelAlias: "ag", head: "contact_maps:0", label: "AG HiC" },
+        { id: "m1", kind: "model", modelAlias: "ch", head: "cuts", vtrackName: "ch_cuts", label: "ch", func: "max", sshift: -5, eshift: 15, color: "#111111" },
+        { id: "m2", kind: "model", modelAlias: "cm", head: "prof", vtrackName: "cm_prof", label: "cm", color: "#222222" },
+        { id: "mh_col", kind: "model", modelAlias: "hid", head: "h", vtrackName: "hid_h", label: "hidden_m", groupId: "gcol" },
+        { id: "h1", kind: "hic", track: "a.contacts", label: "H1", binsize: 10000 },
+        { id: "h2", kind: "hic", track: "b.contacts", label: "H2", binsize: 10000 },
+        { id: "hc", kind: "hic", track: "c.contacts", label: "HC", binsize: 10000, groupId: "gcol" },
+        { id: "p1", kind: "pwm", pssmId: "CTCF", label: "PWM shift", func: "pwm.count", strandMode: "both",
+          prior: 0.01, relThresh: 0.85, sshift: -10, eshift: 20, nanAsZero: true, color: "#aa00aa" },
+      ];
+      return state;
+    """))
+    assert 'runner_ch = pmnn.CutHeadV4Runner("/m/cut.pt", cond=True, rc_average=True, bias_center=0.42, track_names=["cuts"])' in code
+    assert 'runner_cm = pmnn.CherimoyaRunner("/m/cher.pt", track_idx=1, rc_average=False, track_names=["prof"])' in code
+    assert 'runner_ag = pmnn.AlphaGenomeRunner(' in code
+    assert 'pm.gvtrack_create("ch_cuts", runner_ch, head="cuts", func="avg")' in code
+    assert 'pm.gvtrack_create("vt_ch_0", runner_ch, head="cuts", func="max", sshift=-5, eshift=15)' in code
+    assert 'pm.gseq_shuffle(pm.gseq_extract(pm.gintervals("chr1", 10100, 10200))[0].upper(), k=2, seed=7)' in code
+    assert 'runner_hid' not in code and 'hid_h' not in code
+    assert 'hic_contacts = pm.gextract("a.contacts"' in code
+    assert 'hic_contacts_2 = pm.gextract("b.contacts"' in code
+    assert 'c.contacts' not in code
+    assert 'sshift=-10, eshift=20)' in code
+    assert 'np.nan_to_num(((pwm_ctcf_fwd) + (pwm_ctcf_rev)), nan=0.0, posinf=np.inf, neginf=-np.inf)' in code
+
+
+def test_pygt_used_vars_seeded_from_pymisha_snippet():
+    code = _compiles(_snippet(r"""
+      const state = makeState({ pssmMap: { CTCF } });
+      state.tracks = [
+        { id: "h1", kind: "hic", track: "a.ctcf", label: "H1", binsize: 10000 },
+        { id: "iv1", kind: "interval", intervalName: "foo", label: "foo", color: "#888888" },
+      ];
+      state.modelMap = {};
+      return state;
+    """))
+    assert 'hic_ctcf = pm.gextract("a.ctcf"' in code
+    app = APP_JS.read_text(encoding="utf-8")
+    assert "const m = /^([A-Za-z_][A-Za-z0-9_]*)\\s*=/.exec(line);" in app
+    assert "if (m) usedVars.add(m[1]);" in app

@@ -204,8 +204,8 @@ No external database is needed: the tests build small synthetic databases in tem
 Parts of the suite need packages that the `dev` extra does not install:
 
 - **Node.js** on `PATH` for the JavaScript checks of the frontend (skipped without it).
-- **`torch`** for `tests/test_alphagenome_browser.py` and `tests/test_hic_tracks.py` (not collected without it) and a few other model tests (skipped).
-- **`pymisha_nn`** for the two end-to-end AlphaGenome tests, and **`pyvplot`** for the fragment-store tests (skipped without them).
+- **`torch`** for `tests/test_alphagenome_browser.py` (not collected without it) and the AlphaGenome / PyTorch model tests (skipped; native Misha 2D Hi-C tests in `tests/test_hic_tracks.py` run without `torch`).
+- **`pymisha_nn`** for the end-to-end AlphaGenome tests, and **`pyvplot`** for the fragment-store tests (skipped without them).
 
 GitHub Actions (`.github/workflows/tests.yml`) runs the suite with Node.js and CPU-only `torch`.
 
@@ -222,31 +222,56 @@ See [docs/guide.md](docs/guide.md) for:
 
 ```text
 misha_browser/
-├── cli.py           # CLI launcher (`misha-browser`)
-├── engine.py        # Thread-safe pymisha query engine, caching, gextract & heatmap batching
-├── models.py        # ML model checkpoint adapters (pymisha_nn / CutHeadV4 / Cherimoya / AlphaGenome) & in-silico edits
-├── fragments.py     # Optional pyvplot.FragmentStore (.frags.npz) 2D cut-end / V-plot query engine
-├── worker.py        # Separate process for slow genome-wide jobs (gscreen, gquantiles)
-├── pssm.py          # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
-├── yaml_interop.py  # Import/export for tanaylab/misha.browser YAML configs
-├── server.py        # FastAPI application, GZip middleware & REST API
+├── cli.py                 # CLI launcher (`misha-browser`)
+├── engine.py              # MishaEngine assembly, catalog, user vtracks & stale-viewport tracking
+├── engine_common.py       # Shared exceptions, cache keys, logger & numeric helpers
+├── engine_trackfiles.py   # Chromosome-name ordering & on-disk track header/attribute readers
+├── engine_db.py           # DB reload, dataset mount/unmount, live DB switch & rollback
+├── engine_heavy.py        # Heavy-query worker lifecycle, gquantiles & gscreen
+├── engine_inference.py    # Inference lock ordering (_infer_lock -> _lock), staleness & window caps
+├── engine_models.py       # ML model registry, model virtual tracks & in-silico sequence edits
+├── engine_signals.py      # Batched 1D signal, expression, PWM & multi-track heatmap queries
+├── engine_intervals.py    # Cytobands, interval sets, composite gene models & locus search
+├── engine_intervalsets.py # Off-lock, byte-budgeted LRU store for single-file interval sets
+├── engine_motifs.py       # Reference sequence extraction, PSSMs & oriented motif hits
+├── engine_fragments.py    # 2D fragment store loading & query orchestration
+├── engine_vplot.py        # Tiled & cached model-predicted 2D V-plot queries
+├── engine_hic.py          # Native Misha 2D & AlphaGenome predicted Hi-C contact maps
+├── models.py              # ML checkpoint adapters (CutHeadV4 / Cherimoya / AlphaGenome) & edit builders
+├── fragments.py           # Optional pyvplot.FragmentStore (.frags.npz) 2D cut-end / V-plot query engine
+├── worker.py              # Separate process for slow genome-wide jobs (gscreen, gquantiles)
+├── pssm.py                # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
+├── yaml_interop.py        # Import/export for tanaylab/misha.browser YAML configs
+├── server.py              # FastAPI application, token auth, CSRF, GZip & REST API
 └── static/
-    ├── index.html   # Browser layout & modals
-    ├── styles.css   # Dark & light themes
-    ├── renderer.js  # High-DPI HTML5 Canvas renderers (ideogram, DNA, signals, heatmaps, genes, motifs, logos)
-    └── app.js       # State, pan/zoom, shareable URLs, lazy sidebar, sessions, peak navigator, export/copy
+    ├── index.html         # Browser layout & modals
+    ├── styles.css         # Dark & light themes
+    ├── renderer.js        # High-DPI HTML5 Canvas renderers (ideogram, DNA, signals, heatmaps, Hi-C, genes, motifs, logos)
+    └── app.js             # State, pan/zoom, region selector, track groups, shareable URLs, sessions, export/copy
 tests/
-├── test_pssm.py              # Motif parser/calibration unit tests (no DB required)
-├── test_feedback_features.py # Synthetic-DB tests (chroms, knownGene, gzip, heatmaps, YAML interop)
-├── test_db_runtime.py        # Runtime dataset mounting, live root DB switching & security policy tests
-├── test_ml_models.py         # End-to-end ML model vtrack, caching, window cap & in-silico edit tests
-├── test_multi_motif_edits.py # Multi-motif / multi-site in-silico edit set & 2D delta tests
-├── test_fragments.py         # End-to-end pyvplot 2D FragmentStore scatter, density & policy tests
-├── test_wexac_defaults.py    # Unit tests for VOVA_MODULES default search paths & resolution
-├── test_audit_regressions.py # Regression tests for security, concurrency, query & rendering fixes
-├── test_alphagenome_browser.py # AlphaGenome adapter, CLI flags & edit lifecycle tests
-├── test_hic_tracks.py        # Native & predicted 2D Hi-C query and renderer tests
-├── test_track_groups_and_ruler.py # Track group and kb/Mb ruler frontend tests
-├── conftest.py               # pymisha state isolation, synthetic DB, optional-dependency skips
-└── test_api.py               # End-to-end API tests (synthetic DB by default)
+├── conftest.py                     # pymisha state isolation, synthetic DB, optional-dependency skips
+├── test_api.py                     # End-to-end API tests (synthetic DB by default)
+├── test_pssm.py                    # Motif parser/calibration unit tests (no DB required)
+├── test_feedback_features.py       # Synthetic-DB tests (chroms, knownGene, gzip, heatmaps, YAML, interval colour-by)
+├── test_db_runtime.py              # Runtime dataset mounting, live root DB switching & security policy tests
+├── test_ml_models.py               # End-to-end ML model vtrack, caching, window cap & in-silico edit tests
+├── test_multi_motif_edits.py       # Multi-motif / multi-site in-silico edit set & 2D delta tests
+├── test_fragments.py               # End-to-end pyvplot 2D FragmentStore scatter, density & policy tests
+├── test_wexac_defaults.py          # Unit tests for VOVA_MODULES default search paths & resolution
+├── test_alphagenome_browser.py     # AlphaGenome adapter, CLI flags & edit lifecycle tests
+├── test_hic_tracks.py              # Native Misha 2D & predicted AlphaGenome Hi-C query and renderer tests
+├── test_track_groups_and_ruler.py  # Track group and compact kb/Mb ruler frontend tests
+├── test_pygt_snippet.py            # Copy pygenomic_tracks / pymisha code-generation tests
+├── test_region_selector.py         # Region selector coordinates, FASTA, codegen & UI tests
+├── test_audit_regressions.py       # Regression tests for security, concurrency, query & rendering fixes
+├── test_fix_auth_security.py       # Token authentication, CSRF, host & CLI security tests
+├── test_fix_engine_concurrency.py  # Engine lock ordering, inference concurrency & worker timeout tests
+├── test_fix_engine_correctness.py  # Chrom ordering, track headers, motif hits & V-plot alignment tests
+├── test_fix_interval_loading.py    # Off-lock single-file interval-set LRU & error-path tests
+├── test_fix_yaml_interop.py        # YAML hardening, untrusted input & R colour-mapping tests
+├── test_fix_frontend.py            # Unified fetch scheduler, session restore & resize-refetch tests
+├── test_fix_followups.py           # Follow-up regression checks across backend & renderer
+├── test_fix_engine_review2.py      # Engine track-attributes, inference, worker, interval & reload fixes
+├── test_fix_models_hic_review2.py  # Hi-C clipping/folding, V-plot caps, cache eviction & edit validation tests
+└── test_fix_server_yaml_review2.py # CSRF scheme, YAML alias guard/round-trip, CLI & API validation tests
 ```

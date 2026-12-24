@@ -43,9 +43,16 @@ class InferenceGuardMixin:
         seen: set[str] = set()
         for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_.]*", expr):
             tok = m.group(0)
-            if tok in self._model_vtracks and tok not in seen:
-                seen.add(tok)
-                found.append(tok)
+            while tok:
+                if tok in self._model_vtracks:
+                    if tok not in seen:
+                        seen.add(tok)
+                        found.append(tok)
+                    break
+                dot = tok.rfind(".")
+                if dot <= 0:
+                    break
+                tok = tok[:dot]
         return found
 
     # ------------------------------------------------------------------

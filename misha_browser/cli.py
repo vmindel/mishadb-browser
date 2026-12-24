@@ -14,6 +14,7 @@ import webbrowser
 from pathlib import Path
 
 import uvicorn
+import yaml
 
 from .engine import DEFAULT_HEAVY_QUERY_TIMEOUT
 from .models import (
@@ -38,6 +39,30 @@ def _unwrap_ipv6(host: str) -> str:
     if raw.startswith("[") and raw.endswith("]"):
         return raw[1:-1]
     return raw
+
+
+def _is_wildcard_host(host: str) -> bool:
+    bare = _unwrap_ipv6(host).lower()
+    if bare in WILDCARD_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(bare).is_unspecified
+    except ValueError:
+        return False
+
+
+def _validate_ag_window(raw: str) -> int:
+    try:
+        win = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --ag-window '{raw}': must be an integer >= 2048 and a multiple of 2048."
+        ) from exc
+    if win < 2048 or win % 2048 != 0:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --ag-window {win}: must be >= 2048 and a multiple of 2048."
+        )
+    return win
 
 
 def _validate_port(raw: str) -> int:
@@ -131,7 +156,7 @@ def _validate_allowed_host(pattern: str) -> str:
                 f"Invalid --allowed-host '{pattern}': do not include ':port' (TrustedHostMiddleware matches host only)."
             ) from exc
         return p
-    if "*" in p[1:] or (p.startswith("*") and p != "*" and not p.startswith("*.")):
+    if "*" in p[1:] or (p.startswith("*") and p != "*" and (not p.startswith("*.") or not p[2:].strip("."))):
         raise ValueError(
             f"Invalid --allowed-host '{pattern}': wildcard must be '*' or a leading '*.example.com' prefix."
         )
@@ -288,7 +313,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ml_grp.add_argument(
         "--ag-window",
-        type=int,
+        type=_validate_ag_window,
         default=131_072,
         help="Input context window in bp for --alphagenome (multiple of 2048; default: 131072)",
     )
@@ -429,7 +454,11 @@ def main(argv: list[str] | None = None) -> None:
 
     raw_db = args.db
     if raw_db is None and config_path is not None:
-        raw_db = resolve_yaml_misha_root(config_path, profile=args.profile)
+        try:
+            raw_db = resolve_yaml_misha_root(config_path, profile=args.profile)
+        except (ValueError, yaml.YAMLError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
     if raw_db is None:
         raw_db = "db"
 
@@ -441,15 +470,26 @@ def main(argv: list[str] | None = None) -> None:
     validated_extra_hosts: list[str] = []
     for raw_allowed in args.allowed_host:
         try:
-            validated_extra_hosts.append(_validate_allowed_host(raw_allowed))
+            validated = _validate_allowed_host(raw_allowed)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
+        if validated.startswith("[") and validated.endswith("]"):
+            bare = validated[1:-1]
+            for h in (bare, validated):
+                if h not in validated_extra_hosts:
+                    validated_extra_hosts.append(h)
+        elif ":" in validated:
+            for h in (validated, f"[{validated}]"):
+                if h not in validated_extra_hosts:
+                    validated_extra_hosts.append(h)
+        elif validated not in validated_extra_hosts:
+            validated_extra_hosts.append(validated)
 
     raw_host = args.host.strip()
     bare_host = _unwrap_ipv6(raw_host)
     is_loopback = bare_host.lower() in LOOPBACK_HOSTS
-    is_wildcard = bare_host.lower() in WILDCARD_HOSTS
+    is_wildcard = _is_wildcard_host(bare_host)
 
     auth_token = _resolve_auth_token(args, is_loopback=is_loopback)
 
@@ -476,8 +516,9 @@ def main(argv: list[str] | None = None) -> None:
                     file=sys.stderr,
                 )
         else:
-            allowed_hosts.append(bare_host)
-            if ":" in bare_host:
+            if bare_host not in allowed_hosts:
+                allowed_hosts.append(bare_host)
+            if ":" in bare_host and f"[{bare_host}]" not in allowed_hosts:
                 allowed_hosts.append(f"[{bare_host}]")
 
     allow_runtime_model_load = (
@@ -524,9 +565,24 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     initial_model_specs: list[dict] = []
+    seen_model_aliases: set[str] = set()
+
+    def _record_model_alias(alias: str | None, flag: str) -> None:
+        if alias is None:
+            return
+        if alias in seen_model_aliases:
+            print(
+                f"Error: duplicate model alias '{alias}' (from {flag}). "
+                "Provide a unique ALIAS=PATH for each model.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        seen_model_aliases.add(alias)
+
     rc_avg = not bool(args.no_rc_average)
     for raw_spec in args.cuthead:
         alias, path_str = parse_cli_alias_path(raw_spec)
+        _record_model_alias(alias, "--cuthead")
         initial_model_specs.append(
             {"adapter": "cuthead", "path": path_str, "alias": alias, "rc_average": rc_avg}
         )
@@ -536,6 +592,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     for raw_spec in args.cherimoya:
         alias, path_str = parse_cli_alias_path(raw_spec)
+        _record_model_alias(alias, "--cherimoya")
         initial_model_specs.append(
             {
                 "adapter": "cherimoya",
@@ -547,6 +604,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     for raw_spec in args.alphagenome:
         alias, path_str = parse_cli_alias_path(raw_spec)
+        _record_model_alias(alias, "--alphagenome")
         initial_model_specs.append(
             {
                 "adapter": "alphagenome",
@@ -571,13 +629,14 @@ def main(argv: list[str] | None = None) -> None:
                 f"Failed to load --model-loader '{loader_spec}': {type(exc).__name__}: {exc}"
             )
         resolved_alias = alias or f"model_{idx}"
-        if resolved_alias in initial_models:
+        if resolved_alias in initial_models or resolved_alias in seen_model_aliases:
             print(
                 f"Error: duplicate --model-loader alias '{resolved_alias}'. "
                 "Provide a unique ALIAS=FILE_OR_MOD:FN for each loader.",
                 file=sys.stderr,
             )
             sys.exit(1)
+        seen_model_aliases.add(resolved_alias)
         initial_models[resolved_alias] = obj
 
     initial_frag_stores: list[tuple[str | None, str]] = []

@@ -53,8 +53,12 @@ class HicMixin:
         return int(math.ceil(raw / 1_000_000.0) * 1_000_000)
 
     @staticmethod
-    def _compute_hic_oe(mat: np.ndarray) -> np.ndarray:
-        """Distance-normalize an upper-triangular (N, N) contact matrix (log2 O/E or centered)."""
+    def _compute_hic_oe(mat: np.ndarray, *, treat_missing_as_zero: bool = False) -> np.ndarray:
+        """Distance-normalize an upper-triangular (N, N) contact matrix (log2 O/E or centered).
+
+        When ``treat_missing_as_zero`` is True (used for sparse non-negative ``points`` tracks),
+        missing entries contribute 0 to the diagonal expected mean while remaining NaN in output.
+        """
         n = int(mat.shape[0])
         out = np.full((n, n), np.nan, dtype=np.float64)
         finite_all = mat[np.isfinite(mat)]
@@ -67,7 +71,11 @@ class HicMixin:
             if not np.any(fin):
                 continue
             vals = diag[fin]
-            mean_d = float(np.mean(vals))
+            mean_d = (
+                float(np.sum(vals)) / float(n - d)
+                if (treat_missing_as_zero and not has_neg)
+                else float(np.mean(vals))
+            )
             idx_i = np.arange(n - d)
             idx_j = idx_i + d
             if has_neg:
@@ -233,7 +241,10 @@ class HicMixin:
         span = max(1, end - start)
         if span > W:
             return None
+        chrom_len = int(self.chrom_sizes[chrom])
         margin = min(int(rec.get("hic_bin_size") or 2048) * 2, max(0, (W - span) // 4))
+        req_s = max(0, start - margin)
+        req_e = min(chrom_len, end + margin)
         for k in reversed(list(self._hic_cache.keys())):
             if (
                 k.alias == alias
@@ -246,7 +257,7 @@ class HicMixin:
             ):
                 ws = int(k.win_start)
                 we = ws + W
-                if ws <= start - margin and we >= end + margin:
+                if ws <= req_s and we >= req_e:
                     return ws
         return None
 
@@ -335,23 +346,36 @@ class HicMixin:
                                 band = None
 
                         scope_2d = pm.gintervals_2d(chrom, grid_start, grid_end, chrom, grid_start, grid_end)
-                        if eff_func == "avg":
-                            expr = track_name
-                        else:
-                            vt_nm = "__mb_hic_tmp__"
-                            pm.gvtrack_create(vt_nm, src=track_name, func=eff_func)
-                            expr = vt_nm
+                        vt_nm: str | None = None
+                        try:
+                            if eff_func == "avg":
+                                expr = track_name
+                            else:
+                                vt_nm = "_mb_hic_tmp"
+                                pm.gvtrack_create(vt_nm, src=track_name, func=eff_func)
+                                expr = vt_nm
 
-                        df = pm.gextract(
-                            expr,
-                            intervals=scope_2d,
-                            iterator=[eff_bin, eff_bin],
-                            band=band,
-                            colnames=["val"],
-                        )
+                            df = pm.gextract(
+                                expr,
+                                intervals=scope_2d,
+                                iterator=[eff_bin, eff_bin],
+                                band=band,
+                                colnames=["val"],
+                            )
+                        finally:
+                            if vt_nm is not None:
+                                try:
+                                    pm.gvtrack_rm(vt_nm)
+                                except Exception:
+                                    pass
 
-                        acc = np.zeros((n_bins, n_bins), dtype=np.float64)
                         cnt = np.zeros((n_bins, n_bins), dtype=np.int32)
+                        if eff_func == "max":
+                            acc = np.full((n_bins, n_bins), -np.inf, dtype=np.float64)
+                        elif eff_func == "min":
+                            acc = np.full((n_bins, n_bins), np.inf, dtype=np.float64)
+                        else:
+                            acc = np.zeros((n_bins, n_bins), dtype=np.float64)
                         if df is not None and len(df) > 0:
                             s1 = df["start1"].to_numpy(dtype=np.int64, copy=False)
                             s2 = df["start2"].to_numpy(dtype=np.int64, copy=False)
@@ -364,12 +388,27 @@ class HicMixin:
                                 if np.any(inb):
                                     u = np.minimum(bi[inb], bj[inb])
                                     w_idx = np.maximum(bi[inb], bj[inb])
-                                    np.add.at(acc, (u, w_idx), vals[fin][inb])
+                                    v_inb = vals[fin][inb]
+                                    if eff_func == "max":
+                                        np.fmax.at(acc, (u, w_idx), v_inb)
+                                    elif eff_func == "min":
+                                        np.fmin.at(acc, (u, w_idx), v_inb)
+                                    else:
+                                        np.add.at(acc, (u, w_idx), v_inb)
                                     np.add.at(cnt, (u, w_idx), 1)
 
-                        mat = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan)
+                        if eff_func in ("max", "min"):
+                            mat = np.where(cnt > 0, acc, np.nan)
+                        else:
+                            mat = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan)
                         if norm_mode == "oe":
-                            mat = self._compute_hic_oe(mat)
+                            mat = self._compute_hic_oe(
+                                mat,
+                                treat_missing_as_zero=(
+                                    track_type_2d == "points"
+                                    or eff_func in ("sum", "weighted.sum", "area")
+                                ),
+                            )
 
                         tri_list, stats = self._pack_hic_upper_triangle(mat)
                         out_tracks.append(
@@ -389,7 +428,7 @@ class HicMixin:
                                 "n_bins": int(n_bins),
                                 "bin_size": int(eff_bin),
                                 "grid_start": int(grid_start),
-                                "grid_end": int(grid_start + n_bins * eff_bin),
+                                "grid_end": int(max(grid_start, min(chrom_len, grid_start + n_bins * eff_bin))),
                                 "tri_values": tri_list,
                                 **stats,
                             }
@@ -427,13 +466,30 @@ class HicMixin:
                         win_start = self._find_covering_hic_win_start_locked(
                             rec, chrom, start, end, head, edit_id
                         )
+                        if win_start is None and diff_mode:
+                            win_start = self._find_covering_hic_win_start_locked(
+                                rec, chrom, start, end, head, None
+                            )
                         if win_start is None:
                             mid = (start + end) // 2
                             if chrom_len >= W:
                                 raw_ws = max(0, min(chrom_len - W, mid - (W // 2)))
-                                win_start = (raw_ws // pair_bin) * pair_bin
+                                aligned_ws = (raw_ws // pair_bin) * pair_bin
+                                tail_aligned_end = ((chrom_len - W) // pair_bin) * pair_bin + W
+                                if end - start <= W and aligned_ws + W < end:
+                                    ceil_ws = min(chrom_len - W, ((raw_ws + pair_bin - 1) // pair_bin) * pair_bin)
+                                    if ceil_ws <= start and ceil_ws + W >= end:
+                                        win_start = ceil_ws
+                                    else:
+                                        win_start = raw_ws
+                                elif end > tail_aligned_end:
+                                    win_start = chrom_len - W
+                                else:
+                                    win_start = aligned_ws
                             else:
                                 win_start = ((chrom_len - W) // 2 // pair_bin) * pair_bin
+                                if win_start + W < chrom_len:
+                                    win_start = 0
 
                         edit_warning: str | None = None
                         if edit_id is not None and self._edit_shifts_coordinates_locked(edit_id, chrom):
@@ -448,6 +504,7 @@ class HicMixin:
                         )
                         if diff_mode:
                             self.check_view(view_token)
+                            self._check_inference_current_locked(spec_token, rec, edit_id)
                             mat_wt = self._predict_hic_window_locked(
                                 rec, chrom, win_start, head, None, view_token
                             )
@@ -459,16 +516,21 @@ class HicMixin:
 
                         s_pair = int(mat_full.shape[0])
                         win_end = win_start + s_pair * pair_bin
-                        vis_s = max(win_start, start - 2 * pair_bin)
-                        vis_e = min(win_end, end + 2 * pair_bin)
-                        b0 = max(0, min(s_pair - 1, (vis_s - win_start) // pair_bin))
-                        b1 = min(s_pair, max(b0 + 1, math.ceil((vis_e - win_start) / float(pair_bin))))
-                        sub = mat_full[b0:b1, b0:b1]
-                        grid_start = win_start + b0 * pair_bin
-                        eff_bin = pair_bin
-                        while sub.shape[0] > MAX_HIC_BINS:
-                            sub = self._pool2x_hic_matrix(sub)
-                            eff_bin *= 2
+                        vis_s = max(0, win_start, start - 2 * pair_bin)
+                        vis_e = min(chrom_len, win_end, end + 2 * pair_bin)
+                        if s_pair == 0 or vis_s >= vis_e:
+                            sub = np.empty((0, 0), dtype=np.float64)
+                            grid_start = int(max(0, min(chrom_len, vis_s)))
+                            eff_bin = pair_bin
+                        else:
+                            b0 = max(0, min(s_pair - 1, (vis_s - win_start) // pair_bin))
+                            b1 = min(s_pair, max(b0 + 1, math.ceil((vis_e - win_start) / float(pair_bin))))
+                            sub = mat_full[b0:b1, b0:b1]
+                            grid_start = win_start + b0 * pair_bin
+                            eff_bin = pair_bin
+                            while sub.shape[0] > MAX_HIC_BINS:
+                                sub = self._pool2x_hic_matrix(sub)
+                                eff_bin *= 2
 
                         tri_list, stats = self._pack_hic_upper_triangle(sub)
                         entry: dict[str, Any] = {
@@ -485,7 +547,7 @@ class HicMixin:
                             "n_bins": int(sub.shape[0]),
                             "bin_size": int(eff_bin),
                             "grid_start": int(grid_start),
-                            "grid_end": int(grid_start + sub.shape[0] * eff_bin),
+                            "grid_end": int(max(grid_start, min(chrom_len, grid_start + sub.shape[0] * eff_bin))),
                             "window_start": int(win_start),
                             "window_end": int(win_end),
                             "window_span": int(W),

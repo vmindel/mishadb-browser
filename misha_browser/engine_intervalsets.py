@@ -33,6 +33,10 @@ _MAX_STALE_READS = 2
 _STALE = object()  # the catalog changed while a set was being read
 
 
+class _Not1DIntervalSetError(ValueError):
+    """Raised when a parsed interval-set file is clearly 2D rather than 1D."""
+
+
 def _read_set_file(path: str) -> Any:
     """pymisha's (private) reader for one interval-set file. Pure parsing: no database state."""
     return pm_intervals._load_serialized_dataframe(path)
@@ -133,7 +137,7 @@ class _IntervalSet:
         else:
             pieces = [self._chroms[chrom]] if chrom in self._chroms else []
         if not pieces:
-            return self._schema
+            return self._schema.copy() if self._schema is not None else None
         if len(pieces) == 1:
             df, pos = pieces[0][0]["df"], pieces[0][1]
         else:
@@ -233,7 +237,7 @@ class IntervalSetStoreMixin:
                 return None
             if describe:
                 self._iv_columns_cache[name] = columns
-            if built.nbytes <= self._iv_sets_max_bytes:
+            if self._iv_sets_max_bytes > 0 and built.nbytes <= self._iv_sets_max_bytes:
                 previous = self._iv_sets.pop(name, None)
                 if previous is not None:
                     self._iv_sets_bytes -= previous.nbytes
@@ -243,7 +247,7 @@ class IntervalSetStoreMixin:
                 while self._iv_sets_bytes > self._iv_sets_max_bytes:
                     _, evicted = self._iv_sets.popitem(last=False)
                     self._iv_sets_bytes -= evicted.nbytes
-            else:
+            elif self._iv_sets_max_bytes > 0:
                 log.info(
                     "Interval set %s takes %d bytes, over the %d byte budget: not kept",
                     name, built.nbytes, self._iv_sets_max_bytes,
@@ -254,6 +258,11 @@ class IntervalSetStoreMixin:
         """What pm.gintervals_load(name) returns, or _STALE if the catalog changed."""
         try:
             return self._read_set_off_lock(path, version)
+        except _Not1DIntervalSetError as exc:
+            with self._lock:
+                if self._catalog_version != version:
+                    return _STALE
+            raise ValueError(f"Interval set '{name}' is not a 1D interval set.") from exc
         except Exception as exc:
             log.warning(
                 "Reading interval set %s outside the engine lock failed (%s: %s); "
@@ -273,10 +282,17 @@ class IntervalSetStoreMixin:
         that result is not what this expects; the caller then uses the public call.
         """
         raw = _read_set_file(path)
-        if not isinstance(raw, pd.DataFrame) or not {"chrom", "start", "end"}.issubset(raw.columns):
+        if not isinstance(raw, pd.DataFrame):
             raise TypeError(f"unexpected reader result: {type(raw).__name__}")
-        if len(raw) == 0 or pd.api.types.is_numeric_dtype(raw["chrom"]):
-            raise TypeError("empty set, or chromosomes stored as numbers")
+        cols = set(raw.columns)
+        if {"chrom1", "start1", "end1"}.issubset(cols) and not {"chrom", "start", "end"}.issubset(cols):
+            raise _Not1DIntervalSetError("interval set is not a 1D interval set")
+        if not {"chrom", "start", "end"}.issubset(cols):
+            raise TypeError(f"unexpected reader result: {type(raw).__name__}")
+        if len(raw) == 0:
+            return raw.copy(deep=False)
+        if pd.api.types.is_numeric_dtype(raw["chrom"]):
+            raise TypeError("chromosomes stored as numbers")
         codes, _ = pd.factorize(raw["chrom"])
         if (codes < 0).any():
             raise ValueError("missing chromosome names")

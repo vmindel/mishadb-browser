@@ -178,7 +178,12 @@ class IntervalsMixin:
                 break
         return pd.concat(frames, ignore_index=True) if frames else None
 
-    def _load_interval_chrom(self, name: str, chrom: str) -> dict[str, Any]:
+    def _load_interval_chrom(
+        self,
+        name: str,
+        chrom: str,
+        view_token: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
         key = (name, chrom)
         with self._cache_lock:
             cached = self._iv_cache.get(key)
@@ -190,11 +195,20 @@ class IntervalsMixin:
             return whole.entry(chrom)
 
         with self._lock:
+            self.check_view(view_token)
+            ver = self._catalog_version
             if not pm.gintervals_exists(name):
                 raise ValueError(f"Interval set not found: {name}")
 
         # A single-file set is parsed once, whole, and off the engine lock.
-        whole = self._get_interval_set(name)
+        try:
+            whole = self._get_interval_set(name)
+        except Exception as exc:
+            with self._lock:
+                if self._catalog_version != ver:
+                    raise StaleRequestError("Interval query superseded by DB/dataset reload") from exc
+            raise
+        self.check_view(view_token)
         if whole is not None:
             entry = whole.entry(chrom)
             if not whole.retained:  # over the memory budget: keep this chromosome only
@@ -202,7 +216,9 @@ class IntervalsMixin:
             return entry
 
         with self._lock:
-            ver = self._catalog_version
+            self.check_view(view_token)
+            if self._catalog_version != ver:
+                raise StaleRequestError("Interval query superseded by DB/dataset reload")
             # Columns are described once per set, so colours don't change between chromosomes.
             with self._cache_lock:
                 columns = self._iv_columns_cache.get(name)
@@ -247,10 +263,17 @@ class IntervalsMixin:
                     self._iv_cache.popitem(last=False)
 
     def query_intervals(
-        self, name: str, chrom: str, start: int, end: int
+        self,
+        name: str,
+        chrom: str,
+        start: int,
+        end: int,
+        view_token: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
+        self.check_view(view_token)
         chrom, start, end = self.clamp_region(chrom, start, end)
-        entry = self._load_interval_chrom(name, chrom)
+        entry = self._load_interval_chrom(name, chrom, view_token=view_token)
+        self.check_view(view_token)
         starts = entry["starts"]
         ends = entry["ends"]
         columns = entry.get("columns", [])
@@ -319,7 +342,9 @@ class IntervalsMixin:
                 val = row[idx]
                 if pd.isna(val):
                     continue
-                if isinstance(val, (np.integer, int)):
+                if isinstance(val, (bool, np.bool_)):
+                    rec[col] = str(bool(val))
+                elif isinstance(val, (np.integer, int)):
                     rec[col] = int(val)
                 elif isinstance(val, (np.floating, float)):
                     fv = float(val)
@@ -362,7 +387,11 @@ class IntervalsMixin:
                     self.gene_label_col = label_col
         return label_col
 
-    def _load_genes_for_chrom(self, chrom: str) -> dict[str, Any]:
+    def _load_genes_for_chrom(
+        self,
+        chrom: str,
+        view_token: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
         with self._cache_lock:
             cached = self._gene_chrom_cache.get(chrom)
             if cached is not None:
@@ -375,18 +404,35 @@ class IntervalsMixin:
             "ends": np.empty(0, dtype=np.int64),
             "prefix_max_end": np.empty(0, dtype=np.int64),
         }
+        attempts = 0
         while True:
             with self._lock:
+                self.check_view(view_token)
                 ver = self._catalog_version
                 exons_set = self.exons_set
+                if attempts > 0 and self.resolve_chrom(chrom) is None:
+                    raise StaleRequestError("Gene query superseded by DB/dataset reload")
+            if not exons_set:
+                return self._cache_genes(chrom, empty, ver)
             try:
-                df = self._load_set_rows(exons_set, chrom) if exons_set else None
-                break
-            except Exception:
+                df = self._load_set_rows(exons_set, chrom)
+            except Exception as exc:
                 with self._lock:
                     if self._catalog_version == ver:
                         raise
-        if not exons_set or df is None or len(df) == 0:
+                attempts += 1
+                if attempts >= 3:
+                    raise StaleRequestError("Gene query superseded by DB/dataset reload") from exc
+                continue
+            with self._lock:
+                self.check_view(view_token)
+                if self._catalog_version != ver:
+                    attempts += 1
+                    if attempts >= 3:
+                        raise StaleRequestError("Gene query superseded by DB/dataset reload")
+                    continue
+                break
+        if df is None or len(df) == 0:
             return self._cache_genes(chrom, empty, ver)
 
         cols = list(df.columns)
@@ -457,9 +503,12 @@ class IntervalsMixin:
         start: int,
         end: int,
         collapse_isoforms: bool = True,
+        view_token: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
+        self.check_view(view_token)
         chrom, start, end = self.clamp_region(chrom, start, end)
-        entry = self._load_genes_for_chrom(chrom)
+        entry = self._load_genes_for_chrom(chrom, view_token=view_token)
+        self.check_view(view_token)
         starts = entry["starts"]
         ends = entry["ends"]
         if len(starts) == 0:

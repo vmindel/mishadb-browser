@@ -2814,63 +2814,75 @@ window.MishaRenderer = (function () {
     ctx.lineTo(w, Math.round(diagY) + 0.5);
     ctx.stroke();
 
-    // 1. Triangular contact heatmap (pixel-exact inverse-mapped ImageData)
+    // 1. Triangular contact heatmap (pixel-exact inverse-mapped ImageData, cached on canvas for hover redraws)
     if (showTri && nBins > 0 && binSize > 0 && Array.isArray(tri) && tri.length > 0) {
       const rw = Math.max(1, Math.min(w, 1600));
       const rh = Math.max(1, Math.min(plotH, 600));
-      const off = document.createElement("canvas");
-      off.width = rw;
-      off.height = rh;
-      const octx = off.getContext("2d");
-      const img = octx.createImageData(rw, rh);
-      const px = img.data;
-      const invBin = 1.0 / binSize;
-      const bpPerPx = span / rw;
-      const isDiff = !!hicData.is_diff;
-      const diffEps = symAbs * 0.015;
+      const triKey = [
+        start, end, rw, rh, inverted ? 1 : 0, maxDist, cmapName, contrast,
+        trackCfg?.transform || "none", scaleMode, trackCfg?.yMin ?? "", trackCfg?.yMax ?? "",
+        theme, isDiverging ? 1 : 0,
+      ].join("|");
+      const cached = canvas._hicTriCache;
+      let off;
+      if (cached && cached.data === hicData && cached.key === triKey && cached.off) {
+        off = cached.off;
+      } else {
+        off = document.createElement("canvas");
+        off.width = rw;
+        off.height = rh;
+        const octx = off.getContext("2d");
+        const img = octx.createImageData(rw, rh);
+        const px = img.data;
+        const invBin = 1.0 / binSize;
+        const bpPerPx = span / rw;
+        const isDiff = !!hicData.is_diff;
+        const diffEps = symAbs * 0.015;
 
-      for (let py = 0; py < rh; py++) {
-        const fracDist = inverted
-          ? (py + 0.5) / rh
-          : (rh - 0.5 - py) / rh;
-        const halfDist = 0.5 * fracDist * maxDist;
-        const rowOff = py * rw * 4;
+        for (let py = 0; py < rh; py++) {
+          const fracDist = inverted
+            ? (py + 0.5) / rh
+            : (rh - 0.5 - py) / rh;
+          const halfDist = 0.5 * fracDist * maxDist;
+          const rowOff = py * rw * 4;
 
-        for (let x = 0; x < rw; x++) {
-          const midBp = start + (x + 0.5) * bpPerPx;
-          const i = Math.floor((midBp - halfDist - gridStart) * invBin);
-          if (i < 0 || i >= nBins) continue;
-          const j = Math.floor((midBp + halfDist - gridStart) * invBin);
-          if (j < i || j >= nBins) continue;
+          for (let x = 0; x < rw; x++) {
+            const midBp = start + (x + 0.5) * bpPerPx;
+            const i = Math.floor((midBp - halfDist - gridStart) * invBin);
+            if (i < 0 || i >= nBins) continue;
+            const j = Math.floor((midBp + halfDist - gridStart) * invBin);
+            if (j < i || j >= nBins) continue;
 
-          const triIdx = i * nBins - ((i * (i - 1)) >> 1) + (j - i);
-          const rawV = tri[triIdx];
-          if (rawV === null || rawV === undefined) continue;
+            const triIdx = i * nBins - ((i * (i - 1)) >> 1) + (j - i);
+            const rawV = tri[triIdx];
+            if (rawV === null || rawV === undefined) continue;
 
-          const offIdx = rowOff + x * 4;
-          if (isDiverging) {
-            const v = Number(rawV);
-            if (!Number.isFinite(v)) continue;
-            if (isDiff && Math.abs(v) <= diffEps) continue;
-            const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
-            const li = Math.round(t * 255) * 3;
-            px[offIdx] = lut[li];
-            px[offIdx + 1] = lut[li + 1];
-            px[offIdx + 2] = lut[li + 2];
-            px[offIdx + 3] = isDiff ? Math.round(45 + 210 * Math.min(1, Math.abs(v) / Math.max(1e-9, symAbs))) : 255;
-          } else {
-            const v = xf(Number(rawV));
-            if (!Number.isFinite(v)) continue;
-            const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
-            const li = Math.round(t * 255) * 3;
-            px[offIdx] = lut[li];
-            px[offIdx + 1] = lut[li + 1];
-            px[offIdx + 2] = lut[li + 2];
-            px[offIdx + 3] = 255;
+            const offIdx = rowOff + x * 4;
+            if (isDiverging) {
+              const v = Number(rawV);
+              if (!Number.isFinite(v)) continue;
+              if (isDiff && Math.abs(v) <= diffEps) continue;
+              const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
+              const li = Math.round(t * 255) * 3;
+              px[offIdx] = lut[li];
+              px[offIdx + 1] = lut[li + 1];
+              px[offIdx + 2] = lut[li + 2];
+              px[offIdx + 3] = isDiff ? Math.round(45 + 210 * Math.min(1, Math.abs(v) / Math.max(1e-9, symAbs))) : 255;
+            } else {
+              const v = xf(Number(rawV));
+              if (!Number.isFinite(v)) continue;
+              const t = Math.max(0, Math.min(1, (v - vLo) * invRange));
+              const li = Math.round(t * 255) * 3;
+              px[offIdx] = lut[li];
+              px[offIdx + 1] = lut[li + 1];
+              px[offIdx + 2] = lut[li + 2];
+              px[offIdx + 3] = 255;
+            }
           }
         }
+        octx.putImageData(img, 0, 0);
+        canvas._hicTriCache = { data: hicData, key: triKey, off };
       }
-      octx.putImageData(img, 0, 0);
       ctx.save();
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(off, 0, 0, rw, rh, 0, HIC_PAD_TOP, w, plotH);
@@ -2878,6 +2890,9 @@ window.MishaRenderer = (function () {
     }
 
     // 2. Curved Bezier contact arcs (standalone or overlaid on triangle)
+    const isArcsOnlyNonDiv = displayMode === "arcs" && !hicData.is_diff && !isDiverging;
+    const isArcsEnriched = isArcsOnlyNonDiv && (trackCfg?.arcRank || "enriched") !== "raw";
+    let arcLegend = null;
     if (showArcs && nBins >= 2 && binSize > 0) {
       const arcs = extractHicArcs(hicData, trackCfg, start, end, maxDist);
       if (arcs.length > 0) {
@@ -2887,6 +2902,9 @@ window.MishaRenderer = (function () {
         const overlayOnTri = displayMode === "both";
         const gainCol = theme === "light" ? "rgb(215,48,39)" : "rgb(248,113,113)";
         const lossCol = theme === "light" ? "rgb(37,99,235)" : "rgb(56,189,248)";
+        if (isArcsEnriched) {
+          arcLegend = { lo: minRank, hi: maxRank };
+        }
 
         ctx.save();
         ctx.beginPath();
@@ -2912,6 +2930,11 @@ window.MishaRenderer = (function () {
             strokeCol = theme === "light" ? "rgb(14,116,144)" : "rgb(56,189,248)";
           } else if (isDiverging) {
             const t = Math.max(0, Math.min(1, (a.value - vLo) * invRange));
+            const li = Math.round(t * 255) * 3;
+            strokeCol = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
+          } else if (isArcsOnlyNonDiv && !isArcsEnriched) {
+            // Raw arcs share the matrix [vLo, vHi] scale and full colormap directly.
+            const t = Math.max(0, Math.min(1, (xf(a.value) - vLo) * invRange));
             const li = Math.round(t * 255) * 3;
             strokeCol = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
           } else {
@@ -2985,8 +3008,8 @@ window.MishaRenderer = (function () {
     ctx.save();
     ctx.font = '9px ui-monospace, "SF Mono", Menlo, monospace';
     ctx.textBaseline = "middle";
-    const loLbl = formatVal(useLog ? Math.expm1(vLo) : vLo);
-    const hiLbl = formatVal(useLog ? Math.expm1(vHi) : vHi);
+    const loLbl = arcLegend ? formatVal(arcLegend.lo) : isArcsEnriched ? "low" : formatVal(useLog ? Math.expm1(vLo) : vLo);
+    const hiLbl = arcLegend ? formatVal(arcLegend.hi) : isArcsEnriched ? "high" : formatVal(useLog ? Math.expm1(vHi) : vHi);
     const baseTag = hicData.is_diff
       ? "\u0394 Hi-C"
       : hicData.predicted
@@ -2994,7 +3017,11 @@ window.MishaRenderer = (function () {
       : hicData.norm === "oe"
       ? "O/E"
       : "Hi-C";
-    const tag = displayMode === "arcs" ? `${baseTag} arcs` : displayMode === "both" ? `${baseTag}+arcs` : baseTag;
+    const tag = displayMode === "arcs"
+      ? (isArcsEnriched ? `${baseTag} arcs (enrich)` : `${baseTag} arcs`)
+      : displayMode === "both"
+      ? `${baseTag}+arcs`
+      : baseTag;
     const barW = 54;
     const loW = ctx.measureText(loLbl).width;
     const hiW = ctx.measureText(hiLbl).width;
@@ -3011,8 +3038,11 @@ window.MishaRenderer = (function () {
     ctx.fillStyle = pal.textMuted;
     ctx.fillText(loLbl, cx, py0 + 7.5);
     cx += loW + 4;
+    const barT0 = isArcsEnriched ? 0.25 : 0.0;
+    const barSpan = 1.0 - barT0;
     for (let k = 0; k < barW; k++) {
-      const li = Math.round((k / (barW - 1)) * 255) * 3;
+      const tBar = barT0 + (k / (barW - 1)) * barSpan;
+      const li = Math.round(Math.max(0, Math.min(1, tBar)) * 255) * 3;
       ctx.fillStyle = `rgb(${lut[li]},${lut[li + 1]},${lut[li + 2]})`;
       ctx.fillRect(cx + k, py0 + 4, 1, 7);
     }

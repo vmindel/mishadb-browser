@@ -168,7 +168,7 @@ With `pymisha >= 0.31.0` (and optionally [`pymisha_nn`](https://github.com/vmind
      --alphagenome ag=/path/to/model_all_folds.safetensors \
      --ag-organism auto --ag-window 131072 --ag-resolution 1
    ```
-   or at runtime with **`+ Add → ML model`**, choosing the AlphaGenome adapter (the usual `--models-root` / `--allow-model-load` rules apply). In the loader, the weights path is pre-filled from `ALPHAGENOME_WEIGHTS` or a built-in lab default when that file exists, and directory scans list `.safetensors` files.
+   or at runtime with **`+ Add → ML model`**, choosing the AlphaGenome adapter (the usual `--models-root` / `--allow-model-load` rules apply). In the loader, the weights path is pre-filled from `ALPHAGENOME_WEIGHTS` or a built-in lab default when that file exists, and directory scans list `.safetensors` and `.pth` files.
    - `--ag-organism auto` picks `mouse` or `human` from the DB's genome name, falling back to the length of `chr1`.
    - The loader offers 16 kb, 131 kb (default) and 524 kb context windows, which output the central 8, 65 and 262 kb.
    - `128` bp resolution skips the 1 bp decoder; splice-site tracks then stay disabled.
@@ -229,7 +229,7 @@ A group keeps related tracks together under one header.
 - **Sync Y**: shares one autoscaled Y-axis across the group's signal tracks (DB tracks, expressions, PWM scores and model tracks).
 - **Membership**: drag a track into or out of a group, or set its group in the `⚙` popover.
 
-Tracks in a collapsed group are not fetched, and are left out of PNG exports. Groups are saved in sessions and share links.
+Tracks in a collapsed group are not fetched, and are left out of PNG exports. Groups are saved in sessions, share links, and `misha.browser` YAML exports (via `x_mishadb_track_groups` / `x_mishadb_group_id`).
 
 ---
 
@@ -247,7 +247,7 @@ Tracks in a collapsed group are not fetched, and are left out of PNG exports. Gr
 | `GET /api/track/{track_name:path}` | Return metadata for a single track (`404` if not found) |
 | `POST /api/signals` | Batched signal extraction for `track`, `expr`, `pwm`, `heatmap`, and `model` tracks |
 | `GET /api/models` | List ML capabilities, loaded models, model vtracks, and active sequence edits |
-| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs, `Cherimoya` `.torch` files and AlphaGenome `.safetensors` weights (`403` if runtime loading is disabled or path escapes `--models-root`) |
+| `POST /api/models/discover` | Scan a directory for `CutHeadV4` runs, `Cherimoya` `.torch` files and AlphaGenome `.safetensors`/`.pth` weights (`403` if runtime loading is disabled or path escapes `--models-root`) |
 | `POST /api/models/load` | Load a `CutHeadV4`, `CutHeadV4` run ladder, `Cherimoya` checkpoint, or AlphaGenome weights (`403` if disabled or outside `--models-root`; CLI `--allow-unsafe-pickle` is never inherited) |
 | `PATCH /api/models/{alias}` | Update `stride`, `rc_average`, `batch_size`, `cond`, `track_idx`, or (AlphaGenome) `organism`, `in_window`, `out_span`, `resolution` without reloading weights |
 | `DELETE /api/models/{alias}` | Unload model and remove its registered virtual tracks |

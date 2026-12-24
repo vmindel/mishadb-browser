@@ -281,9 +281,22 @@ class MishaEngine(
         # One job per worker at a time, so the timeout measures a job and not the queue.
         # Replaced together with the pool.
         self._heavy_gate = threading.Lock()
-        self.heavy_query_timeout = (
-            float(heavy_query_timeout) if heavy_query_timeout and heavy_query_timeout > 0 else None
-        )
+        if heavy_query_timeout is None:
+            self.heavy_query_timeout: float | None = None
+        else:
+            try:
+                hqt = float(heavy_query_timeout)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    f"Invalid heavy_query_timeout {heavy_query_timeout!r}: "
+                    f"must be a finite number in [0, {threading.TIMEOUT_MAX}]."
+                ) from exc
+            if not (0.0 <= hqt <= threading.TIMEOUT_MAX):
+                raise ValueError(
+                    f"Invalid heavy_query_timeout {heavy_query_timeout!r}: "
+                    f"must be a finite number in [0, {threading.TIMEOUT_MAX}] (0 removes the limit)."
+                )
+            self.heavy_query_timeout = None if hqt == 0.0 else hqt
 
         with self._lock:
             pm.CONFIG["multitasking"] = False
@@ -665,8 +678,11 @@ class MishaEngine(
                 kwargs["sshift"] = int(sshift)
             if eshift:
                 kwargs["eshift"] = int(eshift)
+            overwriting = name in self._user_vtracks
             # A5: gvtrack_create overwrites cleanly; no defensive gvtrack_rm needed.
             pm.gvtrack_create(name, src=clean_src, **kwargs)
+            if overwriting:
+                _clear_gvtrack_cache_safe()
             spec = {
                 "name": name,
                 "src": clean_src,

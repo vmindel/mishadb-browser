@@ -23,7 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
 
 from . import __version__
-from .engine import DEFAULT_HEAVY_QUERY_TIMEOUT, MishaEngine, StaleRequestError
+from .engine import DEFAULT_HEAVY_QUERY_TIMEOUT, HeavyQueryTimeout, MishaEngine, StaleRequestError
 from .yaml_interop import export_misha_browser_yaml, import_misha_browser_yaml
 
 
@@ -137,9 +137,11 @@ class SameOriginCSRFMiddleware:
                     )
                     await resp(scope, receive, send)
                     return
+                origin_scheme = parsed_origin.scheme.lower()
+                req_scheme = str(scope.get("scheme", "http")).lower()
                 origin_host = parsed_origin.hostname.lower()
                 req_host, req_port = _parse_host_header(hosts[0])
-                if req_host is None or origin_host != req_host:
+                if req_host is None or origin_host != req_host or origin_scheme != req_scheme:
                     resp = JSONResponse(
                         status_code=403,
                         content={"detail": "Cross-site state-changing request blocked."},
@@ -147,9 +149,9 @@ class SameOriginCSRFMiddleware:
                     await resp(scope, receive, send)
                     return
                 if origin_port is None:
-                    origin_port = _DEFAULT_SCHEME_PORTS[parsed_origin.scheme.lower()]
+                    origin_port = _DEFAULT_SCHEME_PORTS[origin_scheme]
                 if req_port is None:
-                    req_port = _DEFAULT_SCHEME_PORTS.get(scope.get("scheme", "http"), 80)
+                    req_port = _DEFAULT_SCHEME_PORTS.get(req_scheme, 80)
                 if origin_port != req_port:
                     resp = JSONResponse(
                         status_code=403,
@@ -214,6 +216,8 @@ class TokenAuthMiddleware:
     """Require a secret token (cookie, Bearer header or ``?token=``) on every HTTP request."""
 
     def __init__(self, app: Any, token: str) -> None:
+        if not isinstance(token, str) or not is_valid_auth_token(token):
+            raise ValueError("auth_token must be non-empty and use only A-Z a-z 0-9 . _ ~ -")
         self.app = app
         self._token = token.encode("utf-8")
         self.cookie_name = auth_cookie_name(token)
@@ -253,6 +257,7 @@ class TokenAuthMiddleware:
                 path="/",
                 httponly=True,
                 samesite="strict",
+                secure=(str(scope.get("scheme", "")).lower() == "https"),
             )
             await redirect(scope, receive, send)
             return
@@ -457,12 +462,12 @@ class FragmentLoadRequest(BaseModel):
 
 
 class FragmentTrackQuerySpec(BaseModel):
-    id: str
-    alias: str
-    feature: str = "cuts"
+    id: NameStr
+    alias: NameStr
+    feature: NameStr = "cuts"
     min_len: int = Field(default=20, ge=0)
     max_len: int = Field(default=300, ge=1)
-    render_mode: str = "auto"
+    render_mode: NameStr = "auto"
 
 
 class FragmentBatchQueryRequest(BaseModel):
@@ -474,14 +479,14 @@ class FragmentBatchQueryRequest(BaseModel):
 
 
 class Model2DTrackQuerySpec(BaseModel):
-    id: str
-    model_alias: str
-    feature: str = "cuts"
+    id: NameStr
+    model_alias: NameStr
+    feature: NameStr = "cuts"
     min_len: int = Field(default=20, ge=0)
     max_len: int = Field(default=300, ge=1)
     bias_free: bool = False
-    scale: str = "expected"
-    edit_id: str | None = None
+    scale: NameStr = "expected"
+    edit_id: NameStr | None = None
     diff_mode: bool = False
 
 
@@ -494,16 +499,16 @@ class Model2DBatchQueryRequest(BaseModel):
 
 
 class HicTrackQuerySpec(BaseModel):
-    id: str
-    kind: str = "misha_2d"  # "misha_2d" | "hic" | "model_hic"
-    track: str | None = None
+    id: NameStr
+    kind: NameStr = "misha_2d"  # "misha_2d" | "hic" | "model_hic"
+    track: NameStr | None = None
     binsize: int | str | None = "auto"
-    func: str = "auto"
-    norm: str = "none"  # "none" | "oe"
+    func: NameStr = "auto"
+    norm: NameStr = "none"  # "none" | "oe"
     max_dist: int | str | None = None
-    model_alias: str | None = None
-    head: str | None = None
-    edit_id: str | None = None
+    model_alias: NameStr | None = None
+    head: NameStr | None = None
+    edit_id: NameStr | None = None
     diff_mode: bool = False
 
 
@@ -650,6 +655,10 @@ def create_app(
     def stale(exc: StaleRequestError) -> HTTPException:
         # 409: the browser already moved on; it aborts/ignores these responses.
         return HTTPException(status_code=409, detail=str(exc))
+
+    def heavy_timeout(exc: HeavyQueryTimeout) -> HTTPException:
+        status = 503 if "still busy" in str(exc).lower() else 504
+        return HTTPException(status_code=status, detail=str(exc))
 
     @app.get("/api/meta")
     def api_meta() -> dict[str, Any]:
@@ -819,7 +828,7 @@ def create_app(
         token = view_token(x_view_client, x_view_seq)
         try:
             engine.check_view(token)
-            return engine.query_genes(chrom, start, end, collapse_isoforms=collapse)
+            return engine.query_genes(chrom, start, end, collapse_isoforms=collapse, view_token=token)
         except StaleRequestError as exc:
             raise stale(exc)
         except ValueError as exc:
@@ -837,7 +846,7 @@ def create_app(
         token = view_token(x_view_client, x_view_seq)
         try:
             engine.check_view(token)
-            return engine.query_intervals(name, chrom, start, end)
+            return engine.query_intervals(name, chrom, start, end, view_token=token)
         except StaleRequestError as exc:
             raise stale(exc)
         except ValueError as exc:
@@ -898,6 +907,8 @@ def create_app(
                 nan_as_zero=req.nan_as_zero,
                 iterator=req.iterator,
             )
+        except HeavyQueryTimeout as exc:
+            raise heavy_timeout(exc)
         except StaleRequestError as exc:
             raise stale(exc)
         except (ValueError, RuntimeError) as exc:
@@ -913,6 +924,8 @@ def create_app(
                 max_regions=req.max_regions,
                 rank_track=req.rank_track,
             )
+        except HeavyQueryTimeout as exc:
+            raise heavy_timeout(exc)
         except StaleRequestError as exc:
             raise stale(exc)
         except (ValueError, RuntimeError) as exc:
@@ -1070,6 +1083,8 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc))
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/models/vplot2d")
 
     @app.post("/api/hic")
     def api_hic(
@@ -1089,12 +1104,10 @@ def create_app(
             )
         except StaleRequestError as exc:
             raise stale(exc)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc))
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/hic")
 
     @app.patch("/api/models/{alias}")
     def api_update_model(alias: str, req: ModelUpdateRequest) -> dict[str, Any]:
@@ -1278,6 +1291,8 @@ def create_app(
             raise stale(exc)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/fragments/query")
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
