@@ -15,6 +15,7 @@ stale-viewport bookkeeping.  It also re-exports the names callers import from
     engine_intervals   cytobands, interval sets, genes, locus search
     engine_intervalsets  memory-bounded store of parsed single-file interval sets
     engine_motifs      reference sequence, PSSMs, motif hits
+    engine_moodspy     external motif collections, moodspy region scanning
     engine_fragments   2D fragment stores
     engine_vplot       model-predicted 2D V-plots
     engine_hic         Hi-C contact maps
@@ -83,6 +84,7 @@ from .engine_intervals import (
     _sample_interval_rows,
 )
 from .engine_models import ModelsMixin, _UNSET
+from .engine_moodspy import MoodspyMixin
 from .engine_motifs import MAX_PSSM_HITS_RETURNED, MAX_SEQUENCE_SPAN, MotifsMixin, _COMPLEMENT
 from .engine_signals import (
     MAX_BINS_PER_TRACK,
@@ -169,6 +171,7 @@ class MishaEngine(
     IntervalsMixin,
     IntervalSetStoreMixin,
     MotifsMixin,
+    MoodspyMixin,
     FragmentsMixin,
     VPlotMixin,
     HicMixin,
@@ -193,6 +196,10 @@ class MishaEngine(
         initial_models: dict[str, Any] | None = None,
         frags_root: str | Path | None = None,
         initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
+        moodspy_dir: str | None = None,
+        allow_runtime_motifs_load: bool | None = None,
+        motifs_root: str | Path | None = None,
+        initial_motif_collections: list[tuple[str | None, str | Path]] | None = None,
         allow_runtime_db_switch: bool = True,
         db_root: str | Path | None = None,
         heavy_query_timeout: float | None = DEFAULT_HEAVY_QUERY_TIMEOUT,
@@ -261,6 +268,23 @@ class MishaEngine(
         self._frag_lock = threading.RLock()
         self._frag_stores: dict[str, dict[str, Any]] = {}
 
+        # Optional moodspy external motif collections & region scanning
+        self.moodspy_dir = moodspy_dir
+        self.allow_runtime_motifs_load = (
+            self.allow_runtime_model_load
+            if allow_runtime_motifs_load is None
+            else bool(allow_runtime_motifs_load)
+        )
+        self.motifs_root: Path | None = (
+            Path(motifs_root).expanduser().resolve()
+            if motifs_root is not None
+            else self.models_root
+        )
+        self._moodspy_lock = threading.RLock()
+        self._motif_collections: dict[str, dict[str, Any]] = {}
+        self._moodspy_scanner_cache: OrderedDict[Any, Any] = OrderedDict()
+        self._moodspy_scanner_lock = threading.Lock()
+
         # Runtime DB switching & dataset mounting policy
         self.allow_runtime_db_switch = bool(allow_runtime_db_switch)
         self.db_root: Path | None = (
@@ -318,6 +342,10 @@ class MishaEngine(
         if initial_frag_stores:
             for alias, fpath in initial_frag_stores:
                 self.load_fragment_store(fpath, alias=alias, check_policy=False)
+
+        if initial_motif_collections:
+            for alias, mpath in initial_motif_collections:
+                self.load_motif_collection_file(mpath, alias=alias, check_policy=False)
 
         self._start_gene_index_build()
 
@@ -510,6 +538,7 @@ class MishaEngine(
                 self._load_genes_for_chrom(chrom)
             except Exception:
                 pass  # _suggest_default_locus falls back to a fixed window
+        moodspy_caps = self.get_moodspy_capabilities()
         with self._lock:
             # First: picking the default locus loads genes, which resolves gene_label_col.
             default_locus = self._suggest_default_locus()
@@ -574,6 +603,8 @@ class MishaEngine(
                 "fragments": self.list_fragment_stores(),
                 "fragment_caps": self.get_fragment_capabilities(),
                 "pssms": [serialize_pssm(p) for p in self._pssms.values()],
+                "moodspy": moodspy_caps,
+                "motif_collections": self.list_motif_collections(),
                 "default_locus": default_locus,
             }
 

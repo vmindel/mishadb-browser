@@ -428,6 +428,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
 
+    motif_grp = parser.add_argument_group("Motif scanning (moodspy)")
+    motif_grp.add_argument(
+        "--motifs",
+        action="append",
+        default=[],
+        metavar="[ALIAS=]PATH",
+        help=(
+            "Load an external PWM/motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM, .gz) "
+            "or directory of motif files for moodspy region scanning (repeatable)"
+        ),
+    )
+    motif_grp.add_argument(
+        "--motifs-root",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Allowlisted root directory for loading server-side motif files from the UI "
+            "(defaults to --models-root; enables runtime server motif file loading on non-loopback hosts confined to DIR)"
+        ),
+    )
+    motif_grp.add_argument(
+        "--moodspy-dir",
+        default=None,
+        metavar="DIR",
+        help="Optional path to a local moodspy checkout if not pip-installed (env: MOODSPY_DIR)",
+    )
+
     db_grp = parser.add_argument_group("Runtime DB switching & dataset mounting")
     db_grp.add_argument(
         "--db-root",
@@ -532,6 +559,13 @@ def main(argv: list[str] | None = None) -> None:
         or bool(args.frags_root)
         or bool(args.models_root)
     )
+    allow_runtime_motifs_load = (
+        is_loopback
+        or bool(args.allow_model_load)
+        or (args.motifs_root is not None)
+        or (args.models_root is not None)
+    )
+    motifs_root = args.motifs_root or args.models_root
     allow_runtime_db_switch = (
         is_loopback
         or bool(args.allow_db_switch)
@@ -554,6 +588,12 @@ def main(argv: list[str] | None = None) -> None:
         print(
             "WARNING: --allow-model-load without --frags-root (or --models-root) also allows "
             "loading .frags.npz fragment stores from any path readable on disk.",
+            file=sys.stderr,
+        )
+    if not is_loopback and allow_runtime_motifs_load and motifs_root is None:
+        print(
+            "WARNING: --allow-model-load without --motifs-root (or --models-root) also allows "
+            "loading motif files from any path readable on disk.",
             file=sys.stderr,
         )
     if not is_loopback and args.allow_unsafe_pickle:
@@ -646,6 +686,11 @@ def main(argv: list[str] | None = None) -> None:
     for fdir in args.frags_dir:
         initial_frag_stores.append((None, fdir))
 
+    initial_motif_collections: list[tuple[str | None, str]] = []
+    for raw_spec in args.motifs:
+        alias, path_str = parse_cli_alias_path(raw_spec)
+        initial_motif_collections.append((alias, path_str))
+
     print(f"Connecting to Misha DB: {db_path}")
     if config_path is not None:
         print(f"Loading misha.browser YAML config: {config_path}")
@@ -656,6 +701,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     if initial_frag_stores:
         print(f"Loading {len(initial_frag_stores)} 2D fragment store source(s)...")
+    if initial_motif_collections:
+        print(f"Loading {len(initial_motif_collections)} motif collection source(s)...")
     try:
         app = create_app(
             db_path=db_path,
@@ -677,6 +724,10 @@ def main(argv: list[str] | None = None) -> None:
             initial_model_specs=initial_model_specs or None,
             frags_root=args.frags_root,
             initial_frag_stores=initial_frag_stores or None,
+            moodspy_dir=args.moodspy_dir,
+            allow_runtime_motifs_load=allow_runtime_motifs_load,
+            motifs_root=motifs_root,
+            initial_motif_collections=initial_motif_collections or None,
             allow_runtime_db_switch=allow_runtime_db_switch,
             db_root=db_root,
             auth_token=auth_token,

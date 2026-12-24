@@ -1581,6 +1581,378 @@ window.MishaRenderer = (function () {
     return hitBoxes;
   }
 
+  /* 7b. moodspy Multi-Motif Region Scan Hits Track */
+  const MOODSPY_MOTIF_PALETTE = [
+    "#38bdf8",
+    "#f97316",
+    "#22c55e",
+    "#a855f7",
+    "#ec4899",
+    "#eab308",
+    "#14b8a6",
+    "#f43f5e",
+    "#6366f1",
+    "#84cc16",
+    "#06b6d4",
+    "#fb923c",
+  ];
+
+  function fitCanvasText(ctx, text, maxW) {
+    if (!text || maxW <= 0) return "";
+    if (ctx.measureText(text).width <= maxW) return text;
+    const ell = "\u2026";
+    const ellW = ctx.measureText(ell).width;
+    if (ellW >= maxW) return "";
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(text.slice(0, mid)).width + ellW <= maxW) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo > 0 ? text.slice(0, lo) + ell : "";
+  }
+
+  function moodspyLabelContrast(color) {
+    if (typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)) {
+      const [r, g, b] = hexToRgb(color);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      return lum > 165 ? "#0f172a" : "#ffffff";
+    }
+    return "#ffffff";
+  }
+
+  function drawMoodspyHitsTrack(canvas, start, end, track, theme, hoverX, selection, opts = {}) {
+    const { ctx, w, h } = setupCanvas(canvas);
+    const pal = getThemePalette(theme);
+    const editRanges = opts?.editRanges || null;
+    const viewChrom = opts?.chrom || null;
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!track) {
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return [];
+    }
+
+    if (track.error) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = '11.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.fillText("Error: " + track.error, 10, h / 2);
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return [];
+    }
+
+    const span = Math.max(1, end - start);
+    const region = track.region || null;
+    const hasRegion =
+      region && Number.isFinite(Number(region.start)) && Number.isFinite(Number(region.end)) && Number(region.end) > Number(region.start);
+    const regionOtherChrom = Boolean(hasRegion && viewChrom && region.chrom && region.chrom !== viewChrom);
+
+    // Subtle tinted band + dashed vertical edges for the scanned region
+    if (hasRegion && !regionOtherChrom) {
+      const rStart = Number(region.start);
+      const rEnd = Number(region.end);
+      if (rEnd > start && rStart < end) {
+        const rx0 = ((rStart - start) / span) * w;
+        const rx1 = ((rEnd - start) / span) * w;
+        const bx0 = Math.max(0, rx0);
+        const bx1 = Math.min(w, rx1);
+        ctx.save();
+        ctx.fillStyle = theme === "light" ? "rgba(2, 132, 199, 0.06)" : "rgba(56, 189, 248, 0.06)";
+        if (bx1 > bx0) ctx.fillRect(bx0, 0, bx1 - bx0, h);
+        ctx.strokeStyle = theme === "light" ? "rgba(2, 132, 199, 0.42)" : "rgba(56, 189, 248, 0.42)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        if (rx0 >= 0 && rx0 <= w) {
+          const sx = Math.round(rx0) + 0.5;
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, h);
+        }
+        if (rx1 >= 0 && rx1 <= w && rx1 - rx0 > 2) {
+          const ex = Math.round(rx1) + 0.5;
+          ctx.moveTo(ex, 0);
+          ctx.lineTo(ex, h);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    const allHits = Array.isArray(track.hits) ? track.hits : [];
+    const presetColors = track.motifColors || track.motif_colors || {};
+    const motifColorMap = {};
+    const motifIdxMap = {};
+    let nextMotifIdx = 0;
+    for (const key of Object.keys(presetColors)) {
+      motifColorMap[key] = presetColors[key];
+    }
+    for (const it of allHits) {
+      if (!it) continue;
+      const mKey = String(it.motif || it.motif_name || "motif");
+      if (!(mKey in motifIdxMap)) {
+        motifIdxMap[mKey] = nextMotifIdx++;
+      }
+      if (!motifColorMap[mKey]) {
+        motifColorMap[mKey] = it.color || MOODSPY_MOTIF_PALETTE[motifIdxMap[mKey] % MOODSPY_MOTIF_PALETTE.length];
+      }
+    }
+
+    const filterMotif = track.filterMotif || null;
+    const visibleHits = [];
+    for (const it of allHits) {
+      if (!it) continue;
+      if (viewChrom && it.chrom && it.chrom !== viewChrom) continue;
+      if (!(it.end > start && it.start < end)) continue;
+      if (filterMotif && it.motif !== filterMotif) continue;
+      visibleHits.push(it);
+    }
+
+    if (visibleHits.length === 0) {
+      let msg = "No moodspy hits in view";
+      if (regionOtherChrom) {
+        msg = `Scanned region is on ${region.chrom}`;
+      } else if (filterMotif) {
+        msg = `No ${filterMotif} hits in view`;
+      }
+      ctx.save();
+      ctx.font = '10.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(msg, w / 2, h / 2, Math.max(20, w - 16));
+      ctx.restore();
+      drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+      drawOverlay(ctx, w, h, pal, hoverX, selection);
+      return [];
+    }
+
+    // Sort by start ascending, then score descending for clean lane packing
+    visibleHits.sort((a, b) => {
+      const ds = (Number(a.start) || 0) - (Number(b.start) || 0);
+      if (ds !== 0) return ds;
+      const sa = Number.isFinite(Number(a.score)) ? Number(a.score) : 0;
+      const sb = Number.isFinite(Number(b.score)) ? Number(b.score) : 0;
+      return sb - sa;
+    });
+
+    const laneH = 17;
+    const pillH = 12;
+    const padTop = h < 22 ? Math.max(1, (h - pillH) / 2) : 6;
+    const padBottom = 4;
+    const maxLanes = Math.max(1, Math.floor((h - padTop - padBottom) / laneH));
+    const minW = 5;
+    const showLabels = track.showLabels !== false;
+
+    const rowEnds = [];
+    const lanes = [];
+
+    for (const it of visibleHits) {
+      const rawX0 = ((it.start - start) / span) * w;
+      const rawX1 = ((it.end - start) / span) * w;
+      let bx0 = Math.max(0, rawX0);
+      let bx1 = Math.min(w, rawX1);
+      if (bx1 - bx0 < minW) {
+        if (bx0 + minW <= w) {
+          bx1 = bx0 + minW;
+        } else {
+          bx1 = w;
+          bx0 = Math.max(0, w - minW);
+        }
+      }
+
+      let lane = -1;
+      for (let r = 0; r < rowEnds.length; r++) {
+        if (rowEnds[r] <= bx0) {
+          lane = r;
+          break;
+        }
+      }
+      if (lane === -1) {
+        if (rowEnds.length >= maxLanes) continue;
+        lane = rowEnds.length;
+        rowEnds.push(0);
+        lanes.push([]);
+      }
+      rowEnds[lane] = bx1 + 3;
+      const rec = { hit: it, bx0, bx1, bw: bx1 - bx0, lane };
+      lanes[lane].push(rec);
+    }
+
+    // Collect distinct visible motifs (preserving order of appearance) for legend
+    const legendMotifs = [];
+    const seenLegend = new Set();
+    for (const it of visibleHits) {
+      const mKey = String(it.motif || it.motif_name || "motif");
+      if (seenLegend.has(mKey)) continue;
+      seenLegend.add(mKey);
+      const idx = motifIdxMap[mKey] ?? legendMotifs.length;
+      const color = it.color || motifColorMap[mKey] || MOODSPY_MOTIF_PALETTE[idx % MOODSPY_MOTIF_PALETTE.length];
+      legendMotifs.push({
+        key: mKey,
+        name: String(it.motif_name || it.motif || mKey),
+        color,
+      });
+    }
+
+    // Precompute legend width so lane-0 side labels do not collide with it
+    ctx.font = '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
+    const maxLegendShown = 6;
+    const shownLegend = legendMotifs.slice(0, maxLegendShown);
+    const extraLegendCount = Math.max(0, legendMotifs.length - shownLegend.length);
+    const legendItems = shownLegend.map((m) => {
+      const lbl = fitCanvasText(ctx, m.name, 78) || m.name;
+      return { name: lbl, color: m.color, tw: ctx.measureText(lbl).width };
+    });
+    const extraText = extraLegendCount > 0 ? `+${extraLegendCount}` : "";
+    const extraW = extraText ? ctx.measureText(extraText).width + 6 : 0;
+    let legendInnerW = 0;
+    for (let i = 0; i < legendItems.length; i++) {
+      legendInnerW += 9 + legendItems[i].tw + (i < legendItems.length - 1 ? 8 : 0);
+    }
+    if (extraText) legendInnerW += extraW;
+    const legendBoxW = legendItems.length > 0 ? Math.min(Math.max(0, w - 8), legendInnerW + 12) : 0;
+    const legendBoxX = legendBoxW > 0 ? Math.max(4, w - legendBoxW - 6) : w;
+    const legendBoxY = 3;
+    const legendBoxH = 16;
+
+    // Draw hit chevron pills + labels
+    const hitBoxes = [];
+    const pillFillAlpha = theme === "light" ? 0.88 : 0.84;
+    const pillBorder = theme === "light" ? "rgba(15, 23, 42, 0.38)" : "rgba(255, 255, 255, 0.32)";
+
+    ctx.font = '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+
+    for (let r = 0; r < lanes.length; r++) {
+      const row = lanes[r];
+      const y = padTop + r * laneH;
+      if (y + pillH > h) continue;
+      for (let i = 0; i < row.length; i++) {
+        const rec = row[i];
+        const it = rec.hit;
+        const mKey = String(it.motif || it.motif_name || "motif");
+        const mIdx = motifIdxMap[mKey] ?? 0;
+        const fillCol = it.color || motifColorMap[mKey] || MOODSPY_MOTIF_PALETTE[mIdx % MOODSPY_MOTIF_PALETTE.length];
+        const isMinus = it.strand === -1 || it.strand === "-";
+        const isPlus = !isMinus;
+        const tip = Math.min(5, rec.bw * 0.35);
+
+        ctx.save();
+        ctx.beginPath();
+        if (isPlus) {
+          ctx.moveTo(rec.bx0, y);
+          ctx.lineTo(rec.bx0 + rec.bw - tip, y);
+          ctx.lineTo(rec.bx0 + rec.bw, y + pillH / 2);
+          ctx.lineTo(rec.bx0 + rec.bw - tip, y + pillH);
+          ctx.lineTo(rec.bx0, y + pillH);
+        } else {
+          ctx.moveTo(rec.bx0 + tip, y);
+          ctx.lineTo(rec.bx0 + rec.bw, y);
+          ctx.lineTo(rec.bx0 + rec.bw, y + pillH);
+          ctx.lineTo(rec.bx0 + tip, y + pillH);
+          ctx.lineTo(rec.bx0, y + pillH / 2);
+        }
+        ctx.closePath();
+        ctx.globalAlpha = pillFillAlpha;
+        ctx.fillStyle = fillCol;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = pillBorder;
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        ctx.restore();
+
+        if (showLabels) {
+          const rawLabel = String(it.motif_name || it.motif || "");
+          if (rawLabel) {
+            if (rec.bw >= 28) {
+              const padL = isPlus ? 4 : tip + 3;
+              const padR = isPlus ? tip + 3 : 4;
+              const availW = rec.bw - padL - padR;
+              if (availW >= 12) {
+                const lbl = fitCanvasText(ctx, rawLabel, availW);
+                if (lbl) {
+                  ctx.fillStyle = moodspyLabelContrast(fillCol);
+                  ctx.textAlign = "center";
+                  ctx.fillText(lbl, rec.bx0 + padL + availW / 2, y + pillH / 2 + 0.5);
+                  ctx.textAlign = "left";
+                }
+              }
+            } else {
+              const nextX = i + 1 < row.length ? row[i + 1].bx0 - 4 : w - 4;
+              const edgeLimit = y < legendBoxY + legendBoxH + 2 ? Math.min(nextX, legendBoxX - 6) : nextX;
+              const lblX = rec.bx1 + 3;
+              const availW = edgeLimit - lblX;
+              if (availW >= 24) {
+                const lbl = fitCanvasText(ctx, rawLabel, availW);
+                if (lbl) {
+                  ctx.fillStyle = pal.text;
+                  ctx.textAlign = "left";
+                  ctx.fillText(lbl, lblX, y + pillH / 2 + 0.5);
+                }
+              }
+            }
+          }
+        }
+
+        hitBoxes.push({
+          x0: rec.bx0,
+          y0: y,
+          x1: rec.bx1,
+          y1: y + pillH,
+          hit: it,
+        });
+      }
+    }
+
+    // Compact inline motif legend strip at top-right
+    if (legendItems.length > 0 && legendBoxW > 20) {
+      ctx.save();
+      ctx.fillStyle = theme === "light" ? "rgba(255, 255, 255, 0.88)" : "rgba(13, 18, 26, 0.84)";
+      ctx.strokeStyle = theme === "light" ? "rgba(15, 23, 42, 0.14)" : "rgba(148, 163, 184, 0.22)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(legendBoxX, legendBoxY, legendBoxW, legendBoxH);
+      ctx.strokeRect(legendBoxX + 0.5, legendBoxY + 0.5, legendBoxW - 1, legendBoxH - 1);
+
+      ctx.beginPath();
+      ctx.rect(legendBoxX + 2, legendBoxY, Math.max(0, legendBoxW - 4), legendBoxH);
+      ctx.clip();
+
+      ctx.font = '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      let lx = legendBoxX + 6;
+      const ly = legendBoxY + legendBoxH / 2 + 0.5;
+      for (const item of legendItems) {
+        ctx.fillStyle = item.color;
+        ctx.beginPath();
+        ctx.arc(lx + 3, ly - 0.5, 3, 0, Math.PI * 2);
+        ctx.fill();
+        lx += 9;
+        ctx.fillStyle = pal.text;
+        ctx.fillText(item.name, lx, ly);
+        lx += item.tw + 8;
+      }
+      if (extraText) {
+        ctx.fillStyle = pal.textMuted;
+        ctx.fillText(extraText, lx - 2, ly);
+      }
+      ctx.restore();
+    }
+
+    drawEditMarkers(ctx, w, h, start, end, editRanges, theme);
+    drawOverlay(ctx, w, h, pal, hoverX, selection);
+    return hitBoxes;
+  }
+
   /* 8. Information-Content DNA Sequence Logo */
   function drawSequenceLogo(canvas, matrix, theme) {
     const { ctx, w, h } = setupCanvas(canvas);
@@ -3127,6 +3499,8 @@ window.MishaRenderer = (function () {
     resolveIntervalColorBy,
     intervalCategoryColor,
     drawPssmHitsTrack,
+    MOODSPY_MOTIF_PALETTE,
+    drawMoodspyHitsTrack,
     drawSequenceLogo,
     getThemePalette,
   };

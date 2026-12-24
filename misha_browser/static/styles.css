@@ -2895,3 +2895,510 @@ body.is-reordering, body.is-reordering * {
 body.region-armed .track-canvas-wrap {
   cursor: crosshair;
 }
+
+/* ------------------------------------------------------------------
+ * Region Motif Scan (moodspy) Modal (#moodspy-modal, .mspy-*)
+ * ------------------------------------------------------------------ */
+
+.mspy-modal-card {
+  width: 780px;
+  max-width: 95vw;
+  max-height: 92vh;
+}
+
+.mspy-modal-body {
+  display: block;
+}
+
+.mspy-title-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  vertical-align: middle;
+}
+
+.mspy-unavail-banner {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.mspy-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.mspy-region-size,
+.mspy-sel-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+#mspy-region-input {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.mspy-source-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mspy-source-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mspy-del-col-btn {
+  color: var(--danger);
+  border-color: rgba(244, 63, 94, 0.38);
+}
+
+.mspy-del-col-btn:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mspy-load-drawer {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.mspy-load-drawer input[type="file"] {
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 4px 6px;
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  background: var(--bg-input);
+  cursor: pointer;
+}
+
+.mspy-drawer-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.mspy-server-path-row {
+  margin-bottom: 4px;
+}
+
+.mspy-path-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mspy-path-controls input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.mspy-pwm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.mspy-pwm-toolbar input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mspy-pwm-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 6px;
+  max-height: 176px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+.mspy-pwm-empty {
+  grid-column: 1 / -1;
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.mspy-pwm-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elev);
+  cursor: pointer;
+  min-width: 0;
+  user-select: none;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.mspy-pwm-item:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+}
+
+.mspy-pwm-item.is-selected {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: var(--accent-bg);
+}
+
+.mspy-pwm-item input[type="checkbox"] {
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mspy-pwm-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.mspy-pwm-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mspy-pwm-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mspy-controls-grid {
+  display: grid;
+  grid-template-columns: minmax(175px, 1.35fr) repeat(3, minmax(0, 1fr)) auto;
+  gap: 8px;
+  align-items: end;
+  margin-top: 2px;
+}
+
+.mspy-pcutoff-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mspy-pcutoff-wrap select {
+  flex: 0 0 82px;
+}
+
+.mspy-pcutoff-wrap input {
+  flex: 1 1 70px;
+  min-width: 60px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.mspy-run-cell {
+  display: flex;
+  align-items: flex-end;
+}
+
+.mspy-run-cell .btn {
+  white-space: nowrap;
+  height: 31px;
+}
+
+.mspy-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 4px 0 8px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mspy-summary-bar strong {
+  color: var(--text);
+}
+
+.mspy-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.mspy-motif-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mspy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.mspy-chip:hover {
+  border-color: var(--chip-color, var(--accent));
+  color: var(--text);
+}
+
+.mspy-chip.active {
+  color: var(--text);
+  border-color: var(--chip-color, var(--accent));
+  background: var(--bg-elev);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--chip-color, var(--accent)) 36%, transparent);
+}
+
+.mspy-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--chip-color, var(--accent));
+  flex-shrink: 0;
+}
+
+.mspy-chip-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.mspy-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mspy-actions-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.mspy-sort-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.mspy-sort-wrap select {
+  height: 26px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
+
+.mspy-table-wrap {
+  max-height: 290px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+#mspy-hits-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+#mspy-hits-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 8px;
+  text-align: left;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+#mspy-hits-table thead th.num,
+#mspy-hits-table tbody td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#mspy-hits-table tbody td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+#mspy-hits-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+#mspy-hits-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.mspy-hit-motif {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mspy-hit-seq {
+  letter-spacing: 0.04em;
+  color: var(--text);
+}
+
+.mspy-hit-strand-plus {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.mspy-hit-strand-minus {
+  color: #f43f5e;
+  font-weight: 700;
+}
+
+.mspy-hit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mspy-mini-btn {
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mspy-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.mspy-mini-btn.is-danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: rgba(244, 63, 94, 0.12);
+}
+
+[data-theme="light"] .mspy-title-tag {
+  border-color: rgba(2, 132, 199, 0.35);
+}
+
+[data-theme="light"] .mspy-pwm-item.is-selected {
+  border-color: rgba(2, 132, 199, 0.5);
+}
+
+[data-theme="light"] .mspy-unavail-banner {
+  border-color: rgba(180, 83, 9, 0.38);
+}
+
+[data-theme="light"] .mspy-hit-strand-plus {
+  color: #0369a1;
+}
+
+[data-theme="light"] .mspy-hit-strand-minus {
+  color: #be123c;
+}
+
+[data-theme="light"] .mspy-del-col-btn {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+[data-theme="light"] .mspy-del-col-btn:hover:not(:disabled),
+[data-theme="light"] .mspy-mini-btn.is-danger:hover {
+  background: rgba(220, 38, 38, 0.08);
+}
+
+@media (max-width: 720px) {
+  .mspy-controls-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mspy-run-cell {
+    grid-column: 1 / -1;
+  }
+  .mspy-run-cell .btn {
+    width: 100%;
+  }
+}
+
+@media (max-width: 600px) {
+  .mspy-pwm-list {
+    grid-template-columns: 1fr;
+  }
+  .mspy-source-row,
+  .mspy-path-controls {
+    flex-wrap: wrap;
+  }
+}

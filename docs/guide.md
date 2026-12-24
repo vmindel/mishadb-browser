@@ -47,6 +47,19 @@ Open the **Motifs** tab or click **`+ Add → Motif scan (PSSM)`** to scan motif
 - **Oriented Motif Hits (`+ Hits`)**: Scans forward (`strand=+1, bidirect=False`) and reverse (`strand=-1, bidirect=False`) strands independently with `pm.gseq_pwm`, rendering oriented `+` (cyan `▶`) and `−` (rose `◀`) arrows with a live `% of consensus` threshold slider. Above `250 kb`, automatically switches to binned C++ `pwm.count` density.
 - **Continuous PWM Score (`+ Score`)**: Plots `pwm.max`, `pwm` (LSE), or `pwm.count` at any bin size (using the fast `gseq_pwm` path at `1 bp` and C++ PWM virtual tracks at coarser bins).
 
+### Region Motif Scanning (`moodspy`)
+
+When optional `moodspy` is installed (or `MOODSPY_DIR` / `--moodspy-dir` points to a local checkout), open **`+ Add → Region motif scan (moodspy)`** or choose **`Scan motifs (moodspy)…`** from the **Region** selector menu to scan a region (up to `200 kb`; up to `5,000` hits returned, default `2,000`) against multiple PWMs at once:
+
+- **Motif sources**: Select from the browser's loaded PWMs (built-in, DB, and custom PSSMs) or from external **JASPAR**, **MEME**, **HOMER**, **HOCOMOCO**, **TRANSFAC**, and **PFM** collections (plain or `.gz`). Load collections via file upload or pasted text (up to `10M` characters), server path discovery/load (on non-loopback hosts, gated by `--motifs-root` / `--models-root` / `--allow-model-load`), or CLI `--motifs [ALIAS=]PATH`. Individual motifs from an external collection can be promoted to session PSSMs directly from the results table to add a standard single-motif hits track.
+- **Scan controls**:
+  - **p-value cutoff**: presets `1e-3`–`1e-6` or custom (`5e-5` default; valid range `1e-10`–`0.1`).
+  - **Background**: `even` (uniform) or `subject` (target region base composition).
+  - **Overlaps**: collapse `opposite`-strand overlaps (default), `any`-strand overlaps, or keep all (`none`).
+  - **Strand**: scan `both` (`+`/`−`), forward (`fwd`), or reverse (`rev`).
+- **Combined multi-motif track (`Plot as Track`)**: Adds a single strand-resolved `moodspy_hits` annotation track coloring hits by motif (respecting an active motif-filter chip), with a quick rescan button in its gutter and **`Alt+Click`** on any hit to open the in-silico perturbation / KO dialog.
+- **Exports**: Copy filtered or full results from the modal as **TSV**, **BED6**, or a reproducible **`moodspy` + `pymisha` Python snippet**. Active `moodspy_hits` tracks also export directly in **`Copy pygenomic_tracks plot code`** (see section 5); in the plain `pymisha` snippet they emit a reminder comment pointing to the modal's **Copy Python** button.
+
 ---
 
 ## 4. Peak / `gscreen` Navigator
@@ -87,6 +100,7 @@ extracts the data with `pymisha` exactly as the `pymisha` snippet does, then dra
 | Signal, expression, model prediction | `pygt.signal(...)` with the track's colour (and the browser's negative colour for values below zero), label, fixed y-range and reference lines, including mean, median and quantile lines; smoothing, log and z-score are applied with a small `browser_transform` helper; tracks sharing a group scale get `pygt.shared_ylim(...)` |
 | PWM score | the motif matrix as a DataFrame, a `pwm` / `pwm.max` / `pwm.count` virtual track, then `pygt.signal(...)` |
 | Motif hits | a `motif_hits(...)` helper (same threshold and strand rules as the browser), then `pygt.intervals(..., strand="strand")` in the browser's two strand colours |
+| Moodspy hits | the overlapping hits embedded as a `pd.DataFrame`, then `pygt.intervals(..., color_by="motif", palette=..., strand="strand", label_by="motif", label=...)` |
 | Interval set | `pm.gintervals_load(...)` and `pygt.intervals(...)`; when the track is coloured by a column, `color_by=` with the browser's colour for each category in view; `label_by=` when the browser prints feature names; a colour scale beside the track for a numeric column |
 | Genes | `pygt.genes("<genome>", ...)` from the UCSC annotation that `pygt download <genome>` caches |
 | Heatmap | a `heatmap_rows(...)` helper drawn with matplotlib on the shared axis, with a colour scale beside it |
@@ -119,6 +133,7 @@ opens where the drag ended; the **Region** button reopens it and shows the regio
 | DNA sequence | Copies the region's FASTA (≤ 50 kb), exactly the selected bases even under 10 bp |
 | `pymisha` Python snippet | The same snippet as the Share menu, with the region as the window |
 | `pygenomic_tracks` plot code | The same plot script, drawing only the region |
+| Scan motifs (moodspy)… | Opens the `moodspy` multi-PWM region scanner (section 3) with the region filled in |
 | Mutate this region… | Opens the in-silico edit dialog (section 6) with the region filled in |
 | Select another region | Arms the next drag |
 | Clear selection | Also `Esc` |
@@ -272,6 +287,15 @@ Tracks in a collapsed group are not fetched, and are left out of PNG exports. Gr
 | `GET/POST/DELETE /api/vtracks` | List, create/overwrite, or delete session virtual tracks; `DELETE /api/vtracks/{name}` also deletes ML model virtual tracks (returning refreshed `model_vtracks` and `models`) |
 | `GET/POST/DELETE /api/pssms` | List, import, or delete PSSMs (`POST` replaces matching custom IDs and suffixes on builtin/DB collisions; `DELETE /api/pssms/{id}` deletes any PSSM by ID including builtin/DB) |
 | `GET /api/pssm/hits` | Strand-resolved motif hits (or `pwm.count` density `> 250 kb`); defaults to `rel_thresh=0.82` and normalizes `strand_mode` (`both`/`bidirect`, `fwd`/`+`, `rev`/`-`) |
+| `GET /api/moodspy` | Return `moodspy` capabilities and loaded external motif collections |
+| `GET /api/moodspy/collections` | List loaded external motif collections |
+| `GET /api/moodspy/collections/{collection_id}/motifs` | List or search motifs inside a loaded collection (`q`, `limit`) |
+| `POST /api/moodspy/collections/discover` | Scan a directory for motif files (`403` if runtime loading is disabled or path escapes `--motifs-root` / `--models-root`) |
+| `POST /api/moodspy/collections/load` | Load a server-side motif file or directory (`403` if disabled or outside `--motifs-root` / `--models-root`) |
+| `POST /api/moodspy/collections/import` | Import uploaded or pasted motif collection text (`≤ 10M` chars) |
+| `POST /api/moodspy/collections/promote` | Promote a motif from an external collection into session PSSMs |
+| `DELETE /api/moodspy/collections/{collection_id}` | Remove a loaded external motif collection |
+| `POST /api/moodspy/scan` | Run a `moodspy` multi-PWM scan across a region (`≤ 200 kb`) using browser PSSMs or an external collection |
 | `POST /api/quantile` | Compute `pm.gquantiles(..., percentiles=...)` |
 | `POST /api/screen` | Run `pm.gscreen` and rank matching regions |
 

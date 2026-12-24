@@ -46,6 +46,7 @@ MAX_NAME_CHARS = 1_000
 MAX_EXPR_CHARS = 20_000
 MAX_PSSM_CHARS = 2_000_000
 MAX_YAML_CHARS = 2_000_000
+MAX_MOTIF_COLLECTION_CHARS = 10_000_000
 NameStr = Annotated[str, Field(max_length=MAX_NAME_CHARS)]
 ExprStr = Annotated[str, Field(max_length=MAX_EXPR_CHARS)]
 
@@ -520,6 +521,41 @@ class HicBatchQueryRequest(BaseModel):
     tracks: list[HicTrackQuerySpec] = Field(default_factory=list, max_length=64)
 
 
+class MotifDiscoverRequest(BaseModel):
+    path: str
+
+
+class MotifLoadRequest(BaseModel):
+    path: str
+    alias: NameStr | None = None
+
+
+class MotifImportRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=MAX_MOTIF_COLLECTION_CHARS)
+    name: NameStr | None = None
+    filename: NameStr | None = None
+    fmt: NameStr | None = None
+
+
+class MotifPromoteRequest(BaseModel):
+    collection_id: NameStr
+    label: NameStr
+
+
+class MoodspyScanRequest(BaseModel):
+    chrom: NameStr
+    start: int = Field(..., ge=0)
+    end: int = Field(..., ge=1)
+    pssm_ids: list[NameStr] = Field(default_factory=list, max_length=2_000)
+    collection_id: NameStr | None = None
+    motif_labels: list[NameStr] | None = Field(default=None, max_length=5_000)
+    p_cutoff: float = Field(default=5e-5, ge=1e-10, le=0.1, allow_inf_nan=False)
+    bg: str | list[float] = "even"
+    remove_overlaps: NameStr = "opposite"
+    strand_mode: NameStr = "both"
+    max_hits: int = Field(default=2000, ge=1, le=5000)
+
+
 def create_app(
     db_path: str | Path,
     datasets: list[str] | None = None,
@@ -540,6 +576,10 @@ def create_app(
     initial_model_specs: list[dict[str, Any]] | None = None,
     frags_root: str | Path | None = None,
     initial_frag_stores: list[tuple[str | None, str | Path]] | None = None,
+    moodspy_dir: str | None = None,
+    allow_runtime_motifs_load: bool | None = None,
+    motifs_root: str | Path | None = None,
+    initial_motif_collections: list[tuple[str | None, str | Path]] | None = None,
     allow_runtime_db_switch: bool = True,
     db_root: str | Path | None = None,
     auth_token: str | None = None,
@@ -567,6 +607,10 @@ def create_app(
         allow_unsafe_pickle=allow_unsafe_pickle,
         frags_root=frags_root,
         initial_frag_stores=initial_frag_stores,
+        moodspy_dir=moodspy_dir,
+        allow_runtime_motifs_load=allow_runtime_motifs_load,
+        motifs_root=motifs_root,
+        initial_motif_collections=initial_motif_collections,
         allow_runtime_db_switch=allow_runtime_db_switch,
         db_root=db_root,
         heavy_query_timeout=heavy_query_timeout,
@@ -1293,6 +1337,134 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception:
             raise internal_error("/api/fragments/query")
+
+    # ------------------------------------------------------------------
+    # Moodspy motif collections & region scanning
+    # ------------------------------------------------------------------
+
+    @app.get("/api/moodspy")
+    def api_moodspy_info() -> dict[str, Any]:
+        return {
+            "moodspy": engine.get_moodspy_capabilities(),
+            "collections": engine.list_motif_collections(),
+        }
+
+    @app.get("/api/moodspy/collections")
+    def api_list_motif_collections() -> dict[str, Any]:
+        return {"collections": engine.list_motif_collections()}
+
+    @app.get("/api/moodspy/collections/{collection_id}/motifs")
+    def api_list_collection_motifs(
+        collection_id: str,
+        q: str | None = Query(default=None, max_length=MAX_NAME_CHARS),
+        limit: int = Query(default=2000, ge=1, le=10000),
+    ) -> dict[str, Any]:
+        try:
+            return engine.list_collection_motifs(collection_id, query=q, limit=limit)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/moodspy/collections/discover")
+    def api_discover_motif_files(req: MotifDiscoverRequest) -> dict[str, Any]:
+        try:
+            return engine.discover_motif_files(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/moodspy/collections/load")
+    def api_load_motif_collection(req: MotifLoadRequest) -> dict[str, Any]:
+        try:
+            loaded = engine.load_motif_collection_file(
+                req.path,
+                alias=req.alias,
+                check_policy=True,
+            )
+            return {
+                "loaded": loaded,
+                "collections": engine.list_motif_collections(),
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, ImportError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/moodspy/collections/import")
+    def api_import_motif_collection(req: MotifImportRequest) -> dict[str, Any]:
+        try:
+            loaded = engine.import_motif_collection_text(
+                content=req.content,
+                name=req.name,
+                filename=req.filename,
+                fmt=req.fmt,
+            )
+            return {
+                "loaded": loaded,
+                "collections": engine.list_motif_collections(),
+            }
+        except (ValueError, RuntimeError, ImportError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/moodspy/collections/promote")
+    def api_promote_collection_motif(req: MotifPromoteRequest) -> dict[str, Any]:
+        try:
+            pssm = engine.promote_collection_motif_to_pssm(req.collection_id, req.label)
+            return {
+                "pssm": pssm,
+                "pssms": engine.list_pssms(),
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, ImportError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/moodspy/collections/{collection_id}")
+    def api_delete_motif_collection(collection_id: str) -> dict[str, Any]:
+        removed = engine.delete_motif_collection(collection_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Motif collection not found: {collection_id}")
+        return {
+            "deleted": collection_id,
+            "collections": engine.list_motif_collections(),
+        }
+
+    @app.post("/api/moodspy/scan")
+    def api_moodspy_scan(
+        req: MoodspyScanRequest,
+        x_view_client: str | None = Header(default=None),
+        x_view_seq: int | None = Header(default=None, alias="X-View-Seq", ge=0),
+    ) -> dict[str, Any]:
+        tok = view_token(x_view_client, x_view_seq)
+        try:
+            return engine.scan_region_moodspy(
+                chrom=req.chrom,
+                start=req.start,
+                end=req.end,
+                pssm_ids=req.pssm_ids,
+                collection_id=req.collection_id,
+                motif_labels=req.motif_labels,
+                p_cutoff=req.p_cutoff,
+                bg=req.bg,
+                remove_overlaps=req.remove_overlaps,
+                strand_mode=req.strand_mode,
+                max_hits=req.max_hits,
+                view_token=tok,
+            )
+        except StaleRequestError as exc:
+            raise stale(exc)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, RuntimeError, ImportError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            raise internal_error("/api/moodspy/scan")
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

@@ -124,6 +124,10 @@
               <span class="mi-title">Motif scan (PSSM)</span>
               <span class="mi-sub">IUPAC, JASPAR, MEME or HOMER &rarr; hits / score</span>
             </button>
+            <button id="act-add-moodspy" type="button" class="menu-item menu-item-rich">
+              <span class="mi-title">Region motif scan (moodspy)</span>
+              <span class="mi-sub">Scan a region with selected PWMs or JASPAR/MEME file</span>
+            </button>
             <button id="btn-open-model" type="button" class="menu-item menu-item-rich">
               <span class="mi-title">ML model</span>
               <span class="mi-sub">Load CutHeadV4, Cherimoya or AlphaGenome weights</span>
@@ -407,6 +411,9 @@
     <button type="button" class="menu-item" id="act-region-fasta">DNA sequence <span class="menu-hint">FASTA &le; 50 kb</span></button>
     <button type="button" class="menu-item" id="act-region-code">pymisha Python snippet</button>
     <button type="button" class="menu-item" id="act-region-pygt">pygenomic_tracks plot code</button>
+    <div class="menu-sep"></div>
+    <div class="menu-label">Motifs</div>
+    <button type="button" class="menu-item" id="act-region-moodspy">Scan motifs (moodspy)&hellip; <span class="menu-hint">selected PWMs</span></button>
     <div class="menu-sep"></div>
     <div class="menu-label">Model</div>
     <button type="button" class="menu-item" id="act-region-mutate">Mutate this region&hellip; <span class="menu-hint">in-silico edit</span></button>
@@ -1232,6 +1239,180 @@
     </div>
   </div>
 
+  <!-- Modal: Region Motif Scan (moodspy) -->
+  <div id="moodspy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Region Motif Scan (moodspy)">
+    <div class="modal-card mspy-modal-card">
+      <div class="modal-header">
+        <div class="modal-title">Region Motif Scan <span class="mspy-title-tag">moodspy</span></div>
+        <button type="button" id="btn-close-moodspy-modal" class="icon-btn" aria-label="Close motif scan modal">&times;</button>
+      </div>
+      <div class="modal-body active mspy-modal-body">
+        <div id="moodspy-unavail-banner" class="mspy-unavail-banner hidden"></div>
+
+        <!-- Region -->
+        <div class="form-row">
+          <div class="mspy-section-head">
+            <label for="mspy-region-input" style="margin:0;">Target Region <span class="label-hint">(0-based, half-open)</span></label>
+            <span id="mspy-region-size" class="mspy-region-size"></span>
+          </div>
+          <input id="mspy-region-input" type="text" placeholder="chr1:100000-102000" spellcheck="false" autocomplete="off" />
+        </div>
+
+        <!-- Motif Source -->
+        <div class="form-row">
+          <label for="mspy-source-select">Motif Source</label>
+          <div class="mspy-source-row">
+            <select id="mspy-source-select"></select>
+            <button type="button" id="btn-mspy-upload-toggle" class="btn btn-ghost btn-sm">Load file / paste</button>
+            <button type="button" id="btn-mspy-del-col" class="btn btn-ghost btn-sm mspy-del-col-btn hidden" title="Remove this motif collection">Delete</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Load / Import Drawer -->
+        <div id="mspy-load-drawer" class="mspy-load-drawer hidden">
+          <div class="form-row">
+            <label for="mspy-file-input">Upload Motif File <span class="label-hint">(.jaspar, .pfm, .meme, .motif, .pcm, .pwm, .transfac, .txt, .gz)</span></label>
+            <input id="mspy-file-input" type="file" accept=".jaspar,.pfm,.meme,.motif,.pcm,.pwm,.transfac,.txt,.gz" />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="mspy-import-name">Collection Name</label>
+              <input id="mspy-import-name" type="text" placeholder="Custom motifs" spellcheck="false" />
+            </div>
+            <div class="form-row">
+              <label for="mspy-import-fmt">Format</label>
+              <select id="mspy-import-fmt">
+                <option value="auto" selected>Auto-detect</option>
+                <option value="jaspar">JASPAR</option>
+                <option value="meme">MEME</option>
+                <option value="homer">HOMER</option>
+                <option value="hocomoco">HOCOMOCO</option>
+                <option value="transfac">TRANSFAC</option>
+                <option value="pfm">PFM</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="mspy-paste-input">Or Paste Motif Text</label>
+            <textarea id="mspy-paste-input" rows="4" spellcheck="false" placeholder="&gt;MA0139.1 CTCF&#10;A [ ... ]&#10;C [ ... ]&#10;G [ ... ]&#10;T [ ... ]"></textarea>
+            <div class="mspy-drawer-actions">
+              <button type="button" id="btn-mspy-import-text" class="btn btn-primary btn-sm">Import pasted motifs</button>
+            </div>
+          </div>
+          <div id="mspy-server-path-row" class="form-row mspy-server-path-row">
+            <label for="mspy-server-path">Or Load From Server Path</label>
+            <div class="mspy-path-controls">
+              <input id="mspy-server-path" type="text" placeholder="/path/to/motifs.meme or directory" spellcheck="false" />
+              <button type="button" id="btn-mspy-scan-dir" class="btn btn-ghost btn-sm">Scan Dir</button>
+              <button type="button" id="btn-mspy-load-path" class="btn btn-ghost btn-sm">Load Path</button>
+            </div>
+            <div id="mspy-discover-box" class="db-discover-box hidden"></div>
+          </div>
+          <div id="mspy-load-error" class="form-error hidden"></div>
+        </div>
+
+        <!-- PWM Picker -->
+        <div class="form-row mspy-pwm-section">
+          <div class="mspy-section-head">
+            <label for="mspy-pwm-filter" style="margin:0;">Select PWMs</label>
+            <span id="mspy-sel-count" class="mspy-sel-count">0 selected</span>
+          </div>
+          <div class="mspy-pwm-toolbar">
+            <input id="mspy-pwm-filter" type="text" placeholder="Filter motifs by name or ID..." spellcheck="false" autocomplete="off" />
+            <button type="button" id="btn-mspy-sel-all" class="btn btn-ghost btn-sm">All</button>
+            <button type="button" id="btn-mspy-sel-none" class="btn btn-ghost btn-sm">None</button>
+          </div>
+          <div id="mspy-pwm-list" class="mspy-pwm-list"></div>
+        </div>
+
+        <!-- Scan Controls -->
+        <div class="mspy-controls-grid">
+          <div class="form-row">
+            <label for="mspy-pcutoff-preset">p-value cutoff</label>
+            <div class="mspy-pcutoff-wrap">
+              <select id="mspy-pcutoff-preset">
+                <option value="1e-3">1e-3</option>
+                <option value="1e-4">1e-4</option>
+                <option value="5e-5" selected>5e-5</option>
+                <option value="1e-5">1e-5</option>
+                <option value="1e-6">1e-6</option>
+                <option value="custom">Custom</option>
+              </select>
+              <input id="mspy-pcutoff-input" type="text" value="5e-5" spellcheck="false" aria-label="Custom p-value cutoff" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="mspy-bg-select">Background</label>
+            <select id="mspy-bg-select">
+              <option value="even" selected>Even (uniform)</option>
+              <option value="subject">Subject region</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="mspy-overlap-select">Overlaps</label>
+            <select id="mspy-overlap-select">
+              <option value="opposite" selected>Opposite strand</option>
+              <option value="any">Any strand</option>
+              <option value="none">Keep all</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="mspy-strand-select">Strand</label>
+            <select id="mspy-strand-select">
+              <option value="both" selected>Both (+/-)</option>
+              <option value="fwd">Forward (+)</option>
+              <option value="rev">Reverse (-)</option>
+            </select>
+          </div>
+          <div class="form-row mspy-run-cell">
+            <button type="button" id="btn-mspy-run" class="btn btn-primary">Run Scan</button>
+          </div>
+        </div>
+
+        <div id="mspy-error" class="form-error hidden"></div>
+        <div id="mspy-summary-bar" class="mspy-summary-bar hidden"></div>
+
+        <!-- Results -->
+        <div id="mspy-results" class="mspy-results hidden">
+          <div id="mspy-motif-chips" class="mspy-motif-chips"></div>
+          <div class="mspy-actions-bar">
+            <div class="mspy-actions-left">
+              <button type="button" id="btn-mspy-plot-track" class="btn btn-accent btn-sm">Plot as Track</button>
+              <button type="button" id="btn-mspy-copy-tsv" class="btn btn-ghost btn-sm">Copy TSV</button>
+              <button type="button" id="btn-mspy-copy-bed" class="btn btn-ghost btn-sm">Copy BED</button>
+              <button type="button" id="btn-mspy-copy-code" class="btn btn-ghost btn-sm">Copy Python</button>
+            </div>
+            <label class="mspy-sort-wrap">
+              <span>Sort</span>
+              <select id="mspy-sort-select">
+                <option value="score" selected>Score</option>
+                <option value="pvalue">p-value</option>
+                <option value="pos">Position</option>
+                <option value="motif">Motif</option>
+              </select>
+            </label>
+          </div>
+          <div class="mspy-table-wrap">
+            <table id="mspy-hits-table" class="mspy-hits-table">
+              <thead>
+                <tr>
+                  <th>Motif</th>
+                  <th>Coordinates</th>
+                  <th>Strand</th>
+                  <th>Matched Seq</th>
+                  <th class="num">Score</th>
+                  <th class="num">p-value</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="mspy-hits-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Keyboard shortcuts & gestures -->
   <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts and gestures">
     <div class="modal-card help-card">
@@ -1292,6 +1473,7 @@
   <script src="/static/modals.js"></script>
   <script src="/static/models_ui.js"></script>
   <script src="/static/db_modal.js"></script>
+  <script src="/static/moodspy.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

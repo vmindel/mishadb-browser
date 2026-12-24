@@ -375,6 +375,7 @@
       ctx.cancelViewportFetches();
       ctx.closeTrackPopover();
       ctx.closeModelModal();
+      ctx.closeMoodspyModal?.();
       ctx.closeModal();
       ctx.hideTooltip();
       ctx.closeTopMenus();

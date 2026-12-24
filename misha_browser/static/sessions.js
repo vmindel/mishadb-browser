@@ -152,6 +152,16 @@
       if (t.style && t.style !== "area") o.style = t.style;
       if (t.color) o.color = t.color;
       if (t.height && t.height !== 86) o.height = t.height;
+    } else if (t.kind === "moodspy_hits") {
+      // Omit hits/motifs arrays from URL hash so share links stay compact (< 32 KB).
+      if (t.label) o.label = t.label;
+      if (t.region && typeof t.region === "object") {
+        o.region = { chrom: t.region.chrom, start: t.region.start, end: t.region.end };
+      }
+      if (t.filterMotif) o.filterMotif = t.filterMotif;
+      if (t.showLabels === false) o.showLabels = false;
+      if (t.height && t.height !== 76) o.height = t.height;
+      return o;
     } else if (t.kind === "pwm" || t.kind === "pssm_hits") {
       o.pssmId = t.pssmId;
       if (t.label) o.label = t.label;
@@ -843,6 +853,98 @@
             continue;
           }
           copy.label = copy.label || "Gene Models";
+        } else if (copy.kind === "moodspy_hits") {
+          const fallbackPalette =
+            (typeof window !== "undefined" && Array.isArray(window.MishaMoodspy?.MOTIF_HIT_PALETTE)
+              ? window.MishaMoodspy.MOTIF_HIT_PALETTE
+              : [
+                  "#38bdf8", "#f97316", "#22c55e", "#a855f7", "#ec4899", "#eab308",
+                  "#14b8a6", "#f43f5e", "#6366f1", "#84cc16", "#06b6d4", "#fb923c",
+                ]);
+          if (ctx.isSessionEntry(copy.region)) {
+            const rs = ctx.safeNum(copy.region.start, NaN);
+            const re = ctx.safeNum(copy.region.end, NaN);
+            const rChrom = typeof copy.region.chrom === "string" && copy.region.chrom ? copy.region.chrom.slice(0, 128) : "";
+            if (rChrom && Number.isFinite(rs) && Number.isFinite(re) && Math.trunc(re) > Math.max(0, Math.trunc(rs))) {
+              copy.region = { chrom: rChrom, start: Math.max(0, Math.trunc(rs)), end: Math.trunc(re) };
+            } else {
+              copy.region = null;
+            }
+          } else {
+            copy.region = null;
+          }
+          if (ctx.isSessionEntry(copy.scanParams)) {
+            const sp = copy.scanParams;
+            const cleanSp = {};
+            if (sp.p_cutoff != null) cleanSp.p_cutoff = Math.max(1e-10, Math.min(0.1, ctx.safeNum(sp.p_cutoff, 5e-5)));
+            if (Array.isArray(sp.bg) && sp.bg.length === 4) {
+              cleanSp.bg = sp.bg.map((x) => Math.max(0, ctx.safeNum(x, 0.25)));
+            } else if (typeof sp.bg === "string" && sp.bg) {
+              cleanSp.bg = sp.bg.slice(0, 32);
+            }
+            if (typeof sp.remove_overlaps === "string") cleanSp.remove_overlaps = sp.remove_overlaps.slice(0, 32);
+            if (typeof sp.strand_mode === "string") cleanSp.strand_mode = sp.strand_mode.slice(0, 32);
+            if (sp.max_hits != null) cleanSp.max_hits = Math.max(1, Math.min(5000, Math.trunc(ctx.safeNum(sp.max_hits, 2000))));
+            if (typeof sp.collection_id === "string" && sp.collection_id) cleanSp.collection_id = sp.collection_id.slice(0, 200);
+            if (Array.isArray(sp.pssm_ids)) cleanSp.pssm_ids = sp.pssm_ids.filter((x) => typeof x === "string").slice(0, 2000);
+            if (Array.isArray(sp.motif_labels)) cleanSp.motif_labels = sp.motif_labels.filter((x) => typeof x === "string").slice(0, 5000);
+            else if (sp.motif_labels === null) cleanSp.motif_labels = null;
+            copy.scanParams = cleanSp;
+          } else {
+            copy.scanParams = null;
+          }
+          const motifColorMap = {};
+          copy.motifs = Array.isArray(copy.motifs)
+            ? copy.motifs
+                .filter(ctx.isSessionEntry)
+                .slice(0, 5000)
+                .map((m, idx) => {
+                  const lbl = String(m.label ?? m.name ?? m.id ?? "").slice(0, 200);
+                  const col = ctx.safeColor(m.color || fallbackPalette[idx % fallbackPalette.length]);
+                  if (lbl && !Object.prototype.hasOwnProperty.call(motifColorMap, lbl)) motifColorMap[lbl] = col;
+                  return { ...m, label: lbl, color: col };
+                })
+            : [];
+          copy.hits = Array.isArray(copy.hits)
+            ? copy.hits
+                .filter(ctx.isSessionEntry)
+                .slice(0, 5000)
+                .map((h) => {
+                  const rawStart = ctx.safeNum(h.start, NaN);
+                  const rawEnd = ctx.safeNum(h.end, NaN);
+                  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return null;
+                  const hs = Math.max(0, Math.trunc(rawStart));
+                  const he = Math.trunc(rawEnd);
+                  if (he <= hs) return null;
+                  const motif = String(h.motif ?? "").slice(0, 200);
+                  const outHit = {
+                    chrom: String(h.chrom || copy.region?.chrom || state.chrom).slice(0, 128),
+                    start: hs,
+                    end: he,
+                    motif,
+                    strand: h.strand === "-" ? "-" : "+",
+                    score: ctx.safeNum(h.score, 0),
+                    color: ctx.safeColor(h.color || motifColorMap[motif] || fallbackPalette[0]),
+                  };
+                  if (h.motif_name != null) outHit.motif_name = String(h.motif_name).slice(0, 200);
+                  if (h.pvalue != null && Number.isFinite(Number(h.pvalue))) outHit.pvalue = Number(h.pvalue);
+                  if (h.threshold != null && Number.isFinite(Number(h.threshold))) outHit.threshold = Number(h.threshold);
+                  if (h.seq != null) outHit.seq = String(h.seq).slice(0, 500);
+                  if (h.match_seq != null) outHit.match_seq = String(h.match_seq).slice(0, 500);
+                  if (typeof h.pssm_id === "string" && h.pssm_id) outHit.pssm_id = h.pssm_id.slice(0, 200);
+                  return outHit;
+                })
+                .filter(Boolean)
+            : [];
+          copy.filterMotif = typeof copy.filterMotif === "string" && copy.filterMotif ? copy.filterMotif.slice(0, 200) : null;
+          copy.showLabels = copy.showLabels !== false;
+          if (typeof copy.source === "string" && copy.source) copy.source = copy.source.slice(0, 200);
+          copy.label =
+            typeof copy.label === "string" && copy.label
+              ? copy.label.slice(0, 200)
+              : copy.region
+                ? `Motif scan (${copy.region.chrom}:${copy.region.start}-${copy.region.end})`
+                : "Motif scan";
         } else if (copy.kind === "pssm_hits" || copy.kind === "pwm") {
           const mapped = pssmIdRemap[copy.pssmId] || copy.pssmId;
           if (!state.pssmMap[mapped]) {
@@ -872,6 +974,7 @@
           model: 86,
           expr: 92,
           pssm_hits: 52,
+          moodspy_hits: 76,
           heatmap: 156,
           fragments: 156,
           model_2d: 156,

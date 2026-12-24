@@ -449,6 +449,15 @@
         );
       }
     }
+    const activeMoodspyTracks = activeTracks.filter((t) => t.kind === "moodspy_hits");
+    if (activeMoodspyTracks.length > 0) {
+      lines.push("", "# Multi-motif moodspy scan tracks (use the Moodspy modal Copy Python button to reproduce each scan)");
+      for (const ms of activeMoodspyTracks) {
+        const nHits = Array.isArray(ms.hits) ? ms.hits.length : 0;
+        const mLabel = pyCommentText(ms.label || "Motif scan");
+        lines.push(`# ${mLabel}: ${nHits} stored hit(s)`);
+      }
+    }
     const header = IMPORT_ORDER.filter((m) => imports.has(m)).map((m) => `import ${m}`);
     return [...header, "", ...lines].join("\n") + "\n";
   }
@@ -571,6 +580,11 @@
   };
   // The renderer's fixed motif-hit colours (drawPssmHitsTrack).
   const PYGT_HIT_COLORS = { "+": "#0ea5e9", "-": "#f43f5e" };
+  // Fallback multi-motif palette (matches MishaMoodspy.MOTIF_HIT_PALETTE).
+  const FALLBACK_MOODSPY_PALETTE = [
+    "#38bdf8", "#f97316", "#22c55e", "#a855f7", "#ec4899", "#eab308",
+    "#14b8a6", "#f43f5e", "#6366f1", "#84cc16", "#06b6d4", "#fb923c",
+  ];
 
   function buildPygtSnippet(ctx) {
     const {
@@ -814,6 +828,72 @@
           lines: (ax) => [
             `pygt.intervals(${hv}, ${ax}, region, color_by="strand", palette=${pyDict(PYGT_HIT_COLORS)}, strand="strand", label=${q(label)})`,
           ],
+        });
+      } else if (t.kind === "moodspy_hits") {
+        const rawHits = Array.isArray(t.hits) ? t.hits : [];
+        const filtered = t.filterMotif
+          ? rawHits.filter((h) => h && h.motif === t.filterMotif)
+          : rawHits.filter(Boolean);
+        const inView = filtered.filter((h) => {
+          if (h.chrom && h.chrom !== state.chrom) return false;
+          const hs = Number(h.start);
+          const he = Number(h.end);
+          return Number.isFinite(hs) && Number.isFinite(he) && he > state.start && hs < state.end;
+        });
+        if (inView.length === 0) {
+          skipped.push(`${label}: no moodspy hits overlapping ${state.chrom}:${state.start}-${state.end}`);
+          continue;
+        }
+        const mv = uniq(`ms_${sanitizeIdent(t.label || t.id || "hits").toLowerCase()}`);
+        data.push(`${mv} = pd.DataFrame([`);
+        for (const h of inView) {
+          const hChrom = String(h.chrom || state.chrom);
+          const hStart = Math.trunc(Number(h.start));
+          const hEnd = Math.trunc(Number(h.end));
+          const hMotif = String(h.motif ?? "");
+          const hStrand = h.strand === "-" ? "-" : "+";
+          const hScore = Number.isFinite(Number(h.score)) ? String(Number(Number(h.score).toPrecision(6))) : "0.0";
+          data.push(`    [${q(hChrom)}, ${hStart}, ${hEnd}, ${q(hMotif)}, ${q(hStrand)}, ${hScore}],`);
+        }
+        data.push(`], columns=["chrom", "start", "end", "motif", "strand", "score"])`);
+        const moodspyPal =
+          (typeof window !== "undefined" && Array.isArray(window.MishaMoodspy?.MOTIF_HIT_PALETTE)
+            ? window.MishaMoodspy.MOTIF_HIT_PALETTE
+            : FALLBACK_MOODSPY_PALETTE);
+        const motifMetaColors = {};
+        if (Array.isArray(t.motifs)) {
+          t.motifs.forEach((m, idx) => {
+            if (!m || typeof m !== "object") return;
+            const ml = String(m.label ?? m.name ?? m.id ?? "");
+            if (ml && !Object.prototype.hasOwnProperty.call(motifMetaColors, ml)) {
+              motifMetaColors[ml] = m.color || moodspyPal[idx % moodspyPal.length];
+            }
+          });
+        }
+        const cats = [...new Set(inView.map((h) => String(h.motif ?? "")))];
+        const args = ['color_by="motif"'];
+        if (cats.length > 0 && cats.length <= maxPaletteSize) {
+          const palEntries = {};
+          cats.forEach((cat, idx) => {
+            const hitColor = inView.find((h) => String(h.motif ?? "") === cat && h.color)?.color;
+            const rawColor = hitColor || motifMetaColors[cat] || moodspyPal[idx % moodspyPal.length];
+            palEntries[cat] = JSON.parse(pyColor(rawColor, moodspyPal[idx % moodspyPal.length]));
+          });
+          args.push(`palette=${pyDict(palEntries)}`);
+        }
+        args.push('strand="strand"');
+        let h = relHeight(t.height, 76);
+        if (t.showLabels !== false && inView.length <= 160) {
+          args.push('label_by="motif"');
+          const rows = labelledRowCount(
+            inView.map((it) => [Math.trunc(Number(it.start)), Math.trunc(Number(it.end)), String(it.motif ?? "")])
+          );
+          h = String(Math.min(4, Math.max(Number(h), Number((0.15 + 0.27 * rows).toFixed(2)))));
+        }
+        args.push(`label=${q(label)}`);
+        plots.push({
+          h,
+          lines: (ax) => [`pygt.intervals(${mv}, ${ax}, region, ${args.join(", ")})`],
         });
       } else if (t.kind === "interval") {
         const name = t.intervalName;

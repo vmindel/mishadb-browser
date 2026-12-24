@@ -676,6 +676,7 @@ def test_all_static_modules_load_and_wire_cleanly_in_order():
     disk_js = sorted(p.name for p in STATIC_DIR.glob("*.js"))
     assert sorted(script_names) == disk_js, f"index.html scripts {sorted(script_names)} != static dir {disk_js}"
     assert script_names[0] == "renderer.js"
+    assert script_names[-2] == "moodspy.js"
     assert script_names[-1] == "app.js"
 
     node = shutil.which("node")
@@ -816,6 +817,19 @@ const minimalMeta = {
   tracks_2d: [],
   intervals: [],
   pssms: [],
+  moodspy: {
+    available: true,
+    version: "test",
+    allow_runtime_load: true,
+    motifs_root: null,
+    max_span: 200000,
+    max_hits: 5000,
+    default_p_cutoff: 5e-5,
+    min_p_cutoff: 1e-10,
+    max_p_cutoff: 0.1,
+    supported_formats: ["auto", "jaspar", "pfm", "meme", "homer", "hocomoco", "transfac"],
+  },
+  motif_collections: [],
   vtracks: [],
   models: [],
   model_vtracks: [],
@@ -911,6 +925,7 @@ const FACTORY_NAMES = [
   "MishaModals",
   "MishaModelsUi",
   "MishaDbModal",
+  "MishaMoodspy",
 ];
 const ALL_NAMESPACES = ["MishaRenderer", "MishaUtils", ...FACTORY_NAMES];
 
@@ -965,7 +980,7 @@ const factoryExports = {};
       }
     }
 
-    assert.deepEqual(createCalls.slice().sort(), FACTORY_NAMES.slice().sort(), "All 10 factory modules must be created");
+    assert.deepEqual(createCalls.slice().sort(), FACTORY_NAMES.slice().sort(), "All 11 factory modules must be created");
     assert.ok(capturedCtx && typeof capturedCtx === "object", "Shared ctx object was not captured");
     assert.ok(fetchUrls.includes("/api/meta"), "init() must fetch /api/meta");
     assert.ok(fetchUrls.some((u) => u.startsWith("/api/cytobands?chrom=chr1")), "init() must fetch cytobands");
@@ -974,9 +989,9 @@ const factoryExports = {};
     assert.doesNotMatch(statusTxt, /^Failed to initialize:/i, `init() failed: ${statusTxt}`);
     assert.match(statusTxt, /chr1:0-50,000/, `Expected initial viewport status, got: ${statusTxt}`);
 
-    // Verify every ctx.<prop> referenced across all 11 non-renderer, non-app modules exists on ctx.
+    // Verify every ctx.<prop> referenced across all 12 non-renderer, non-app modules exists on ctx.
     const moduleFiles = scriptNames.filter((n) => n !== "renderer.js" && n !== "app.js");
-    assert.equal(moduleFiles.length, 11, `Expected 11 modules referencing ctx, got ${moduleFiles.length}: ${moduleFiles}`);
+    assert.equal(moduleFiles.length, 12, `Expected 12 modules referencing ctx, got ${moduleFiles.length}: ${moduleFiles}`);
     const referencedProps = new Set();
     for (const file of moduleFiles) {
       const src = fs.readFileSync(path.join(staticDir, file), "utf8");

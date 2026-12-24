@@ -19,7 +19,7 @@
     end: 100000,
     history: [],
     historyIdx: -1,
-    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'model'|'pssm_hits'|'genes'|'interval', groupId?, ... }
+    tracks: [], // { id, kind: 'track'|'expr'|'pwm'|'heatmap'|'model'|'pssm_hits'|'moodspy_hits'|'genes'|'interval', groupId?, ... }
     trackGroups: {}, // groupId -> { id, label, color, collapsed, sharedScale }
     pssmMap: {},
     modelMap: {},
@@ -170,6 +170,7 @@
     btnCloseModal: document.getElementById("btn-close-modal"),
     modelModal: document.getElementById("model-modal"),
     btnCloseModelModal: document.getElementById("btn-close-model-modal"),
+    moodspyModal: document.getElementById("moodspy-modal"),
     btnLoadModelSidebar: document.getElementById("btn-load-model-sidebar"),
     btnNewEditSidebar: document.getElementById("btn-new-edit-sidebar"),
     btnToggleEditBands: document.getElementById("btn-toggle-edit-bands"),
@@ -232,6 +233,7 @@
     addGeneTrack,
     addIntervalTrack,
     addPssmHitsTrack,
+    addMoodspyHitsTrack,
     addPssmScoreTrack,
     toggleSignalTrack,
     toggleIntervalTrack,
@@ -272,6 +274,7 @@
   Object.assign(ctx, window.MishaModals.create(ctx));
   Object.assign(ctx, window.MishaModelsUi.create(ctx));
   Object.assign(ctx, window.MishaDbModal.create(ctx));
+  if (window.MishaMoodspy) Object.assign(ctx, window.MishaMoodspy.create(ctx));
 
   const {
     // utils.js
@@ -448,6 +451,10 @@
     applyMetaAfterDatasetChange,
     applyMetaAfterDbSwitch,
     bindDbModalEvents,
+    // moodspy_modal.js
+    openMoodspyModal,
+    closeMoodspyModal,
+    bindMoodspyModalEvents,
   } = ctx;
 
   /* Utilities */
@@ -902,6 +909,17 @@
           state.hoverX,
           sel
         );
+      } else if (t.kind === "moodspy_hits") {
+        state.hitBoxes[t.id] = R.drawMoodspyHitsTrack(
+          canvas,
+          state.start,
+          state.end,
+          t,
+          state.theme,
+          state.hoverX,
+          sel,
+          { chrom: state.chrom, editRanges }
+        );
       } else if (t.kind === "genes") {
         state.hitBoxes[t.id] = R.drawGeneTrack(
           canvas,
@@ -1336,6 +1354,53 @@
     state.tracks.push(track);
     renderTrackList();
     scheduleFetch(0);
+    return track;
+  }
+
+  function addMoodspyHitsTrack(scanRes, opts = {}) {
+    if (!scanRes) return null;
+    const { trackId = null, source = "browser", scanParams = null, filterMotif = null } = opts;
+    const hits = Array.isArray(scanRes.hits) ? scanRes.hits : [];
+    const motifs = Array.isArray(scanRes.motifs) ? scanRes.motifs : [];
+    const label = `moodspy: ${scanRes.chrom}:${R.formatCoord(scanRes.start)}-${R.formatCoord(scanRes.end)} (${hits.length} hits)`;
+    const existing = trackId
+      ? state.tracks.find((t) => t.id === trackId && t.kind === "moodspy_hits")
+      : null;
+    let track;
+    if (existing) {
+      existing.region = { chrom: scanRes.chrom, start: scanRes.start, end: scanRes.end };
+      existing.scanParams = opts.scanParams !== undefined ? (scanParams || null) : (existing.scanParams || null);
+      existing.motifs = motifs;
+      existing.hits = hits;
+      existing.filterMotif = filterMotif || null;
+      existing.label = label;
+      if (opts.source) existing.source = source;
+      track = existing;
+    } else {
+      track = {
+        id: genId("mspy"),
+        kind: "moodspy_hits",
+        label,
+        height: 76,
+        color: "#38bdf8",
+        region: { chrom: scanRes.chrom, start: scanRes.start, end: scanRes.end },
+        scanParams: scanParams || null,
+        source: source || "browser",
+        motifs,
+        hits,
+        showLabels: true,
+        filterMotif: filterMotif || null,
+      };
+      state.tracks.push(track);
+    }
+    markUserEdited();
+    renderTrackList();
+    redrawAll();
+    scheduleAutoSave();
+    scheduleUrlStateSync();
+    setStatus(
+      `${existing ? "Updated" : "Added"} moodspy track: ${hits.length} hit${hits.length === 1 ? "" : "s"} across ${motifs.length} motif${motifs.length === 1 ? "" : "s"}`
+    );
     return track;
   }
 
@@ -1977,6 +2042,54 @@
         cnt.id = `badge_eff_${t.id}`;
         cnt.textContent = "--";
         ctrlRow.appendChild(cnt);
+      } else if (t.kind === "moodspy_hits") {
+        const allHits = Array.isArray(t.hits) ? t.hits : [];
+        const motifs = Array.isArray(t.motifs) ? t.motifs : [];
+        const motSel = document.createElement("select");
+        motSel.className = "mini-select";
+        motSel.title = "Filter displayed motif hits";
+        const allOpt = document.createElement("option");
+        allOpt.value = "";
+        allOpt.textContent = `All motifs (${allHits.length})`;
+        motSel.appendChild(allOpt);
+        for (const m of motifs) {
+          const o = document.createElement("option");
+          o.value = m.label || "";
+          o.textContent = `${m.name || m.label} (${m.n_hits ?? 0})`;
+          motSel.appendChild(o);
+        }
+        motSel.value = t.filterMotif && motifs.some((m) => m.label === t.filterMotif) ? t.filterMotif : "";
+        motSel.addEventListener("change", () => {
+          t.filterMotif = motSel.value || null;
+          redrawAll();
+          scheduleAutoSave();
+        });
+        ctrlRow.appendChild(motSel);
+
+        const rescanBtn = document.createElement("button");
+        rescanBtn.type = "button";
+        rescanBtn.className = "mini-badge";
+        rescanBtn.textContent = "Rescan";
+        rescanBtn.title = "Rescan region with moodspy";
+        rescanBtn.addEventListener("click", () => openMoodspyModal?.({ trackId: t.id }));
+        ctrlRow.appendChild(rescanBtn);
+
+        const lblBtn = document.createElement("button");
+        lblBtn.type = "button";
+        lblBtn.className = "mini-badge";
+        const showLabels = t.showLabels !== false;
+        lblBtn.textContent = "Lbl";
+        lblBtn.title = showLabels ? "Hide motif hit labels" : "Show motif hit labels";
+        if (showLabels) lblBtn.classList.add("group-badge");
+        lblBtn.addEventListener("click", () => {
+          const next = !(t.showLabels !== false);
+          t.showLabels = next;
+          lblBtn.classList.toggle("group-badge", next);
+          lblBtn.title = next ? "Hide motif hit labels" : "Show motif hit labels";
+          redrawAll();
+          scheduleAutoSave();
+        });
+        ctrlRow.appendChild(lblBtn);
       } else if (t.kind === "genes") {
         const isoBtn = document.createElement("button");
         isoBtn.className = "mini-badge";
@@ -2725,6 +2838,23 @@
               });
           }
         }
+        if (t && t.kind === "moodspy_hits") {
+          const rect = wrap.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const y = e.clientY - rect.top;
+          const boxes = state.hitBoxes[t.id] || [];
+          const box = boxes.find((b) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+          if (box && box.hit) {
+            const chrom = state.chrom;
+            altClick = () =>
+              openModelModal("perturb", {
+                chrom: box.hit.chrom || chrom,
+                start: box.hit.start,
+                end: box.hit.end,
+                name: `${sanitizeIdent(box.hit.motif)}_KO_${box.hit.start}`,
+              });
+          }
+        }
         if (t && t.kind === "heatmap") {
           const rect = wrap.getBoundingClientRect();
           const x = e.clientX - rect.left;
@@ -3056,6 +3186,38 @@
         <div class="tooltip-kv"><span class="tooltip-k">Log-likelihood</span><span>${h.score}</span></div>
         <div class="tooltip-kv"><span class="tooltip-k">Match</span><span>${Math.round(h.rel_score * 100)}% of consensus</span></div>
         ${hasModels ? '<div style="color:#c084fc;font-size:10px;margin-top:3px;">Alt+Click to perturb / KO this motif</div>' : ""}`;
+      showTooltip(html, clientX, clientY);
+    } else if (t.kind === "moodspy_hits") {
+      const boxes = state.hitBoxes[t.id] || [];
+      const box = boxes.find((b) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1);
+      if (!box || !box.hit) {
+        hideTooltip();
+        return;
+      }
+      const h = box.hit;
+      const motifName = h.name || h.motif || h.label || "Motif";
+      const hitChrom = h.chrom || state.chrom;
+      const strandStr = h.strand > 0 || h.strand === "+" ? "+" : h.strand < 0 || h.strand === "-" ? "\u2212" : ".";
+      const hasScore = h.score !== null && h.score !== undefined && h.score !== "" && Number.isFinite(Number(h.score));
+      const scoreStr = hasScore ? Number(h.score).toFixed(2) : escapeHtml(h.score ?? "--");
+      const rawP = h.pvalue ?? h.p_value;
+      const hasP = rawP !== null && rawP !== undefined && rawP !== "" && Number.isFinite(Number(rawP));
+      const pVal = hasP ? Number(rawP) : NaN;
+      const pStr = !hasP
+        ? "--"
+        : pVal > 0 && pVal < 1e-3
+          ? pVal.toExponential(2)
+          : pVal >= 1e-3
+            ? pVal.toPrecision(3)
+            : String(pVal);
+      const shown = hitSequenceForDisplay(h);
+      const html = `
+        <div class="tooltip-title">${escapeHtml(motifName)} (${strandStr} strand)</div>
+        <div class="tooltip-kv"><span class="tooltip-k">Coords</span><span>${escapeHtml(hitChrom)}:${R.formatCoord(h.start)}-${R.formatCoord(h.end)} (${h.end - h.start} bp)</span></div>
+        <div class="tooltip-kv"><span class="tooltip-k">Log2-odds score</span><span>${scoreStr}</span></div>
+        <div class="tooltip-kv"><span class="tooltip-k">p-value</span><span>${escapeHtml(pStr)}</span></div>
+        ${shown.seq ? `<div class="tooltip-kv"><span class="tooltip-k">${shown.label}</span><span style="color:#38bdf8;font-weight:700;">${escapeHtml(shown.seq)}</span></div>` : ""}
+        <div style="color:#c084fc;font-size:10px;margin-top:3px;">Alt+Click to knock out / mutate</div>`;
       showTooltip(html, clientX, clientY);
     } else if (t.kind === "genes") {
       const boxes = state.hitBoxes[t.id] || [];
@@ -3631,6 +3793,10 @@
     document.getElementById("act-add-heatmap").addEventListener("click", () => openHeatmapModal(null));
     document.getElementById("act-add-group")?.addEventListener("click", () => openGroupModal(null));
     document.getElementById("act-add-edit").addEventListener("click", () => openModelModal("perturb"));
+    document.getElementById("act-add-moodspy")?.addEventListener("click", () => {
+      el.addPopover?.classList.add("hidden");
+      openMoodspyModal?.();
+    });
 
     // Shortcuts dialog
     el.btnHelp.addEventListener("click", () => el.helpModal.classList.remove("hidden"));
@@ -3724,6 +3890,10 @@
       if (!r) return;
       el.regionPopover.classList.add("hidden");
       openModelModal("perturb", { chrom: r.chrom, start: r.start, end: r.end });
+    });
+    document.getElementById("act-region-moodspy")?.addEventListener("click", () => {
+      el.regionPopover?.classList.add("hidden");
+      openMoodspyModal?.({ region: state.region });
     });
     document.getElementById("act-region-reselect").addEventListener("click", () => {
       el.regionPopover.classList.add("hidden");
@@ -4941,6 +5111,10 @@
           closeDbModal();
           return;
         }
+        if (el.moodspyModal && !el.moodspyModal.classList.contains("hidden")) {
+          closeMoodspyModal?.();
+          return;
+        }
         if (!el.modelModal.classList.contains("hidden")) {
           closeModelModal();
           return;
@@ -5101,6 +5275,7 @@
     applyTheme(state.theme);
     bindEvents();
     bindDbModalEvents();
+    if (typeof bindMoodspyModalEvents === "function") bindMoodspyModalEvents();
     setStatus("Connecting to Misha DB...");
 
     try {

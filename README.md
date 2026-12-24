@@ -16,7 +16,7 @@ An interactive, IGV-style genome browser backed directly by a connected [`pymish
 - **Per-track bin-size & aggregator selection**: Choose `Auto` (pixel-matched), `Native` (exact stored sparse coordinates via `iterator=<track>`—ideal for 1 bp ChEC-seq tracks), `1 bp` through `10 kb`, or custom bp. Includes a zoom-clamp safeguard (`25,000` bin cap with amber indicator badge) and per-pixel min/max canvas envelope rendering so 1 bp spikes never disappear to sub-pixel aliasing.
 - **Guided Virtual Track Builder (`gvtrack_create`)**: 4 dedicated modes (**Signal Window**, **Feature Distance**, **Interval Cover**, **DNA k-mer**) with searchable source picker, flanking window chips (`±100 bp` to `±5 kb`), auto-suggested identifiers, and a live `pm.gvtrack_create(...)` preview.
 - **Live Expressions**: Plot on-the-fly element-wise Python/NumPy misha formulas (`np.log2(a + 1) - np.log2(b + 1)`, NaN-safe means, virtual track combinations) with per-track error isolation and positive/negative split coloring.
-- **PSSM / PWM Motif Scanning**: Built-in starter motifs + IUPAC consensus, matrix paste, and JASPAR / MEME / HOMER file import (via `gseq_read_jaspar`, `gseq_read_meme`, `gseq_read_homer`) with a live DNA Sequence Logo preview, strand-resolved **Motif Hits** (`+`/`−` oriented arrows with a gutter threshold slider and zoomed-out `pwm.count` density), and continuous **PWM Score** tracks (`pwm.max`, `pwm` LSE, `pwm.count`).
+- **PSSM / PWM Motif Scanning**: Built-in starter motifs + IUPAC consensus, matrix paste, and JASPAR / MEME / HOMER file import (via `gseq_read_jaspar`, `gseq_read_meme`, `gseq_read_homer`) with a live DNA Sequence Logo preview, strand-resolved **Motif Hits** (`+`/`−` oriented arrows with a gutter threshold slider and zoomed-out `pwm.count` density), continuous **PWM Score** tracks (`pwm.max`, `pwm` LSE, `pwm.count`), and optional **`moodspy` region multi-PWM scanning** (from the **Region** selector menu or **`+ Add → Region motif scan (moodspy)`**) across browser PWMs or external JASPAR / MEME / HOMER / HOCOMOCO / TRANSFAC collections (`.gz` supported), plotted as a combined multi-motif annotation track (`Alt+Click` to KO) with TSV / BED6 / Python export.
 - **Peak / `gscreen` Navigator**: Run live `pm.gscreen(...)` queries directly from the browser (with `gquantiles(..., percentiles=...)` threshold calibration and max-signal ranking) or paste/upload BED/locus lists and step through peaks with `[` and `]`.
 - **IGV Essentials & Productivity**:
   - Real `cytoband` chromosome ideogram (click/drag to jump), coordinate ruler (compact `kb` / `Mb` tick labels when zoomed out), and base-colored reference DNA sequence (`≤ 400 bp`, with soft-mask dimming).
@@ -96,6 +96,9 @@ Without activating the environment, call it by full path (`.venv/bin/misha-brows
 | `--frags [ALIAS=]PATH` | *(none)* | Load a `pyvplot.FragmentStore` `.frags.npz` file as a 2D cut-end / V-plot track (repeatable) |
 | `--frags-dir DIR` | *(none)* | Discover and load all `.frags.npz` files in a directory (repeatable) |
 | `--frags-root DIR` | *(none)* | Allowlisted directory root for loading `.frags.npz` files from **`+ Add → 2D fragments`** (defaults to `--models-root`) |
+| `--motifs [ALIAS=]PATH` | *(none)* | Load an external PWM/motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM, `.gz`) or directory of motif files for `moodspy` region scanning (repeatable) |
+| `--motifs-root DIR` | *(none)* | Allowlisted directory root for loading server-side motif files from the UI (defaults to `--models-root`; on non-loopback hosts, `--motifs-root`, `--models-root`, or `--allow-model-load` enables runtime motif file loading, confined to `DIR` when set) |
+| `--moodspy-dir DIR` | *(auto)* | Optional path to a local `moodspy` checkout if not pip-installed (env: `MOODSPY_DIR`) |
 | `--token TOKEN` | *(auto)* | Access token required by every request (env: `MISHA_BROWSER_TOKEN`, which unlike the flag is not visible in `ps`; characters `A-Z a-z 0-9 . _ ~ -`). Auto-generated on non-loopback binds; off on loopback binds unless given |
 | `--no-token` | `false` | Disable token authentication, including on non-loopback binds (prints a warning) |
 | `--debug` | `false` | Show the full traceback when a model fails to load at startup |
@@ -205,7 +208,7 @@ Parts of the suite need packages that the `dev` extra does not install:
 
 - **Node.js** on `PATH` for the JavaScript checks of the frontend (skipped without it).
 - **`torch`** for `tests/test_alphagenome_browser.py` (not collected without it) and the AlphaGenome / PyTorch model tests (skipped; native Misha 2D Hi-C tests in `tests/test_hic_tracks.py` run without `torch`).
-- **`pymisha_nn`** for the end-to-end AlphaGenome tests, and **`pyvplot`** for the fragment-store tests (skipped without them).
+- **`pymisha_nn`** for the end-to-end AlphaGenome tests, **`pyvplot`** for the fragment-store tests, and **`moodspy`** for the region motif-scanning tests (skipped without them).
 
 GitHub Actions (`.github/workflows/tests.yml`) runs the suite with Node.js and CPU-only `torch`.
 
@@ -234,11 +237,13 @@ misha_browser/
 ├── engine_intervals.py    # Cytobands, interval sets, composite gene models & locus search
 ├── engine_intervalsets.py # Off-lock, byte-budgeted LRU store for single-file interval sets
 ├── engine_motifs.py       # Reference sequence extraction, PSSMs & oriented motif hits
+├── engine_moodspy.py      # External motif collections & moodspy region scanning
 ├── engine_fragments.py    # 2D fragment store loading & query orchestration
 ├── engine_vplot.py        # Tiled & cached model-predicted 2D V-plot queries
 ├── engine_hic.py          # Native Misha 2D & AlphaGenome predicted Hi-C contact maps
 ├── models.py              # ML checkpoint adapters (CutHeadV4 / Cherimoya / AlphaGenome) & edit builders
 ├── fragments.py           # Optional pyvplot.FragmentStore (.frags.npz) 2D cut-end / V-plot query engine
+├── moodspy_scan.py        # Optional moodspy region multi-PWM scanner & motif collection loader
 ├── worker.py              # Separate process for slow genome-wide jobs (gscreen, gquantiles)
 ├── pssm.py                # Built-in motifs, IUPAC/JASPAR/MEME/HOMER parsers, score calibration
 ├── yaml_interop.py        # Import/export for tanaylab/misha.browser YAML configs
@@ -258,6 +263,7 @@ misha_browser/
     ├── modals.js          # Expression, virtual track, PSSM, heatmap & track group modal editors
     ├── models_ui.js       # ML model cards, checkpoint loader, run discovery & in-silico perturbation UI
     ├── db_modal.js        # Runtime dataset mounting, discovery & live root DB switcher modal
+    ├── moodspy.js         # moodspy region multi-PWM scanning modal & TSV/BED/Python export helpers
     └── app.js             # Module wiring, core state, track list, pan/zoom, tooltips, search, peaks, events & bootstrap
 tests/
 ├── conftest.py                     # pymisha state isolation, synthetic DB, optional-dependency skips
@@ -284,5 +290,6 @@ tests/
 ├── test_fix_followups.py           # Follow-up regression checks across backend & renderer
 ├── test_fix_engine_review2.py      # Engine track-attributes, inference, worker, interval & reload fixes
 ├── test_fix_models_hic_review2.py  # Hi-C clipping/folding, V-plot caps, cache eviction & edit validation tests
-└── test_fix_server_yaml_review2.py # CSRF scheme, YAML alias guard/round-trip, CLI & API validation tests
+├── test_fix_server_yaml_review2.py # CSRF scheme, YAML alias guard/round-trip, CLI & API validation tests
+└── test_moodspy_region_scan.py     # moodspy region scanning, motif collections & policy tests
 ```
